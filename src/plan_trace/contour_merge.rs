@@ -93,6 +93,14 @@ impl App {
         if a.kind == Kind::RigidLink || a.grid.is_some() || b.grid.is_some() {
             return Err("Объединение доступно для ломаных и открытых кривых. Для АЖТ и параметрических сеток используется отдельная геометрия".into());
         }
+        if a.kind == Kind::WallOpening {
+            return Err("Отверстие стены задаётся двумя границами ширины; объединение отверстий пока недоступно".into());
+        }
+        if self.contours.iter().any(|c| {
+            c.kind == Kind::WallOpening && c.parent.is_some_and(|id| id == a.id || id == b.id)
+        }) {
+            return Err("Стены с отверстиями пока нельзя объединить по конечной вершине. Сначала перенесите или удалите отверстия".into());
+        }
         if self.contours.iter().any(|c| {
             let selected = |id| id == a.id || id == b.id;
             c.parent.is_some_and(selected)

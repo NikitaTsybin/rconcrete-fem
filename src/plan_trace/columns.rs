@@ -5,15 +5,30 @@ use super::{
     geometry::Point,
     model::{Contour, Kind},
 };
-use std::collections::BTreeMap;
-#[derive(Clone, Debug)]
+use mini_fem::geo::{Intersects, LineString, Polygon};
+use rstar::{RTree, RTreeObject, AABB};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+#[path = "wall_rigid.rs"]
+mod wall_rigid;
+pub(super) use wall_rigid::WallJointCache;
+#[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
     pub z: f64,
     pub floor: u64,
     pub master: Point,
     pub bounds: [f64; 4],
-    pub outline: Vec<Point>,
+    pub footprints: Vec<Footprint>,
     pub lower: f64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footprint {
+    pub column: u64,
+    pub master: Point,
+    pub bounds: [f64; 4],
+    pub outline: Vec<Point>,
 }
 pub fn corners(b: [f64; 4]) -> [Point; 4] {
     [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
@@ -37,10 +52,13 @@ fn envelope(q: &[Point]) -> [f64; 4] {
     ]
 }
 pub fn contains(j: &Joint, p: Point) -> bool {
-    super::geometry::inside(p, &j.outline)
-        || (0..j.outline.len()).any(|i| {
-            let a = j.outline[i];
-            let b = j.outline[(i + 1) % j.outline.len()];
+    j.footprints.iter().any(|f| footprint_contains(f, p))
+}
+pub fn footprint_contains(f: &Footprint, p: Point) -> bool {
+    super::geometry::inside(p, &f.outline)
+        || (0..f.outline.len()).any(|i| {
+            let a = f.outline[i];
+            let b = f.outline[(i + 1) % f.outline.len()];
             let d = [b[0] - a[0], b[1] - a[1]];
             let l = d[0] * d[0] + d[1] * d[1];
             let t = if l > 0. {
@@ -49,7 +67,12 @@ pub fn contains(j: &Joint, p: Point) -> bool {
                 0.
             };
             let t = t.clamp(0., 1.);
-            (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1]) < 1e-6
+            (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1])
+                < if f.outline.len() == 2 {
+                    super::building_mesh::WELD_TOLERANCE_MM
+                } else {
+                    1e-6
+                }
         })
 }
 pub fn bounds(p: Point, s: &Section) -> [f64; 4] {
@@ -61,6 +84,16 @@ pub fn bounds(p: Point, s: &Section) -> [f64; 4] {
     ]
 }
 fn outlines_intersect(a: &[Point], b: &[Point]) -> bool {
+    let line = |p: &[Point]| LineString::from(p.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>());
+    if a.len() == 2 && b.len() == 2 {
+        return line(a).intersects(&line(b));
+    }
+    if a.len() == 2 {
+        return line(a).intersects(&Polygon::new(ring(b), vec![]));
+    }
+    if b.len() == 2 {
+        return line(b).intersects(&Polygon::new(ring(a), vec![]));
+    }
     let polygon = |p: &[Point]| {
         mini_fem::geo::Polygon::new(
             mini_fem::geo::LineString::from(p.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>()),
@@ -87,94 +120,518 @@ fn plate_contact(column: &Contour, section: &Section, slab: &Contour, all: &[Con
         .collect();
     footprint.intersects(&Polygon::new(ring(&slab.points), holes))
 }
-fn end_contact(
-    column: &Contour,
-    section: &Section,
-    z: f64,
-    all: &[Contour],
-    sections: &BTreeMap<u64, Section>,
-    layout: &Layout,
-) -> bool {
-    use mini_fem::geo::{Intersects, LineString, Polygon};
-    let ring = |p: &[Point]| {
-        let mut p = p.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>();
-        if !p.is_empty() {
-            p.push(p[0]);
+fn ring(points: &[Point]) -> LineString<f64> {
+    let mut points = points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>();
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    LineString::from(points)
+}
+
+#[derive(Clone)]
+struct SpatialItem {
+    bounds: AABB<Point>,
+    id: u64,
+}
+impl RTreeObject for SpatialItem {
+    type Envelope = AABB<Point>;
+    fn envelope(&self) -> Self::Envelope {
+        self.bounds
+    }
+}
+fn spatial_bounds(bounds: [f64; 4]) -> AABB<Point> {
+    AABB::from_corners([bounds[0], bounds[1]], [bounds[2], bounds[3]])
+}
+
+/// Only the geometry used by contact detection belongs to this snapshot.
+/// Material E, display names, loads and unrelated source objects do not invalidate it.
+#[derive(Clone)]
+struct ContactSource {
+    id: u64,
+    kind: Kind,
+    parent: Option<u64>,
+    points: Vec<Point>,
+    extent: [f64; 2],
+    floor: u64,
+    closed: bool,
+    opening: Option<[f64; 2]>,
+}
+impl ContactSource {
+    fn relevant(c: &Contour) -> bool {
+        matches!(
+            c.kind,
+            Kind::Slab | Kind::Support | Kind::Beam | Kind::WallOpening
+        ) || c.active_hole()
+    }
+    fn new(c: &Contour, layout: &Layout) -> Self {
+        let hole = c.active_hole() || c.kind == Kind::WallOpening;
+        Self {
+            id: c.id,
+            kind: c.kind,
+            parent: c.parent,
+            points: c.points.clone(),
+            extent: if hole { [0., 0.] } else { layout.extent(c) },
+            floor: if hole { 0 } else { layout.owner(c.id) },
+            closed: c.closed(),
+            opening: (c.kind == Kind::WallOpening).then_some([
+                c.placement.wall_opening_bottom_mm,
+                c.placement.wall_opening_height_mm,
+            ]),
         }
-        LineString::from(p)
-    };
-    let footprint = Polygon::new(ring(&section_corners(column, section)), vec![]);
-    all.iter().filter(|c| c.id != column.id).any(|c| {
-        let h = layout.extent(c);
-        match c.kind {
-            Kind::Slab if (h[0] - z).abs() < 1e-5 => plate_contact(column, section, c, all),
-            Kind::Column if (h[0] - z).abs() < 1e-5 || (h[1] - z).abs() < 1e-5 => {
-                sections.get(&c.id).is_some_and(|s| {
-                    footprint.intersects(&Polygon::new(ring(&section_corners(c, s)), vec![]))
-                })
+    }
+    fn matches(&self, c: &Contour, layout: &Layout) -> bool {
+        self.id == c.id
+            && self.kind == c.kind
+            && self.parent == c.parent
+            && self.points == c.points
+            && self.closed == c.closed()
+            && self.opening
+                == (c.kind == Kind::WallOpening).then_some([
+                    c.placement.wall_opening_bottom_mm,
+                    c.placement.wall_opening_height_mm,
+                ])
+            && (c.active_hole()
+                || c.kind == Kind::WallOpening
+                || (self.extent == layout.extent(c) && self.floor == layout.owner(c.id)))
+    }
+}
+enum ContactShape {
+    Plate(Polygon<f64>),
+    Path(LineString<f64>),
+}
+struct ContactBody {
+    source: usize,
+    extent: [f64; 2],
+    shape: ContactShape,
+}
+struct ContactDomain {
+    enabled: bool,
+    levels: Vec<(u64, f64)>,
+    sources: Vec<ContactSource>,
+    bodies: Vec<ContactBody>,
+    index: RTree<SpatialItem>,
+}
+impl ContactDomain {
+    fn matches(&self, all: &[Contour], layout: Option<&Layout>) -> bool {
+        if self.enabled != layout.is_some() {
+            return false;
+        }
+        let Some(layout) = layout else {
+            return true;
+        };
+        if !self
+            .levels
+            .iter()
+            .copied()
+            .eq(layout.levels.iter().map(|l| (l.id, l.z)))
+        {
+            return false;
+        }
+        let mut current = all.iter().filter(|c| ContactSource::relevant(c));
+        self.sources
+            .iter()
+            .all(|s| current.next().is_some_and(|c| s.matches(c, layout)))
+            && current.next().is_none()
+    }
+    fn new(all: &[Contour], layout: Option<&Layout>) -> Self {
+        let sources = layout.map_or_else(Vec::new, |l| {
+            all.iter()
+                .filter(|c| ContactSource::relevant(c))
+                .map(|c| ContactSource::new(c, l))
+                .collect::<Vec<_>>()
+        });
+        let mut holes = BTreeMap::<u64, Vec<LineString<f64>>>::new();
+        let mut wall_holes = BTreeMap::<u64, Vec<Contour>>::new();
+        let walls = all
+            .iter()
+            .filter(|c| c.kind == Kind::Support)
+            .map(|c| (c.id, c))
+            .collect::<BTreeMap<_, _>>();
+        for c in all.iter().filter(|c| c.kind == Kind::WallOpening) {
+            if let Some(parent) = c.parent {
+                wall_holes.entry(parent).or_default().push(c.clone());
             }
-            Kind::Support if z >= h[0] - 1e-5 && z <= h[1] + 1e-5 => {
-                let mut path = c.points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>();
-                if c.closed() && !path.is_empty() {
-                    path.push(path[0]);
+        }
+        for c in all.iter().filter(|c| c.active_hole()) {
+            if let Some(parent) = c.parent {
+                holes.entry(parent).or_default().push(ring(&c.points));
+            }
+        }
+        let mut bodies = vec![];
+        let mut entries = vec![];
+        for (source, s) in sources.iter().enumerate() {
+            if !matches!(s.kind, Kind::Slab | Kind::Support | Kind::Beam) || s.points.is_empty() {
+                continue;
+            }
+            if s.kind == Kind::Support {
+                if let (Some(wall), Some(mut family)) = (walls.get(&s.id), wall_holes.remove(&s.id))
+                {
+                    family.push((*wall).clone());
+                    if let Ok(patches) = crate::plan_trace::wall_openings::patches_from_path(
+                        wall,
+                        &family,
+                        s.extent,
+                        &wall.points,
+                    ) {
+                        for patch in patches {
+                            entries.push(SpatialItem {
+                                bounds: spatial_bounds(envelope(&patch.ends)),
+                                id: bodies.len() as u64,
+                            });
+                            bodies.push(ContactBody {
+                                source,
+                                extent: patch.z,
+                                shape: ContactShape::Path(LineString::from(
+                                    patch.ends.map(|p| (p[0], p[1])).to_vec(),
+                                )),
+                            });
+                        }
+                    }
+                    continue;
                 }
-                footprint.intersects(&LineString::from(path))
             }
-            Kind::Beam if (h[0] - z).abs() < 1e-5 => footprint.intersects(&LineString::from(
-                c.points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>(),
-            )),
-            _ => false,
+            let shape = if s.kind == Kind::Slab {
+                ContactShape::Plate(Polygon::new(
+                    ring(&s.points),
+                    holes.remove(&s.id).unwrap_or_default(),
+                ))
+            } else {
+                let path = if s.kind == Kind::Support && s.closed {
+                    ring(&s.points)
+                } else {
+                    LineString::from(s.points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>())
+                };
+                ContactShape::Path(path)
+            };
+            entries.push(SpatialItem {
+                bounds: spatial_bounds(envelope(&s.points)),
+                id: bodies.len() as u64,
+            });
+            bodies.push(ContactBody {
+                source,
+                extent: s.extent,
+                shape,
+            });
         }
-    })
+        Self {
+            enabled: layout.is_some(),
+            levels: layout
+                .map_or_else(Vec::new, |l| l.levels.iter().map(|v| (v.id, v.z)).collect()),
+            sources,
+            bodies,
+            index: RTree::bulk_load(entries),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+struct ColumnInput {
+    id: u64,
+    master: Point,
+    outline: [Point; 4],
+    extent: [f64; 2],
+    floor: u64,
+}
+impl ColumnInput {
+    fn new(c: &Contour, section: &Section, layout: Option<&Layout>) -> Self {
+        Self {
+            id: c.id,
+            master: c.points[0],
+            outline: section_corners(c, section),
+            extent: layout.map_or([0., 0.], |l| l.extent(c)),
+            floor: layout.map_or(0, |l| l.owner(c.id)),
+        }
+    }
+    fn shares_end(&self, other: &Self) -> bool {
+        self.extent
+            .iter()
+            .any(|z| other.extent.iter().any(|v| (z - v).abs() < 1e-5))
+    }
+}
+struct CachedColumn {
+    input: ColumnInput,
+    footprint: Polygon<f64>,
+    raw: Vec<Joint>,
+}
+impl CachedColumn {
+    fn new(input: ColumnInput) -> Self {
+        Self {
+            footprint: Polygon::new(ring(&input.outline), vec![]),
+            input,
+            raw: vec![],
+        }
+    }
+}
+/// A drag changes one footprint, rather than rebuilding every slab polygon and
+/// testing every column against every source. Neighbouring columns are dirtied
+/// too: moving a column can create/remove their endpoint contacts.
+#[derive(Default)]
+pub(super) struct JointCache {
+    domain: Option<ContactDomain>,
+    columns: BTreeMap<u64, CachedColumn>,
+    order: Vec<u64>,
+    index: RTree<SpatialItem>,
+    revision: u64,
+    joints: Arc<Vec<Joint>>,
+    #[cfg(test)]
+    domain_builds: usize,
+    #[cfg(test)]
+    column_builds: usize,
+}
+impl JointCache {
+    pub(super) fn has_rigid_zone(&self, column: u64) -> bool {
+        self.columns.get(&column).is_some_and(|c| !c.raw.is_empty())
+    }
+    #[cfg(test)]
+    pub(super) fn rebuild_counts(&self) -> (usize, usize) {
+        (self.domain_builds, self.column_builds)
+    }
+    pub(super) fn refresh(
+        &mut self,
+        all: &[Contour],
+        sections: &BTreeMap<u64, Section>,
+        layout: Option<&Layout>,
+    ) -> (u64, Arc<Vec<Joint>>) {
+        let inputs = all
+            .iter()
+            .filter(|c| c.kind == Kind::Column && !c.points.is_empty())
+            .filter_map(|c| sections.get(&c.id).map(|s| ColumnInput::new(c, s, layout)))
+            .collect::<Vec<_>>();
+        if inputs.is_empty() {
+            if !self.order.is_empty() {
+                self.columns.clear();
+                self.order.clear();
+                self.index = RTree::new();
+                self.joints = Arc::new(vec![]);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return (self.revision, self.joints.clone());
+        }
+        let domain_changed = self.domain.as_ref().is_none_or(|d| !d.matches(all, layout));
+        let order = inputs.iter().map(|c| c.id).collect::<Vec<_>>();
+        let mut dirty = BTreeSet::new();
+        let current_ids = order.iter().copied().collect::<BTreeSet<_>>();
+        let mut changed = self
+            .columns
+            .iter()
+            .filter(|(id, _)| !current_ids.contains(*id))
+            .map(|(_, c)| c.input.clone())
+            .collect::<Vec<_>>();
+        for input in &inputs {
+            if self
+                .columns
+                .get(&input.id)
+                .is_none_or(|c| c.input != *input)
+            {
+                changed.push(input.clone());
+                if let Some(old) = self.columns.get(&input.id) {
+                    changed.push(old.input.clone());
+                }
+                dirty.insert(input.id);
+            }
+        }
+        if !domain_changed && changed.is_empty() && self.order == order {
+            return (self.revision, self.joints.clone());
+        }
+        // Query the previous footprints before replacing changed/deleted columns.
+        for input in &changed {
+            for entry in self
+                .index
+                .locate_in_envelope_intersecting(&spatial_bounds(envelope(&input.outline)))
+            {
+                if let Some(other) = self.columns.get(&entry.id) {
+                    if input.shares_end(&other.input) {
+                        dirty.insert(entry.id);
+                    }
+                }
+            }
+        }
+        self.columns.retain(|id, _| current_ids.contains(id));
+        for input in inputs {
+            if self.columns.get(&input.id).is_none_or(|c| c.input != input) {
+                self.columns.insert(input.id, CachedColumn::new(input));
+            }
+        }
+        self.order = order;
+        if !changed.is_empty() {
+            self.index = RTree::bulk_load(
+                self.columns
+                    .iter()
+                    .map(|(&id, c)| SpatialItem {
+                        bounds: spatial_bounds(envelope(&c.input.outline)),
+                        id,
+                    })
+                    .collect(),
+            );
+        }
+        // New footprints may touch one another, not just old footprints.
+        for input in &changed {
+            for entry in self
+                .index
+                .locate_in_envelope_intersecting(&spatial_bounds(envelope(&input.outline)))
+            {
+                if input.shares_end(&self.columns[&entry.id].input) {
+                    dirty.insert(entry.id);
+                }
+            }
+        }
+        if domain_changed {
+            self.domain = Some(ContactDomain::new(all, layout));
+            dirty.extend(self.order.iter().copied());
+            #[cfg(test)]
+            {
+                self.domain_builds += 1;
+            }
+        }
+        let domain = self.domain.as_ref().unwrap();
+        let rebuilt = dirty
+            .into_iter()
+            .filter_map(|id| {
+                self.columns.get(&id).map(|c| {
+                    let raw = column_joints(c, domain, &self.columns, &self.index);
+                    (id, raw)
+                })
+            })
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        {
+            self.column_builds += rebuilt.len();
+        }
+        for (id, raw) in rebuilt {
+            self.columns.get_mut(&id).unwrap().raw = raw;
+        }
+        let raw = self
+            .order
+            .iter()
+            .flat_map(|id| self.columns[id].raw.iter().cloned())
+            .collect();
+        self.joints = Arc::new(merge_joints(raw));
+        self.revision = self.revision.wrapping_add(1);
+        (self.revision, self.joints.clone())
+    }
+}
+fn column_joints(
+    c: &CachedColumn,
+    domain: &ContactDomain,
+    columns: &BTreeMap<u64, CachedColumn>,
+    index: &RTree<SpatialItem>,
+) -> Vec<Joint> {
+    let input = &c.input;
+    let bounds = envelope(&input.outline);
+    let query = spatial_bounds(bounds);
+    let mut levels = BTreeMap::<i64, u64>::new();
+    if domain.enabled {
+        // Slabs at the same Z retain source order, including their owner priority.
+        let mut bodies = domain
+            .index
+            .locate_in_envelope_intersecting(&query)
+            .map(|e| e.id as usize)
+            .collect::<Vec<_>>();
+        bodies.sort_unstable();
+        let mut ends = [false; 2];
+        for id in bodies {
+            let body = &domain.bodies[id];
+            let source = &domain.sources[body.source];
+            let slab_level = source.kind == Kind::Slab
+                && body.extent[0] >= input.extent[0] - 1e-6
+                && body.extent[0] <= input.extent[1] + 1e-6;
+            let contacts = input.extent.map(|z| match source.kind {
+                Kind::Slab | Kind::Beam => (body.extent[0] - z).abs() < 1e-5,
+                Kind::Support => z >= body.extent[0] - 1e-5 && z <= body.extent[1] + 1e-5,
+                _ => false,
+            });
+            if !slab_level && !contacts.into_iter().any(|v| v) {
+                continue;
+            }
+            let intersects = match &body.shape {
+                ContactShape::Plate(p) => c.footprint.intersects(p),
+                ContactShape::Path(p) => c.footprint.intersects(p),
+            };
+            if !intersects {
+                continue;
+            }
+            if slab_level {
+                levels.insert((body.extent[0] * 1e6).round() as i64, source.floor);
+            }
+            for (end, contact) in ends.iter_mut().zip(contacts) {
+                *end |= contact;
+            }
+        }
+        for entry in index.locate_in_envelope_intersecting(&query) {
+            if entry.id == input.id {
+                continue;
+            }
+            let other = &columns[&entry.id];
+            if input.shares_end(&other.input) && c.footprint.intersects(&other.footprint) {
+                for (end, z) in input.extent.iter().enumerate() {
+                    ends[end] |= other.input.extent.iter().any(|v| (z - v).abs() < 1e-5);
+                }
+            }
+        }
+        for (z, contact) in input.extent.into_iter().zip(ends) {
+            if contact {
+                let owner = domain
+                    .levels
+                    .iter()
+                    .find(|(_, v)| (v - z).abs() < 1e-6)
+                    .map_or(input.floor, |(id, _)| *id);
+                levels.entry((z * 1e6).round() as i64).or_insert(owner);
+            }
+        }
+    } else {
+        levels.insert(0, input.floor);
+    }
+    levels
+        .into_iter()
+        .map(|(z, floor)| Joint {
+            z: z as f64 / 1e6,
+            floor,
+            master: input.master,
+            bounds,
+            footprints: vec![Footprint {
+                column: input.id,
+                master: input.master,
+                bounds,
+                outline: input.outline.to_vec(),
+            }],
+            lower: input.extent[0],
+        })
+        .collect()
 }
 pub fn joints(
     all: &[Contour],
     sections: &BTreeMap<u64, Section>,
     layout: Option<&Layout>,
 ) -> Vec<Joint> {
-    let mut groups = vec![];
-    for c in all.iter().filter(|c| c.kind == Kind::Column) {
-        let (Some(&p), Some(section)) = (c.points.first(), sections.get(&c.id)) else {
-            continue;
-        };
-        let floor = layout.map_or(0, |l| l.owner(c.id));
-        let extent = layout.map_or([0., 0.], |l| l.extent(c));
-        let mut levels = BTreeMap::<i64, u64>::new();
-        if let Some(layout) = layout {
-            for slab in all.iter().filter(|c| c.kind == Kind::Slab) {
-                let at = layout.extent(slab)[0];
-                if at >= extent[0] - 1e-6
-                    && at <= extent[1] + 1e-6
-                    && plate_contact(c, section, slab, all)
-                {
-                    levels.insert((at * 1e6).round() as i64, layout.owner(slab.id));
-                }
-            }
-            for z in extent {
-                if end_contact(c, section, z, all, sections, layout) {
-                    let owner = layout
-                        .levels
-                        .iter()
-                        .find(|l| (l.z - z).abs() < 1e-6)
-                        .map_or(floor, |l| l.id);
-                    levels.entry((z * 1e6).round() as i64).or_insert(owner);
-                }
-            }
-        } else {
-            levels.insert(0, floor);
-        }
-        for (at, floor) in levels {
-            groups.push(Joint {
-                z: at as f64 / 1e6,
-                floor,
-                master: p,
-                bounds: envelope(&section_corners(c, section)),
-                outline: section_corners(c, section).to_vec(),
-                lower: extent[0],
-            });
-        }
-    }
-
+    JointCache::default()
+        .refresh(all, sections, layout)
+        .1
+        .as_ref()
+        .clone()
+}
+/// Connected rigid bodies retain each source section; wall opt-ins are
+/// independent of the global column-rigidity switch.
+pub fn rigid_joints(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: Option<&Layout>,
+    scene: Option<&shell::Scene>,
+    step: f64,
+) -> Vec<Joint> {
+    let mut groups = if settings.rigid_columns {
+        joints(all, &settings.columns, layout)
+    } else {
+        vec![]
+    };
+    groups.extend(
+        WallJointCache::default()
+            .refresh(all, settings, layout, scene, step)
+            .1
+            .iter()
+            .cloned(),
+    );
+    merge_joints(groups)
+}
+fn merge_joints(groups: Vec<Joint>) -> Vec<Joint> {
     // Build connected components once. Restarting the pairwise search after
     // every merge made large column libraries cubic in the number of joints.
     let mut parents = (0..groups.len()).collect::<Vec<_>>();
@@ -203,7 +660,11 @@ pub fn joints(
                 if a.bounds[1] > b.bounds[3] + 1e-6 || b.bounds[1] > a.bounds[3] + 1e-6 {
                     continue;
                 }
-                if outlines_intersect(&a.outline, &b.outline) {
+                if a.footprints.iter().any(|a| {
+                    b.footprints
+                        .iter()
+                        .any(|b| outlines_intersect(&a.outline, &b.outline))
+                }) {
                     let (a, b) = (root(&mut parents, i), root(&mut parents, j));
                     parents[b] = a;
                 }
@@ -218,16 +679,15 @@ pub fn joints(
                 a.master = b.master;
                 a.lower = b.lower;
             }
-            let same_outline = a.outline == b.outline;
             a.bounds = [
                 a.bounds[0].min(b.bounds[0]),
                 a.bounds[1].min(b.bounds[1]),
                 a.bounds[2].max(b.bounds[2]),
                 a.bounds[3].max(b.bounds[3]),
             ];
-            if !same_outline {
-                a.outline = corners(a.bounds).to_vec();
-            }
+            // The AABB is only a search accelerator. It is not rigid material:
+            // retain each actual section, including rotations and eccentricity.
+            a.footprints.extend(b.footprints);
         } else {
             merged.insert(key, b);
         }
@@ -240,6 +700,14 @@ pub fn meshing_sources(
     settings: &shell::Settings,
     layout: &mut Option<Layout>,
 ) -> Vec<Contour> {
+    meshing_sources_with_step(all, settings, layout, 500.)
+}
+pub fn meshing_sources_with_step(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: &mut Option<Layout>,
+    step: f64,
+) -> Vec<Contour> {
     let keep_column_axes = layout.is_some() && all.iter().any(|c| c.kind == Kind::RigidLink);
     let mut output = all
         .iter()
@@ -248,7 +716,7 @@ pub fn meshing_sources(
         .collect::<Vec<_>>();
     let mut id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
 
-    let js = joints(all, &settings.columns, layout.as_ref());
+    let js = rigid_joints(all, settings, layout.as_ref(), None, step);
     let mut additions = vec![];
     for c in all.iter().filter(|c| c.kind == Kind::Column) {
         if let Some(&p) = c.points.first() {
@@ -273,12 +741,17 @@ pub fn meshing_sources(
             }
         }
     }
-    if settings.rigid_columns {
-        for j in js {
-            additions.push((Kind::LoadPoint, vec![j.master], j.floor, j.z));
-            additions.push((Kind::Triangulation, j.outline.clone(), j.floor, j.z));
+    for j in js {
+        for footprint in j.footprints {
+            additions.push((Kind::LoadPoint, vec![footprint.master], j.floor, j.z));
+            additions.push((Kind::Triangulation, footprint.outline, j.floor, j.z));
         }
     }
+    additions.extend(
+        wall_rigid::outlines(all, settings, layout.as_ref(), step)
+            .into_iter()
+            .map(|(points, floor, z)| (Kind::Triangulation, points, floor, z)),
+    );
     for (kind, points, floor, z) in additions {
         let mut placement = super::model::Placement::default();
         if let Some(l) = layout.as_ref() {
@@ -299,7 +772,9 @@ pub fn meshing_sources(
             },
             closed: false,
         });
+        let support_open = kind == Kind::Triangulation && points.len() == 2;
         output.push(Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement,
             mesh_size_mm: 0.,
@@ -314,7 +789,7 @@ pub fn meshing_sources(
             parent: None,
             curves: vec![],
             grid: None,
-            support_open: false,
+            support_open,
             refinement: None,
             load,
         });
@@ -331,38 +806,30 @@ pub fn attach(
     mesh: &super::meshing::Mesh,
     all: &[Contour],
     settings: &shell::Settings,
-) {
+    mesh_step: f64,
+) -> Result<(), String> {
     let layout = mesh.building.as_ref().map(|d| &d.layout);
     let free_ids = all
         .iter()
         .filter(|c| c.is_free_beam())
         .map(|c| c.id)
         .collect::<std::collections::BTreeSet<_>>();
-    let free_beam_ids = &free_ids;
     let beam_nodes: rstar::RTree<[f64; 3]> = rstar::RTree::bulk_load(
         mesh.building
             .iter()
             .flat_map(|data| {
-                data.beams
-                    .iter()
-                    .filter(move |beam| free_beam_ids.contains(&beam.id))
-                    .flat_map(move |beam| {
-                        beam.nodes.map(|n| {
-                            let [x, y] = mesh.nodes[n].xy;
-                            [x, y, data.z[n]]
-                        })
+                data.beams.iter().flat_map(move |beam| {
+                    beam.nodes.map(|n| {
+                        let [x, y] = mesh.nodes[n].xy;
+                        [x, y, data.z[n]]
                     })
+                })
             })
             .collect(),
     );
     let load_pins = rstar::RTree::bulk_load(layout.map_or_else(Vec::new, |layout| {
         all.iter()
-            .filter(|c| {
-                c.kind == Kind::LoadPoint
-                    && c.load
-                        .as_ref()
-                        .is_some_and(|l| l.moment || l.mesh_constraint || l.direction.index() != 2)
-            })
+            .filter(|c| matches!(c.kind, Kind::LoadPoint | Kind::PointRestraint))
             .filter_map(|c| {
                 c.points
                     .first()
@@ -382,7 +849,7 @@ pub fn attach(
         let extent = layout
             .map(|l| l.extent(c))
             .unwrap_or_else(|| settings.extent());
-        let zs = if layout.is_some() {
+        let mut zs = if layout.is_some() {
             let mut zs = vec![extent[0], extent[1]];
             zs.extend(
                 all.iter()
@@ -394,7 +861,8 @@ pub fn attach(
                 zs.extend(
                     data.rigid_links
                         .iter()
-                        .filter_map(|s| (s.master.owner == c.id).then_some(s.master.xyz[2])),
+                        .flat_map(|s| std::iter::once(&s.master).chain(&s.slaves))
+                        .filter_map(|a| (a.owner == c.id).then_some(a.xyz[2])),
                 );
                 let query = rstar::AABB::from_corners(
                     [p[0] - tolerance, p[1] - tolerance, extent[0]],
@@ -421,6 +889,21 @@ pub fn attach(
         } else {
             vec![0.]
         };
+        if c.placement.column_subdivide && zs.len() > 1 {
+            let step = c.mesh_step(mesh_step);
+            if !step.is_finite() || step <= 0. {
+                return Err("Размер КЭ колонны должен быть положительным".into());
+            }
+            let mut levels = vec![zs[0]];
+            for pair in zs.windows(2) {
+                let count = (((pair[1] - pair[0]) / step - 1e-10).ceil() as usize).max(1);
+                levels.extend(
+                    (1..count).map(|i| pair[0] + (pair[1] - pair[0]) * i as f64 / count as f64),
+                );
+                levels.push(pair[1]);
+            }
+            zs = levels;
+        }
         let mut nodes = vec![];
         for z in zs {
             let xyz = [p[0], p[1], z];
@@ -472,6 +955,7 @@ pub fn attach(
             }
         }
     }
+    Ok(())
 }
 #[derive(Clone)]
 pub struct Rigid {
@@ -484,13 +968,12 @@ pub fn rigid(
     mesh: &super::meshing::Mesh,
     scene: &shell::Scene,
 ) -> Vec<Rigid> {
-    if !settings.rigid_columns {
-        return vec![];
-    }
-    joints(
+    rigid_joints(
         all,
-        &settings.columns,
+        settings,
         mesh.building.as_ref().map(|d| &d.layout),
+        Some(scene),
+        mesh.building.as_ref().map_or(500., |d| d.wall_mesh_step),
     )
     .iter()
     .filter_map(|j| {
@@ -724,6 +1207,7 @@ mod tests {
     };
     fn c(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -743,8 +1227,321 @@ mod tests {
             load: None,
         }
     }
+    fn column_attachment_mesh(all: &[Contour]) -> super::super::meshing::Mesh {
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: all.iter().map(|c| (c.id, 1)).collect(),
+            ..Default::default()
+        };
+        super::super::meshing::Mesh {
+            building: Some(
+                serde_json::from_value(serde_json::json!({
+                    "layout": layout, "z": [], "node_floors": [], "element_floors": [],
+                    "element_slabs": [], "walls": [], "beams": []
+                }))
+                .unwrap(),
+            ),
+            nodes: vec![],
+            quads: vec![],
+            elements: vec![],
+            edges: vec![],
+            constrained_nodes: Default::default(),
+            constrained_edges: Default::default(),
+            support_boundary: Default::default(),
+        }
+    }
     #[test]
-    fn eccentric_columns_choose_lower_master_and_bounding_box() {
+    fn column_subdivision_is_opt_in_and_uses_project_or_individual_step() {
+        let mut all = vec![c(1, Kind::Column, vec![[0., 0.]])];
+        let mesh = column_attachment_mesh(&all);
+        let mut settings = shell::Settings::default();
+        settings.columns.insert(
+            1,
+            Section {
+                width_mm: 250.,
+                material: crate::plan_trace::stiffness::column_material(),
+            },
+        );
+        for (enabled, size, expected) in [(false, 100., 1), (true, 0., 6), (true, 750., 4)] {
+            all[0].placement.column_subdivide = enabled;
+            all[0].mesh_size_mm = size;
+            let mut scene = shell::Scene::default();
+            attach(&mut scene, &mesh, &all, &settings, 500.).unwrap();
+            assert_eq!(scene.beams.len(), expected);
+            assert!(scene.beams.iter().all(|beam| beam.id == 1));
+            let z = scene.support_nodes[&1]
+                .iter()
+                .map(|&n| scene.xyz[n][2])
+                .collect::<Vec<_>>();
+            let step = 3000. / expected as f64;
+            assert_eq!(
+                z,
+                (0..=expected).map(|i| i as f64 * step).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn column_subdivision_off_keeps_plate_beam_force_restraint_and_rigid_link_nodes() {
+        use crate::plan_trace::{
+            building_mesh::Beam,
+            meshing::Node,
+            rigid_links::{Attachment, Station},
+        };
+        let mut all = vec![
+            c(1, Kind::Column, vec![[0., 0.]]),
+            c(
+                2,
+                Kind::Slab,
+                vec![
+                    [-1000., -1000.],
+                    [1000., -1000.],
+                    [1000., 1000.],
+                    [-1000., 1000.],
+                ],
+            ),
+            c(3, Kind::LoadPoint, vec![[0., 0.]]),
+            c(4, Kind::PointRestraint, vec![[0., 0.]]),
+            c(5, Kind::Beam, vec![[0., 0.], [1000., 0.]]),
+        ];
+        all[0].mesh_size_mm = 100.;
+        for (contour, z) in all.iter_mut().skip(1).zip([900., 1200., 1500., 1800.]) {
+            contour.placement.slab.offset_mm = z;
+        }
+        let mut mesh = column_attachment_mesh(&all);
+        mesh.nodes = vec![
+            Node {
+                id: 1,
+                xy: [0., 0.],
+            },
+            Node {
+                id: 2,
+                xy: [1000., 0.],
+            },
+        ];
+        let data = mesh.building.as_mut().unwrap();
+        data.z = vec![1800.; 2];
+        data.node_floors = vec![1; 2];
+        data.beams.push(Beam {
+            id: 5,
+            nodes: [0, 1],
+            roll_angle_rad: 0.,
+        });
+        data.rigid_links = vec![
+            Station {
+                contour: 6,
+                master: Attachment {
+                    owner: 1,
+                    xyz: [0., 0., 2400.],
+                },
+                slaves: vec![Attachment {
+                    owner: 2,
+                    xyz: [1000., 0., 2400.],
+                }],
+            },
+            Station {
+                contour: 7,
+                master: Attachment {
+                    owner: 2,
+                    xyz: [1000., 0., 2100.],
+                },
+                slaves: vec![Attachment {
+                    owner: 1,
+                    xyz: [0., 0., 2100.],
+                }],
+            },
+        ];
+        let mut settings = shell::Settings::default();
+        settings.columns.insert(
+            1,
+            Section {
+                width_mm: 250.,
+                material: crate::plan_trace::stiffness::column_material(),
+            },
+        );
+        let mut scene = shell::Scene {
+            xyz: vec![[0., 0., 1800.], [1000., 0., 1800.]],
+            plan: vec![0, 1],
+            ..Default::default()
+        };
+        attach(&mut scene, &mesh, &all, &settings, 200.).unwrap();
+        let nodes = &scene.support_nodes[&1];
+        assert_eq!(
+            nodes.iter().map(|&n| scene.xyz[n][2]).collect::<Vec<_>>(),
+            [0., 900., 1200., 1500., 1800., 2100., 2400., 3000.]
+        );
+        assert!(nodes.contains(&0)); // The beam's existing physical endpoint is reused.
+        assert_eq!(scene.beams.len(), 7);
+    }
+    fn cached_contact_fixture() -> (Vec<Contour>, BTreeMap<u64, Section>, Layout) {
+        let mut all = vec![c(
+            100,
+            Kind::Slab,
+            vec![[0., 0.], [100000., 0.], [100000., 10000.], [0., 10000.]],
+        )];
+        let mut sections = BTreeMap::new();
+        let mut layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            ..Default::default()
+        };
+        layout.owners.insert(100, 1);
+        for id in 1..=32 {
+            all.push(c(id, Kind::Column, vec![[id as f64 * 2000., 2000.]]));
+            layout.owners.insert(id, 1);
+            sections.insert(
+                id,
+                Section {
+                    width_mm: 250.,
+                    material: crate::plan_trace::stiffness::column_material(),
+                },
+            );
+        }
+        (all, sections, layout)
+    }
+    #[test]
+    fn joint_cache_rebuilds_only_moved_column_and_ignores_material_and_name() {
+        let (mut all, mut sections, layout) = cached_contact_fixture();
+        let mut cache = JointCache::default();
+        let (revision, first) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(first.len(), 32);
+        assert_eq!(cache.column_builds, 32);
+        assert_eq!(cache.domain_builds, 1);
+        let material = &mut sections.get_mut(&1).unwrap().material;
+        material.e_mpa *= 2.;
+        material.nu = 0.25;
+        material.weight.value = 0.;
+        all[1].name = "renamed".into();
+        let (same, again) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(same, revision);
+        assert!(Arc::ptr_eq(&first, &again));
+        all[1].points[0][0] += 50.;
+        let (_, moved) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(cache.column_builds, 33);
+        assert_eq!(cache.domain_builds, 1);
+        assert_eq!(moved.as_ref(), &joints(&all, &sections, Some(&layout)));
+        assert_eq!(moved[0].master, [2050., 2000.]);
+        assert_eq!(&moved[1..], &first[1..]);
+        sections.get_mut(&1).unwrap().width_mm += 100.;
+        let (_, wider) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(cache.column_builds, 34);
+        assert_eq!(wider[0].bounds, [1875., 1625., 2225., 2375.]);
+    }
+    #[test]
+    fn joint_cache_invalidates_when_parent_hole_or_plate_changes() {
+        let (mut all, sections, mut layout) = cached_contact_fixture();
+        let mut hole = c(
+            101,
+            Kind::Hole,
+            vec![
+                [1500., 1500.],
+                [2500., 1500.],
+                [2500., 2500.],
+                [1500., 2500.],
+            ],
+        );
+        hole.parent = Some(100);
+        all.push(hole);
+        layout.owners.insert(101, 1);
+        let mut cache = JointCache::default();
+        let (_, with_hole) = cache.refresh(&all, &sections, Some(&layout));
+        assert!(!with_hole.iter().any(|j| j.master == [2000., 2000.]));
+        for p in &mut all.last_mut().unwrap().points {
+            p[1] += 5000.;
+        }
+        let (_, without_hole) = cache.refresh(&all, &sections, Some(&layout));
+        assert!(without_hole.iter().any(|j| j.master == [2000., 2000.]));
+        assert_eq!(cache.domain_builds, 2);
+        for p in &mut all[0].points {
+            p[1] += 20000.;
+        }
+        let (_, remote) = cache.refresh(&all, &sections, Some(&layout));
+        assert!(remote.is_empty());
+        assert_eq!(cache.domain_builds, 3);
+    }
+
+    #[test]
+    fn wall_opening_joint_cache_never_connects_column_through_a_void() {
+        let mut wall = c(100, Kind::Support, vec![[0., 0.], [4000., 0.]]);
+        wall.support_open = true;
+        let mut opening = c(101, Kind::WallOpening, vec![[1500., 0.], [2500., 0.]]);
+        opening.parent = Some(100);
+        opening.placement.wall_opening_height_mm = 3000.;
+        let mut all = vec![c(1, Kind::Column, vec![[2000., 0.]]), wall, opening];
+        let section = Section {
+            width_mm: 250.,
+            material: crate::plan_trace::stiffness::column_material(),
+        };
+        let sections = BTreeMap::from([(1, section)]);
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: BTreeMap::from([(1, 1), (100, 1), (101, 1)]),
+            ..Default::default()
+        };
+        let mut cache = JointCache::default();
+        let (_, empty) = cache.refresh(&all, &sections, Some(&layout));
+        assert!(empty.is_empty());
+        all[2].placement.wall_opening_height_mm = 2000.;
+        let (_, lintel) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(lintel.len(), 1);
+        assert_eq!(lintel[0].z, 3000.);
+        assert_eq!(cache.domain_builds, 2);
+        all[2].placement.wall_opening_bottom_mm = 1000.;
+        let (_, sill) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(sill.len(), 1);
+        assert_eq!(sill[0].z, 0.);
+        assert_eq!(cache.domain_builds, 3);
+    }
+    #[test]
+    fn joint_cache_refreshes_neighbour_end_contact_and_merges_after_move_or_delete() {
+        let mut all = vec![
+            c(1, Kind::Column, vec![[0., 0.]]),
+            c(2, Kind::Column, vec![[100., 0.]]),
+        ];
+        let section = Section {
+            width_mm: 250.,
+            material: crate::plan_trace::stiffness::column_material(),
+        };
+        let sections = BTreeMap::from([(1, section.clone()), (2, section)]);
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: BTreeMap::from([(1, 1), (2, 1)]),
+            ..Default::default()
+        };
+        let mut cache = JointCache::default();
+        let (_, touching) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(touching.len(), 2);
+        assert_eq!(touching[0].bounds, [-125., -375., 225., 375.]);
+        all[1].points[0][0] = 1000.;
+        let (_, separated) = cache.refresh(&all, &sections, Some(&layout));
+        assert!(separated.is_empty());
+        assert_eq!(cache.column_builds, 4);
+        all[1].points[0][0] = 100.;
+        let (_, touching_again) = cache.refresh(&all, &sections, Some(&layout));
+        assert_eq!(touching_again.as_ref(), touching.as_ref());
+        assert_eq!(cache.column_builds, 6);
+        all.pop();
+        let (_, single) = cache.refresh(&all, &sections, Some(&layout));
+        assert!(single.is_empty());
+        assert_eq!(cache.column_builds, 7);
+    }
+    #[test]
+    fn eccentric_columns_keep_each_footprint_and_exclude_empty_envelope_corners() {
         let all = vec![
             c(1, Kind::Column, vec![[0., 0.]]),
             c(2, Kind::Column, vec![[100., 50.]]),
@@ -777,6 +1574,79 @@ mod tests {
         let g = groups.iter().find(|g| g.z == 3000.).unwrap();
         assert_eq!(g.master, [0., 0.]);
         assert_eq!(g.bounds, [-125., -375., 225., 425.]);
+        assert_eq!(g.footprints.len(), 2);
+        assert_eq!(g.footprints[0].column, 1);
+        assert_eq!(g.footprints[1].column, 2);
+        assert_eq!(g.footprints[0].master, [0., 0.]);
+        assert_eq!(g.footprints[1].master, [100., 50.]);
+        assert!(contains(g, [0., 0.]) && contains(g, [100., 50.]));
+        assert!(
+            !contains(g, [-125., 425.]),
+            "the joint AABB must not become rigid material"
+        );
+        assert!(!contains(g, [225., -375.]));
+        let settings = shell::Settings {
+            rigid_columns: true,
+            columns: BTreeMap::from([
+                (
+                    1,
+                    Section {
+                        width_mm: 250.,
+                        material: crate::plan_trace::stiffness::column_material(),
+                    },
+                ),
+                (
+                    2,
+                    Section {
+                        width_mm: 250.,
+                        material: crate::plan_trace::stiffness::column_material(),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let mut source_layout = Some(layout.clone());
+        let sources = meshing_sources(&all, &settings, &mut source_layout);
+        let boundaries = sources
+            .iter()
+            .filter(|c| c.kind == Kind::Triangulation)
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries.len(), 2);
+        for f in &g.footprints {
+            assert!(boundaries.iter().any(|c| c.points == f.outline));
+        }
+        let mesh = super::super::meshing::Mesh {
+            building: Some(Box::new(super::super::building_mesh::Data {
+                layout,
+                wall_mesh_step: 0.,
+                wall_mesh: None,
+                wall_quads: vec![],
+                wall_quad_options: Default::default(),
+                contacts: vec![],
+                rigid_links: vec![],
+                z: vec![],
+                node_floors: vec![],
+                element_floors: vec![],
+                element_slabs: vec![],
+                walls: vec![],
+                beams: vec![],
+            })),
+            nodes: vec![],
+            quads: vec![],
+            elements: vec![],
+            edges: vec![],
+            constrained_nodes: Default::default(),
+            constrained_edges: Default::default(),
+            support_boundary: Default::default(),
+        };
+        let scene = shell::Scene {
+            xyz: vec![[0., 0., 3000.], [100., 50., 3000.], [-125., 425., 3000.]],
+            ..Default::default()
+        };
+        let links = rigid(&all, &settings, &mesh, &scene);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].master, 0);
+        assert_eq!(links[0].nodes, vec![0, 1]);
     }
     #[test]
     fn building_columns_rigid_joints_balance_and_follow_exact_kinematics() {
@@ -872,7 +1742,7 @@ mod tests {
             &[LoadCase::new(1)],
             10.,
             500.,
-            fem::ElementType::Dkt,
+            fem::ElementType::Mindlin,
             &settings,
         )
         .unwrap();

@@ -221,12 +221,29 @@ fn noded_lines(
 
 pub fn build(all: &[Contour], layout: Option<&Layout>, legacy: [f64; 2]) -> Result<Graph, String> {
     let mut faces = vec![];
+    let mut openings = BTreeMap::<u64, Vec<Contour>>::new();
+    let wall_sources = all
+        .iter()
+        .filter(|c| c.kind == Kind::Support)
+        .map(|c| (c.id, c))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for hole in all.iter().filter(|c| c.kind == Kind::WallOpening) {
+        let parent = hole
+            .parent
+            .and_then(|id| wall_sources.get(&id))
+            .ok_or("Сначала выберите стену для отверстия")?;
+        super::wall_openings::validate_parent(hole, parent)?;
+        openings
+            .entry(hole.parent.unwrap())
+            .or_default()
+            .push(hole.clone());
+    }
     for c in all
         .iter()
         .filter(|c| matches!(c.kind, Kind::Slab | Kind::Support))
     {
         let h = height(c, layout, legacy);
-        let mut path = c.points.clone();
+        let path = c.points.clone();
         if path.len() < 2 {
             continue;
         }
@@ -259,17 +276,38 @@ pub fn build(all: &[Contour], layout: Option<&Layout>, legacy: [f64; 2]) -> Resu
                 height: h,
             });
         } else {
-            if c.closed() {
-                path.push(path[0]);
-            }
-            for e in path.windows(2) {
+            let children = openings.get(&c.id).map_or(&[][..], Vec::as_slice);
+            // The legacy planar contact graph represents a wall by a trace at
+            // Z=0 before an extrusion height has been selected.
+            let patches = if (h[1] - h[0]).abs() <= super::building_mesh::WELD_TOLERANCE_MM
+                && children.is_empty()
+            {
+                let mut path = path.clone();
+                if c.closed() && path.first() != path.last() {
+                    path.push(path[0]);
+                }
+                path.windows(2)
+                    .map(|e| super::wall_openings::Patch {
+                        ends: [e[0], e[1]],
+                        z: h,
+                    })
+                    .collect()
+            } else {
+                super::wall_openings::patches_from_path(c, children, h, &path)?
+            };
+            for patch in patches {
+                let [a, b] = patch.ends;
+                let [lo, hi] = patch.z;
                 faces.push(Face {
                     id: c.id,
                     kind: c.kind,
-                    bounds: bounds(e),
-                    path: e.to_vec(),
+                    bounds: rstar::AABB::from_corners(
+                        [a[0].min(b[0]) - 1e-5, a[1].min(b[1]) - 1e-5, lo - 1e-5],
+                        [a[0].max(b[0]) + 1e-5, a[1].max(b[1]) + 1e-5, hi + 1e-5],
+                    ),
+                    path: patch.ends.to_vec(),
                     domain: None,
-                    height: h,
+                    height: patch.z,
                 });
             }
         }
@@ -875,6 +913,7 @@ mod contact_arrangement_regression {
 
     fn contour(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

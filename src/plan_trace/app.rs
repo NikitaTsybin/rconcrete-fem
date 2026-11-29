@@ -1,5 +1,7 @@
 #[path = "alternative_stiffness.rs"]
 mod alternative_stiffness;
+#[path = "axes.rs"]
+mod axes;
 #[path = "building.rs"]
 mod building;
 #[path = "column_render.rs"]
@@ -8,6 +10,8 @@ mod column_render;
 mod context_menu;
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[path = "fe_properties.rs"]
+mod fe_properties;
 #[path = "foundation_ui.rs"]
 mod foundation_ui;
 #[path = "intersections_ui.rs"]
@@ -43,6 +47,10 @@ mod support_extents;
 mod vertical_conversion;
 #[path = "vertical_merge.rs"]
 mod vertical_merge;
+#[path = "wall_opening_ui.rs"]
+mod wall_opening_ui;
+#[path = "wall_source.rs"]
+mod wall_source;
 #[cfg(target_arch = "wasm32")]
 use crate::plan_trace::platform::dialog as rfd;
 use web_time::Instant;
@@ -61,6 +69,9 @@ mod contour_filter;
 mod contour_merge;
 #[path = "contour_reuse.rs"]
 mod contour_reuse;
+#[cfg(test)]
+#[path = "current_queue_tests.rs"]
+mod current_queue_tests;
 #[path = "draw_order.rs"]
 mod draw_order;
 #[path = "drawing_flags.rs"]
@@ -69,8 +80,12 @@ pub(super) mod drawing_flags;
 mod dxf_contours;
 #[path = "dynamic_input.rs"]
 mod dynamic_input;
+#[path = "generator.rs"]
+mod generator;
 #[path = "hover_pick.rs"]
 mod hover_pick;
+#[path = "linked_floors.rs"]
+mod linked_floors;
 #[path = "lira_export_ui.rs"]
 mod lira_export_ui;
 #[path = "load_menu.rs"]
@@ -81,12 +96,16 @@ mod load_mosaics;
 mod load_value_edit;
 #[path = "measurements.rs"]
 mod measurements;
+#[path = "pdf_vector_gpu.rs"]
+mod pdf_vector_gpu;
 #[path = "reinforcement_ui.rs"]
 mod reinforcement_ui;
 #[path = "result_gpu.rs"]
 mod result_gpu;
 #[path = "rounding.rs"]
 mod rounding;
+#[path = "saf_export.rs"]
+mod saf_export;
 #[path = "scale_context.rs"]
 mod scale_context;
 #[path = "scaling.rs"]
@@ -115,10 +134,22 @@ mod spatial_summation;
 mod spatial_ui;
 #[path = "spatial_underlays.rs"]
 mod spatial_underlays;
+#[path = "spf_export.rs"]
+mod spf_export;
+#[path = "spf_import.rs"]
+mod spf_import;
+#[path = "spf_reader.rs"]
+mod spf_reader;
+#[path = "spf_writer.rs"]
+mod spf_writer;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use solver_job::worker_run as solver_worker_run;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use solver_job::worker_run_bytes as solver_worker_run_bytes;
+#[path = "boundary_alignment.rs"]
+mod boundary_alignment;
+#[path = "mesh_numbers.rs"]
+mod mesh_numbers;
 #[path = "spatial_world.rs"]
 mod spatial_world;
 #[path = "stiffness_ui.rs"]
@@ -373,6 +404,8 @@ mod fem_ui;
 mod performance;
 #[path = "project_ui.rs"]
 mod project_ui;
+#[path = "revit_bridge.rs"]
+mod revit_bridge;
 struct App {
     view_visibility: object_visibility::State,
     building_sync: building::ObjectSync,
@@ -390,12 +423,20 @@ struct App {
     support_height: super::fem::shell::Settings,
     spatial: spatial_ui::View,
     project_path: Option<PathBuf>,
+    revit_identity: revit_bridge::Identity,
     #[cfg(target_arch = "wasm32")]
     opfs: project_ui::opfs::State,
+    #[cfg(target_arch = "wasm32")]
+    revit_bridge: revit_bridge::State,
     saved_project_state: Option<Vec<u8>>,
     close_confirm: bool,
     close_allowed: bool,
     lira_export_job: Option<lira_export_ui::Job>,
+    saf_export: saf_export::State,
+    spf_export: spf_export::State,
+    spf_source: Option<spf_import::Source>,
+    spf_dialog: Option<spf_import::Dialog>,
+    generator: generator::State,
     perf: performance::Perf,
     schema_analysis: schema_analysis::State,
     mesh_generation: u64,
@@ -431,6 +472,8 @@ struct App {
     iso_displacements: bool,
     point_size: f32,
     result_field: usize,
+    load_result_direction: crate::plan_trace::loads::Direction,
+    load_result_moment: bool,
     displacement_axes: u8,
     show_results: bool,
     show_result_values: bool,
@@ -450,7 +493,7 @@ struct App {
     combinations: Vec<super::load_combinations::Combination>,
     next_combination: u64,
     input_locked: bool,
-    locks_before_auto: Option<([bool; 3], [bool; 9])>,
+    locks_before_auto: Option<([bool; 3], [bool; 10])>,
     dynamic_length: String,
     dynamic_aim: Option<Point>,
     dynamic_rectangle: [String; 2],
@@ -473,8 +516,10 @@ struct App {
     right_open: bool,
     contour_locks: [bool; 3],
     loads_locked: bool,
-    column_spider_cache: std::cell::RefCell<Option<(Vec<u8>, Vec<(Point, Vec<Point>, f64)>)>>,
-    column_joint_cache: std::cell::RefCell<Option<(Vec<u8>, Vec<super::columns::Joint>)>>,
+    column_spider_cache: std::cell::RefCell<Option<column_render::SpiderCache>>,
+    column_drag_spiders: std::cell::RefCell<Option<column_render::DragSpiders>>,
+    column_joint_cache: std::cell::RefCell<super::columns::JointCache>,
+    wall_joint_cache: std::cell::RefCell<super::columns::WallJointCache>,
     mesh_column_signature: column_render::MeshSections,
     columns_locked: bool,
     columns_selectable: bool,
@@ -513,6 +558,8 @@ struct App {
     fe_mesh: Option<super::meshing::Mesh>,
     mesh_input: Vec<Contour>,
     mesh_partial: bool,
+    mesh_scope: Option<std::collections::BTreeSet<u64>>,
+    mesh_requested_scope: Option<std::collections::BTreeSet<u64>>,
     mesh_size: f64,
     mesh_options: super::quad_mesh::Options,
     mesh_requested_options: super::quad_mesh::Options,
@@ -538,6 +585,8 @@ struct App {
     pdf_load: Option<mpsc::Receiver<Result<Option<underlay_ui::PdfImport>, String>>>,
     pdf_choice: Option<underlay_ui::PdfChoice>,
     pdf_textures: BTreeMap<u64, egui::TextureHandle>,
+    pdf_tiles: std::cell::RefCell<super::pdf_tiles::Cache>,
+    pdf_vectors: std::cell::RefCell<super::pdf_vector_cache::Cache>,
     drawing: Option<Drawing>,
     index: Index,
     fe_snap_index: Index,
@@ -554,6 +603,7 @@ struct App {
     measurements: measurements::Tool,
     rounding_step: f64,
     rounding_options: rounding::Options,
+    boundary_alignment: boundary_alignment::State,
     gmsh_exe: String,
     sections: sections::State,
     slab_cuts: slab_cuts::State,
@@ -561,7 +611,7 @@ struct App {
     rectify_angle_deg: f64,
     selection_ids: std::collections::BTreeSet<u64>,
     tree_load_selection: std::collections::BTreeSet<u64>,
-    selection_filter: [bool; 14],
+    selection_filter: [bool; 16],
     contour_filter: contour_filter::State,
     fe_selection: selection::FeSelection,
     selection_all_floors: bool,
@@ -580,10 +630,13 @@ struct App {
     contour_colors: [[u8; 3]; 3],
     drawing_flags_open: bool,
     properties: object_properties::State,
+    fe_properties: fe_properties::State,
+    wall_opening: wall_opening_ui::State,
     drawing_visibility: drawing_flags::Visibility,
     slab_opacity: f32,
     slab_cache: Option<Vec<(u64, [Point; 3])>>,
     show_dxf: bool,
+    vector_pdf: bool,
     show_text: bool,
     contrast_text: bool,
     drag: Option<VertexDrag>,
@@ -604,6 +657,7 @@ struct App {
     frames: usize,
     started: Instant,
     capture_requested: bool,
+    capture_received: bool,
 }
 impl Default for App {
     fn default() -> Self {
@@ -628,12 +682,20 @@ impl Default for App {
             },
             spatial: Default::default(),
             project_path: None,
+            revit_identity: Default::default(),
             #[cfg(target_arch = "wasm32")]
             opfs: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            revit_bridge: Default::default(),
             saved_project_state: None,
             close_confirm: false,
             close_allowed: false,
             lira_export_job: None,
+            saf_export: saf_export::State::default(),
+            spf_export: spf_export::State::default(),
+            spf_source: None,
+            spf_dialog: None,
+            generator: generator::State::default(),
             perf: performance::Perf::default(),
             schema_analysis: Default::default(),
             mesh_generation: 0,
@@ -677,13 +739,15 @@ impl Default for App {
             length_view: 0,
             length_scales: std::array::from_fn(|_| super::result_scale::Scale::default()),
             length_axis_y: true,
-            element_type: super::fem::ElementType::Dkt,
+            element_type: super::fem::ElementType::Mindlin,
             result_unit_factor: 0.1,
             iso_efforts: false,
             membrane_area: false,
             iso_displacements: true,
             point_size: 10.,
             result_field: 0,
+            load_result_direction: crate::plan_trace::loads::Direction::Z,
+            load_result_moment: false,
             displacement_axes: 0b111,
             show_results: true,
             show_result_values: false,
@@ -715,7 +779,9 @@ impl Default for App {
             contour_locks: [false; 3],
             loads_locked: false,
             column_spider_cache: Default::default(),
+            column_drag_spiders: Default::default(),
             column_joint_cache: Default::default(),
+            wall_joint_cache: Default::default(),
             mesh_column_signature: Default::default(),
             columns_locked: false,
             columns_selectable: true,
@@ -754,6 +820,8 @@ impl Default for App {
             fe_mesh: None,
             mesh_input: vec![],
             mesh_partial: false,
+            mesh_scope: None,
+            mesh_requested_scope: None,
             mesh_size: 500.,
             mesh_options: Default::default(),
             mesh_requested_options: Default::default(),
@@ -779,6 +847,8 @@ impl Default for App {
             pdf_load: None,
             pdf_choice: None,
             pdf_textures: BTreeMap::new(),
+            pdf_tiles: Default::default(),
+            pdf_vectors: Default::default(),
             drawing: None,
             index: Index::default(),
             fe_snap_index: Index::default(),
@@ -795,6 +865,7 @@ impl Default for App {
             measurements: measurements::Tool::default(),
             rounding_step: rounding::default_step(),
             rounding_options: Default::default(),
+            boundary_alignment: Default::default(),
             gmsh_exe: super::mesh_backend::saved_path(),
             sections: Default::default(),
             slab_cuts: Default::default(),
@@ -821,10 +892,13 @@ impl Default for App {
             contour_colors: drawing_flags::default_contour_colors(),
             drawing_flags_open: false,
             properties: Default::default(),
+            fe_properties: Default::default(),
+            wall_opening: Default::default(),
             drawing_visibility: drawing_flags::Visibility::default(),
             slab_opacity: 0.6,
             slab_cache: None,
             show_dxf: true,
+            vector_pdf: true,
             show_text: true,
             contrast_text: true,
             drag: None,
@@ -845,6 +919,7 @@ impl Default for App {
             frames: 0,
             started: Instant::now(),
             capture_requested: false,
+            capture_received: false,
         }
     }
 }
@@ -1025,6 +1100,17 @@ impl App {
                                     axis.label(moment),
                                 );
                             }
+                            if self.mode == Some(Kind::LoadLine) {
+                                use crate::plan_trace::loads::Direction;
+                                ui.selectable_value(
+                                    &mut self.new_load_direction,
+                                    Direction::NormalXoy,
+                                    Direction::NormalXoy.label(false),
+                                )
+                                .on_hover_text(
+                                    "Положительная нагрузка направлена влево по ходу линии",
+                                );
+                            }
                         });
                     if !moment {
                         ui.small("+Z: вниз");
@@ -1054,6 +1140,11 @@ impl App {
                             )
                             .clicked()
                         {
+                            if kind != Kind::LoadLine
+                                && self.new_load_direction == super::loads::Direction::NormalXoy
+                            {
+                                self.new_load_direction = super::loads::Direction::Z;
+                            }
                             self.begin(kind);
                             self.new_load_moment = moment && self.mode == Some(Kind::LoadPoint);
                         }
@@ -1073,6 +1164,7 @@ impl App {
                 let mut select = None;
                 let mut remove = None;
                 let mut load_mesh_edit = None;
+                let mut load_direction_edit = None;
                 let units = self.load_units;
                 let gravity = self.gravity;
                 let active = self.active_load;
@@ -1131,7 +1223,7 @@ impl App {
                         egui::Grid::new(("active_case_loads", floor_id))
                             .striped(true)
                             .show(ui, |ui| {
-                                for label in ["Нагрузка", "Расчетная", "На виде", "Сетка", ""]
+                                for label in ["Нагрузка", "Расчетная", "Направление", "Сетка", ""]
                                 {
                                     ui.label(label);
                                 }
@@ -1195,16 +1287,41 @@ impl App {
                                             data.magnitude =
                                                 super::loads::Magnitude { value, units };
                                         }
-                                        ui.label(
-                                            display_factor
-                                                .map(|f| {
-                                                    format!(
-                                                        "{:.2}",
-                                                        data.magnitude.in_units(units, gravity) * f
-                                                    )
+                                        let mut direction = data.direction;
+                                        let response = ui
+                                            .add_enabled_ui(!locked, |ui| {
+                                                use super::loads::Direction;
+                                                egui::ComboBox::from_id_salt((
+                                                    "load_direction",
+                                                    c.id,
+                                                ))
+                                                .selected_text(direction.label(data.moment))
+                                                .show_ui(ui, |ui| {
+                                                    for axis in [
+                                                        Direction::X,
+                                                        Direction::Y,
+                                                        Direction::Z,
+                                                        Direction::NormalXoy,
+                                                    ] {
+                                                        if axis != Direction::NormalXoy
+                                                            || c.kind == Kind::LoadLine
+                                                                && !data.moment
+                                                        {
+                                                            ui.selectable_value(
+                                                                &mut direction,
+                                                                axis,
+                                                                axis.label(data.moment),
+                                                            );
+                                                        }
+                                                    }
                                                 })
-                                                .unwrap_or_else(|| "—".into()),
-                                        );
+                                                .response
+                                            })
+                                            .inner;
+                                        if direction != data.direction {
+                                            load_direction_edit =
+                                                Some((c.id, direction, response.id));
+                                        }
                                         let mut mesh_constraint = data.mesh_constraint;
                                         let response = ui
                                             .add_enabled(
@@ -1299,6 +1416,13 @@ impl App {
                     }
                     self.select_only(Some(id));
                     self.remove();
+                }
+                if let Some((id, direction, widget)) = load_direction_edit {
+                    self.property_apply(
+                        &[object_properties::Item::Contour(id)],
+                        object_properties::Change::LoadDirection(direction),
+                        widget,
+                    );
                 }
                 if let Some((id, enabled, widget)) = load_mesh_edit {
                     self.property_apply(
@@ -1537,24 +1661,45 @@ impl App {
                     .filter(|e| e.original.id == original.id)
                     .and_then(|e| e.preview.as_ref())
                     .unwrap_or(original);
-                let Some(_) = &c.load else {
+                let Some(load) = &c.load else {
                     continue;
                 };
-                let color = self.object_ink(c.id, c.kind);
+                let color = self.source_ink(c);
+                let value = self.displayed_load_value(c);
+                let horizontal =
+                    !load.moment && load.direction.index() != 2 && c.kind != Kind::LoadHole;
+                let vertical_line = c.kind == Kind::LoadLine && !horizontal;
+                let fill = self
+                    .contour_color(c.kind)
+                    .gamma_multiply(self.drawing_visibility.load_opacity);
+                let origin = camera.screen([0., 0.], rect);
+                let arrow = |p: Point, point_load: bool, segment: Option<[Point; 2]>| {
+                    let Some(value) = value.filter(|v| *v != 0.) else {
+                        return;
+                    };
+                    let [x, y, _] = segment.map_or_else(
+                        || load.direction.force(value.signum()),
+                        |[a, b]| load.direction.line_force(value.signum(), a, b),
+                    );
+                    let direction = (camera.screen([x, y], rect) - origin).normalized();
+                    let target = camera.screen(p, rect);
+                    let start = if point_load {
+                        target - direction * 28.
+                    } else {
+                        target - direction * 14.
+                    };
+                    painter.arrow(start, direction * 28., Stroke::new(2_f32, color));
+                };
                 if matches!(
                     c.kind,
                     Kind::LoadPoint | Kind::Column | Kind::PointRestraint
                 ) {
                     let p = camera.screen(c.points[0], rect);
-                    painter.circle_stroke(p, 7., Stroke::new(1.7_f32, color));
-                    for sign in [-1., 1.] {
-                        painter.line_segment(
-                            [
-                                p + egui::vec2(-4.5, sign * 4.5),
-                                p + egui::vec2(4.5, -sign * 4.5),
-                            ],
-                            Stroke::new(1.5_f32, color),
-                        );
+                    if load.moment || !horizontal {
+                        // Axial forces and moments are painted after the selection handles.
+                    } else {
+                        painter.circle_filled(p, 6., fill);
+                        arrow(c.points[0], true, None);
                     }
                     if c.kind != Kind::LoadHole && self.load_values_visible() {
                         if let Some(value) = self.displayed_load_value(c) {
@@ -1562,9 +1707,14 @@ impl App {
                                 painter,
                                 p + egui::vec2(45., -15.),
                                 format!(
-                                    "{} {}",
+                                    "{}{} {}",
+                                    if load.moment {
+                                        ["Mx ", "My ", "Mz "][load.direction.index()]
+                                    } else {
+                                        ""
+                                    },
                                     self.display_text.number(value),
-                                    self.load_units.intensity_label(0)
+                                    self.load_units.intensity_label(c.load_dimension())
                                 ),
                             );
                         }
@@ -1587,14 +1737,78 @@ impl App {
                             painter.add(egui::Shape::mesh(mesh));
                         }
                     }
-                    draw_path(
-                        painter,
-                        &c.points,
-                        c.closed(),
-                        camera,
-                        rect,
-                        Stroke::new(if self.is_selected(c.id) { 3_f32 } else { 2_f32 }, color),
-                    );
+                    if !vertical_line {
+                        draw_path(
+                            painter,
+                            &c.points,
+                            c.closed(),
+                            camera,
+                            rect,
+                            Stroke::new(if self.is_selected(c.id) { 3_f32 } else { 2_f32 }, color),
+                        );
+                    }
+                    if c.kind == Kind::LoadLine {
+                        for edge in self.spatial_line_load_path(c).windows(2) {
+                            let a = [edge[0][0], edge[0][1]];
+                            let b = [edge[1][0], edge[1][1]];
+                            let pa = camera.screen(a, rect);
+                            let pb = camera.screen(b, rect);
+                            let tangent = pb - pa;
+                            if tangent.length_sq() < 1e-6 {
+                                continue;
+                            }
+                            if vertical_line {
+                                continue;
+                            }
+                            let offset = egui::vec2(-tangent.y, tangent.x).normalized() * 18.;
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![pa, pb, pb + offset, pa + offset],
+                                fill,
+                                Stroke::new(1_f32, color),
+                            ));
+                            if let Some(value) = value.filter(|v| *v != 0.) {
+                                for t in [0., 0.5, 1.] {
+                                    let target = pa.lerp(pb, t);
+                                    if horizontal {
+                                        let [dx, dy, _] =
+                                            load.direction.line_force(value.signum(), a, b);
+                                        let direction =
+                                            (camera.screen([dx, dy], rect) - origin).normalized();
+                                        painter.arrow(
+                                            target - direction * 24.,
+                                            direction * 24.,
+                                            Stroke::new(2_f32, color),
+                                        );
+                                    } else {
+                                        let (start, delta) = if value > 0. {
+                                            (target + offset, -offset)
+                                        } else {
+                                            (target, offset)
+                                        };
+                                        painter.arrow(start, delta, Stroke::new(2_f32, color));
+                                    }
+                                }
+                            }
+                        }
+                    } else if horizontal {
+                        let mut positions = c.load_label_positions();
+                        if c.kind == Kind::LoadArea {
+                            let triangles = self.cached_load_fill(c);
+                            positions.retain(|&p| triangles.iter().any(|t| geometry::inside(p, t)));
+                            if positions.is_empty() {
+                                if let Some(t) = triangles.iter().max_by(|a, b| {
+                                    geometry::area(*a).total_cmp(&geometry::area(*b))
+                                }) {
+                                    positions.push(std::array::from_fn(|i| {
+                                        (t[0][i] + t[1][i] + t[2][i]) / 3.
+                                    }));
+                                }
+                            }
+                        }
+                        for p in positions {
+                            arrow(p, false, None);
+                        }
+                    }
                     if c.kind != Kind::LoadHole && self.load_values_visible() {
                         if let Some(value) = self.displayed_load_value(c) {
                             let text = format!(
@@ -1603,7 +1817,7 @@ impl App {
                                 self.load_units.intensity_label(c.load_dimension())
                             );
                             for p in c.load_label_positions() {
-                                let q = camera.screen(p, rect);
+                                let q = camera.screen(p, rect) + c.load_caption_offset_2d();
                                 if rect.contains(q) {
                                     self.load_caption(painter, q, text.clone());
                                 }
@@ -1629,6 +1843,35 @@ impl App {
                         }
                     }
                 }
+                if vertical_line {
+                    for edge in self.spatial_line_load_path(c).windows(2) {
+                        crate::plan_trace::loads::paint_plan_z_line(
+                            painter,
+                            camera.screen([edge[0][0], edge[0][1]], rect),
+                            camera.screen([edge[1][0], edge[1][1]], rect),
+                            value.unwrap_or(0.),
+                            color,
+                            if self.is_selected(c.id) { 3. } else { 2. },
+                        );
+                    }
+                } else if c.kind == Kind::LoadPoint && load.moment {
+                    crate::plan_trace::loads::paint_plan_moment(
+                        painter,
+                        camera.screen(c.points[0], rect),
+                        load.direction.index(),
+                        value.unwrap_or(0.),
+                        |p| camera.screen(p, rect),
+                        color,
+                        !self.load_values_visible() || value.is_none(),
+                    );
+                } else if c.kind == Kind::LoadPoint && !horizontal {
+                    crate::plan_trace::loads::paint_plan_z_force(
+                        painter,
+                        camera.screen(c.points[0], rect),
+                        value.unwrap_or(0.),
+                        color,
+                    );
+                }
                 self.draw_order
                     .finish(painter, draw_order::category(c.kind), load_start);
             }
@@ -1637,6 +1880,28 @@ impl App {
     fn hit_contour(&self, c: &Contour, p: Point, zoom: f64) -> bool {
         if !self.selectable(c) {
             return false;
+        }
+        if c.kind == Kind::Column {
+            let handles = self.plan_edit_handles(c);
+            if handles.len() > 1 {
+                let corners = &handles[1..];
+                if corners
+                    .iter()
+                    .zip(corners.iter().cycle().skip(1))
+                    .take(corners.len())
+                    .any(|(&a, &b)| {
+                        selection::fe_segment_distance(
+                            egui::pos2(p[0] as f32, p[1] as f32),
+                            egui::pos2(a[0] as f32, a[1] as f32),
+                            egui::pos2(b[0] as f32, b[1] as f32),
+                        ) as f64
+                            * zoom
+                            <= 8.
+                    })
+                {
+                    return true;
+                }
+            }
         }
         if matches!(
             c.kind,
@@ -1665,7 +1930,11 @@ impl App {
                 (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1]) * zoom <= 8.
             })
         };
-        near_edge || (c.closed() && c.kind != Kind::LoadLine && geometry::inside(p, &c.points))
+        near_edge
+            || (c.closed()
+                && c.kind != Kind::LoadLine
+                && (c.kind != Kind::Slab || self.drawing_visibility.fill)
+                && geometry::inside(p, &c.points))
     }
     fn contour_visible(&self, c: &Contour) -> bool {
         if c.kind == Kind::RigidLink && !self.building.enabled {
@@ -1680,6 +1949,10 @@ impl App {
             self.drawing_visibility.punching
         } else {
             self.drawing_visibility.border(c.kind)
+                || (c.kind == Kind::Column
+                    && self.drawing_visibility.rigid_bodies
+                    && self.support_height.rigid_columns
+                    && self.column_joint_cache.borrow().has_rigid_zone(c.id))
                 || (c.kind == Kind::Slab && self.drawing_visibility.fill)
         };
         visible
@@ -1703,13 +1976,14 @@ impl App {
             Kind::Slab | Kind::MeshRegion | Kind::Auxiliary | Kind::Punching | Kind::Foundation => {
                 0
             }
-            Kind::Hole => 1,
+            Kind::Hole | Kind::WallOpening => 1,
             Kind::Support => 2,
             Kind::LoadPoint | Kind::LoadLine | Kind::LoadArea | Kind::LoadHole => 3,
             Kind::Beam | Kind::Column => 4,
             Kind::Triangulation => 5,
             Kind::Restraint | Kind::PointRestraint => 6,
             Kind::RigidLink => 7,
+            Kind::Axis => 8,
         }
     }
     fn is_kind_locked(&self, kind: Kind) -> bool {
@@ -1718,6 +1992,9 @@ impl App {
         }
         if self.input_locked {
             return true;
+        }
+        if kind == Kind::Axis {
+            return self.drawing_visibility.axes_locked;
         }
         if kind == Kind::Foundation {
             return self.foundation_locked;
@@ -1853,7 +2130,9 @@ impl App {
             self.cancel();
             self.selected = selected;
         }
-        if kind == Kind::Foundation {
+        if kind == Kind::Axis {
+            self.drawing_visibility.axes_locked = locked;
+        } else if kind == Kind::Foundation {
             self.foundation_locked = locked;
         } else if kind == Kind::Column {
             self.columns_locked = locked;
@@ -1994,8 +2273,8 @@ impl App {
                 if drawing_flags::window_button(ui, self.drawing_flags_open).clicked() {
                     self.drawing_flags_open = !self.drawing_flags_open;
                 }
-                if drawing_flags::properties_button(ui, self.properties.open).clicked() {
-                    self.properties.open = !self.properties.open;
+                if drawing_flags::properties_button(ui, self.properties_window_active()).clicked() {
+                    self.toggle_properties_window();
                 }
                 if contour_filter::window_button(ui, self.contour_filter.open).clicked() {
                     self.contour_filter.open = !self.contour_filter.open;
@@ -2050,10 +2329,27 @@ impl App {
                 ui.toggle_value(&mut self.construction_grid.enabled, "Сетка")
                     .on_hover_text("Вспомогательная сетка. ПКМ — шаг, цвет и область.")
                     .context_menu(|ui|{
-                        for (label,v) in [("dx, мм",&mut self.construction_grid.dx),("dy, мм",&mut self.construction_grid.dy),("Ширина, мм",&mut self.construction_grid.width_mm),("Высота, мм",&mut self.construction_grid.height_mm)] {
-                            ui.horizontal(|ui|{ui.label(label);ui.add(egui::DragValue::new(v).range(0.1..=1e7).speed(10.));});
-                        }
-                        for (i,label) in ["Центр X, мм","Центр Y, мм"].into_iter().enumerate(){ui.horizontal(|ui|{ui.label(label);ui.add(egui::DragValue::new(&mut self.construction_grid.center[i]).speed(100.));});}
+                        ui.small("Размеры и координаты, мм");
+                        let grid = &mut self.construction_grid;
+                        let [cx, cy] = &mut grid.center;
+                        egui::Grid::new("construction_grid_parameters")
+                            .num_columns(4)
+                            .spacing(egui::vec2(6., 3.))
+                            .show(ui, |ui| {
+                                for (lx, ly, hx, hy, x, y, positive) in [
+                                    ("dx", "dy", "Шаг по X, мм", "Шаг по Y, мм", &mut grid.dx, &mut grid.dy, true),
+                                    ("Lx", "Ly", "Ширина сетки по X, мм", "Высота сетки по Y, мм", &mut grid.width_mm, &mut grid.height_mm, true),
+                                    ("Cx", "Cy", "Координата центра X, мм", "Координата центра Y, мм", cx, cy, false),
+                                ] {
+                                    for (label, help, value) in [(lx, hx, x), (ly, hy, y)] {
+                                        ui.label(label).on_hover_text(help);
+                                        let mut edit = egui::DragValue::new(value).speed(if positive { 10. } else { 100. });
+                                        if positive { edit = edit.range(0.1..=1e7); }
+                                        ui.add_sized([72., 20.], edit).on_hover_text(help);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                         let rgb = self.construction_grid.color;
                         let mut color = Color32::from_rgb(rgb[0],rgb[1],rgb[2]);
                         if egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque) { self.construction_grid.color = [color.r(),color.g(),color.b()]; }
@@ -2160,6 +2456,7 @@ impl App {
                     self.foundation_locked,
                     self.underlays_locked,
                     self.contours_locked,
+                    self.drawing_visibility.axes_locked,
                 ],
             ));
         }
@@ -2167,7 +2464,7 @@ impl App {
     fn restore_manual_locks(&mut self) {
         if let Some((
             contours,
-            [loads, columns, beams, tri, restraints, rigid_links, foundation, underlays, all],
+            [loads, columns, beams, tri, restraints, rigid_links, foundation, underlays, all, axes],
         )) = self.locks_before_auto.take()
         {
             self.contour_locks = contours;
@@ -2180,6 +2477,7 @@ impl App {
             self.foundation_locked = foundation;
             self.underlays_locked = underlays;
             self.contours_locked = all;
+            self.drawing_visibility.axes_locked = axes;
         }
     }
     fn set_contour_lock(&mut self, locked: bool) {
@@ -2195,6 +2493,7 @@ impl App {
             Kind::Restraint,
             Kind::RigidLink,
             Kind::Foundation,
+            Kind::Axis,
         ] {
             self.set_kind_lock(kind, locked);
         }
@@ -2322,6 +2621,7 @@ impl App {
                                 (Kind::Restraint, "Блокировать опоры"),
                                 (Kind::RigidLink, "Блокировать АЖТ"),
                                 (Kind::Foundation, "Блокировать основания"),
+                                (Kind::Axis, "Блокировать оси"),
                             ] {
                                 if kind == Kind::RigidLink && !self.building.enabled {
                                     continue;
@@ -2448,7 +2748,10 @@ impl App {
         .then_some(p)
     }
     fn can_choose_tool(&self, tool: Tool) -> bool {
-        if self.mode == Some(Kind::RigidLink) {
+        if matches!(
+            self.mode,
+            Some(Kind::RigidLink | Kind::WallOpening | Kind::Axis)
+        ) {
             return tool == Tool::Line;
         }
         self.tool == tool
@@ -2460,7 +2763,10 @@ impl App {
         if self.mode == Some(Kind::PointRestraint) {
             return self.draft.len() == 1;
         }
-        if self.mode == Some(Kind::RigidLink) {
+        if matches!(
+            self.mode,
+            Some(Kind::RigidLink | Kind::WallOpening | Kind::Axis)
+        ) {
             return self.draft.len() == 2;
         }
         let minimum = if matches!(
@@ -2469,6 +2775,7 @@ impl App {
                 Kind::LoadLine
                     | Kind::Support
                     | Kind::Auxiliary
+                    | Kind::Axis
                     | Kind::Beam
                     | Kind::Triangulation
                     | Kind::Restraint
@@ -2526,7 +2833,7 @@ impl App {
                         }
                         ui.separator();
                         if ui
-                            .add_enabled(self.can_finish_sketch(), egui::Button::new(if matches!(self.mode,Some(Kind::LoadLine|Kind::Support|Kind::Auxiliary|Kind::Beam|Kind::Triangulation|Kind::Restraint)){"Завершить"}else{"Замкнуть"}))
+                            .add_enabled(self.can_finish_sketch(), egui::Button::new(if matches!(self.mode,Some(Kind::LoadLine|Kind::Support|Kind::Auxiliary|Kind::Axis|Kind::Beam|Kind::Triangulation|Kind::Restraint)){"Завершить"}else{"Замкнуть"}))
                             .clicked()
                         {
                             self.finish();
@@ -2561,7 +2868,7 @@ impl App {
                         ui.add(egui::Label::new(self.tool.hint()).wrap());
                         if self.tool==Tool::Line {ui.small("Длина: введите число в мм и Enter. Направление — курсором.");}
                         if self.tool==Tool::Rectangle {ui.small("b / h в мм: Tab — переключить, Enter — подтвердить; сторона — курсором.");}
-                        if matches!(self.mode,Some(Kind::LoadLine|Kind::Support|Kind::Auxiliary|Kind::Beam|Kind::Triangulation|Kind::Restraint)){ui.small("Enter или двойной щелчок — закончить открытую линию; первая точка — замкнуть.");}
+                        if matches!(self.mode,Some(Kind::LoadLine|Kind::Support|Kind::Auxiliary|Kind::Axis|Kind::Beam|Kind::Triangulation|Kind::Restraint)){ui.small("Enter или двойной щелчок — закончить открытую линию; первая точка — замкнуть.");}
                     }
                 });
             });
@@ -2649,6 +2956,7 @@ impl App {
                 Kind::LoadLine
                     | Kind::Support
                     | Kind::Auxiliary
+                    | Kind::Axis
                     | Kind::Beam
                     | Kind::Triangulation
                     | Kind::Restraint
@@ -2697,6 +3005,10 @@ impl App {
         curves
     }
     fn sketch_click(&mut self, p: Point, closes: bool) {
+        if self.mode == Some(Kind::WallOpening) {
+            self.wall_opening_click(p);
+            return;
+        }
         if self.foundation_point_target.is_some() {
             self.place_foundation_point(p);
             return;
@@ -2725,7 +3037,7 @@ impl App {
             self.finish();
             return;
         }
-        if self.mode == Some(Kind::RigidLink) {
+        if matches!(self.mode, Some(Kind::RigidLink | Kind::Axis)) {
             if self.draft.first() != Some(&p) {
                 self.draft.push(p);
             }
@@ -2741,6 +3053,7 @@ impl App {
                     Kind::LoadLine
                         | Kind::Support
                         | Kind::Auxiliary
+                        | Kind::Axis
                         | Kind::Beam
                         | Kind::Triangulation
                         | Kind::Restraint
@@ -2844,6 +3157,7 @@ impl App {
                                     Kind::LoadLine
                                         | Kind::Support
                                         | Kind::Auxiliary
+                                        | Kind::Axis
                                         | Kind::Beam
                                         | Kind::Triangulation
                                         | Kind::Restraint
@@ -2930,6 +3244,8 @@ impl App {
         self.analysis_job = None;
         self.analysis_input = None;
         self.fe_mesh = None;
+        self.mesh_scope = None;
+        self.clear_fe_scene_cache();
         self.mesh_input.clear();
         // Dropping the receiver prevents a running worker from publishing its
         // result after Clear or overwriting a later triangulation.
@@ -2948,6 +3264,18 @@ impl App {
     }
     fn operation_target(&self, id: u64) -> bool {
         !self.operation_has_selection() || self.is_selected(id)
+    }
+    pub(super) fn meshed_contours(&self) -> std::borrow::Cow<'_, [Contour]> {
+        match &self.mesh_scope {
+            Some(ids) => std::borrow::Cow::Owned(
+                self.contours
+                    .iter()
+                    .filter(|c| ids.contains(&c.id))
+                    .cloned()
+                    .collect(),
+            ),
+            None => std::borrow::Cow::Borrowed(&self.contours),
+        }
     }
     fn operation_sources(&self) -> Vec<Contour> {
         if !self.operation_has_selection() {
@@ -2968,12 +3296,17 @@ impl App {
             .filter(|c| {
                 self.operation_target(c.id)
                     || link_group.contains(&c.id)
-                    || (c.kind == Kind::Hole && c.parent.is_some_and(|id| self.is_selected(id)))
+                    || (matches!(c.kind, Kind::Hole | Kind::WallOpening)
+                        && c.parent.is_some_and(|id| self.is_selected(id)))
             })
             .cloned()
             .collect()
     }
     fn start_mesh(&mut self, ctx: &egui::Context) {
+        if let Err(error) = self.spf_stiffness_check() {
+            self.status = error;
+            return;
+        }
         self.sync_slab_cuts();
         if self.input_locked {
             return;
@@ -3000,10 +3333,17 @@ impl App {
                 .iter()
                 .any(|c| c.is_mesh_input() && !ids.contains(&c.id));
         }
+        self.mesh_requested_scope = self
+            .mesh_partial
+            .then(|| scoped.iter().map(|c| c.id).collect());
         let mut layout = self.building_layout();
         self.sync_stiffness_sources();
-        let prepared =
-            crate::plan_trace::columns::meshing_sources(&scoped, &self.support_height, &mut layout);
+        let prepared = crate::plan_trace::columns::meshing_sources_with_step(
+            &scoped,
+            &self.support_height,
+            &mut layout,
+            self.mesh_size,
+        );
         let physical_contacts = if self.intersections.current {
             self.intersections
                 .graph
@@ -3152,6 +3492,7 @@ impl App {
                             self.building.enabled.then_some(self.building.active),
                         );
                         self.fe_mesh = Some(mesh);
+                        self.mesh_scope = self.mesh_requested_scope.take();
                         self.foundation_view =
                             foundation_view.map(|view| (self.mesh_generation, view));
                         self.sync_mesh_object_owners();
@@ -3190,16 +3531,9 @@ impl App {
             data.layout.owners.insert(contour.id, floor);
         }
     }
-    fn mesh_controls(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        egui::CollapsingHeader::new("Триангуляция")
-            .default_open(true)
-            .show(ui, |ui| self.triangulation_controls(ui));
-        ui.horizontal_wrapped(|ui| {
-        if self.fe_mesh.is_some() && ui.add_enabled(self.mesh_job.is_none()&&self.analysis_job.is_none()&&self.alternative_job.is_none()&&self.lira_export_job.is_none(),egui::Button::new("Экспорт ЛИРА *.TXT"))
-            .on_hover_text("Узлы, КЭ42/44, стержни10, жёсткости, закрепления, АЖТ и загружения. Распределённые нагрузки — по площади КЭ, собственный вес балок — по длине, линейные — узловыми вертикальными силами. Единицы: м, тс; сечения см. РСН и результаты не экспортируются.").clicked() {
-            self.export_lira_txt(ui.ctx());
-        }
+    fn export_controls(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Экспорт").default_open(self.smoke).show(ui, |ui| {
+            self.spf_export_controls(ui);
             ui.add_enabled_ui(self.contours.iter().any(|c|matches!(c.kind,Kind::Slab|Kind::Support|Kind::Beam|Kind::Column)), |ui| {
                 ui.menu_button("Экспорт в Plaxis 3D", |ui| {
                     if ui.button("Команды *.TXT").on_hover_text("Вставить в Commands Plaxis. Плиты с отверстиями разбиваются на односвязные поверхности.").clicked() {
@@ -3211,6 +3545,18 @@ impl App {
                 }).response.on_hover_text("Геометрия, жёсткости и нагрузки выбранного загружения или сочетания. Единицы Plaxis: м, кН.");
             });
         });
+    }
+    fn mesh_controls(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        egui::CollapsingHeader::new("Триангуляция")
+            .default_open(true)
+            .show(ui, |ui| self.triangulation_controls(ui));
+        ui.horizontal_wrapped(|ui| {
+        if self.fe_mesh.is_some() && ui.add_enabled(self.mesh_job.is_none()&&self.analysis_job.is_none()&&self.alternative_job.is_none()&&self.lira_export_job.is_none(),egui::Button::new("Экспорт ЛИРА *.TXT"))
+            .on_hover_text("Узлы, КЭ42/44, стержни10, жёсткости, закрепления, АЖТ и загружения. Распределённые нагрузки — по площади КЭ, собственный вес балок — по длине, линейные — узловыми вертикальными силами. Единицы: м, тс; сечения см. РСН и результаты не экспортируются.").clicked() {
+            self.export_lira_txt(ui.ctx());
+        }
+        });
         self.lira_export_progress(ui);
     }
     fn triangulation_controls(&mut self, ui: &mut egui::Ui) {
@@ -3219,7 +3565,11 @@ impl App {
             && self.mesh_job.is_none()
             && self.drag.is_none()
             && self.mode.is_none()
-            && self.contours.iter().any(|c| c.kind == Kind::Slab);
+            && self.contours.iter().any(|c| {
+                c.kind == Kind::Slab
+                    || self.building.enabled
+                        && matches!(c.kind, Kind::Support | Kind::Beam | Kind::Column)
+            });
         ui.horizontal_wrapped(|ui| self.intersection_controls(ui));
         ui.add_enabled_ui(!self.input_locked, |ui| {
             let intersection_size = self.mesh_size;
@@ -3267,7 +3617,7 @@ impl App {
                 });
             }
             ui.add_enabled(self.mesh_job.is_none(), egui::Checkbox::new(&mut self.mesh_options.merge, "Объединять в четырёхугольники"))
-                .on_hover_text("Настоящие четырёхузловые MITC4: собственные функции формы и матрица 12×12. Не пересекают объекты. Требуется режим DKT / MITC4.");
+                .on_hover_text("Четырёхузловые КЭ. Формулировка MITC4 или DKQ определяется в настройках расчёта.");
             ui.add_enabled(self.mesh_options.merge && self.mesh_job.is_none(), egui::Checkbox::new(&mut self.mesh_options.optimise, "Оптимизировать четырёхугольники"))
                 .on_hover_text("Улучшать форму перемещением внутренних узлов; узлы объектов остаются неподвижными.");
             if !self.mesh_options.merge { self.mesh_options.optimise = false; }
@@ -3325,7 +3675,10 @@ impl App {
                 ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
                 texture
             });
-        egui::Button::image((texture.id(), egui::vec2(26., 26.)))
+        let padding = ui.spacing().button_padding.max_elem();
+        let side = (ICON_BUTTON_SIZE - 2. * padding).clamp(1., 26.);
+        egui::Button::image((texture.id(), egui::Vec2::splat(side)))
+            .min_size(egui::Vec2::splat(ICON_BUTTON_SIZE))
     }
 
     fn region_controls(&mut self, ui: &mut egui::Ui) {
@@ -3664,6 +4017,9 @@ impl App {
             })
     }
     fn begin(&mut self, kind: Kind) {
+        if kind == Kind::Axis {
+            self.drawing_visibility.axes = true;
+        }
         self.new_load_moment = false;
         if kind == Kind::RigidLink && !self.building.enabled {
             self.status = "Для АЖТ включите режим здания".into();
@@ -3678,9 +4034,14 @@ impl App {
         if self.kind_editing_blocked(kind) {
             return;
         }
+        if kind == Kind::WallOpening && !self.prepare_wall_opening() {
+            return;
+        }
         self.arc_placement = None;
         let parent = if kind == Kind::LoadHole {
             self.selected_load_area()
+        } else if kind == Kind::WallOpening {
+            self.selected_wall()
         } else if matches!(kind, Kind::Hole | Kind::MeshRegion) {
             self.selected_slab()
         } else {
@@ -3712,10 +4073,12 @@ impl App {
             Kind::PointRestraint => "Укажите точку опоры.",
             Kind::Column => "Укажите центр сечения колонны.",
             Kind::RigidLink => "Укажите две точки в плане. Низ и верх АЖТ задаются в свойствах.",
+            Kind::WallOpening => "Укажите две точки ширины на одном прямом участке стены. Высота задаётся в свойствах.",
             Kind::LoadPoint => "Укажите точку сосредоточенной нагрузки.",
             Kind::LoadLine
             | Kind::Support
             | Kind::Auxiliary
+                    | Kind::Axis
             | Kind::Beam
             | Kind::Triangulation
             | Kind::Restraint => "Укажите точки линии. Enter — закончить, первая точка — замкнуть.",
@@ -3738,6 +4101,7 @@ impl App {
             }
         };
         let mut c = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -3753,17 +4117,21 @@ impl App {
             } else {
                 None
             },
-            support_open: kind == Kind::RigidLink
+            support_open: matches!(kind, Kind::RigidLink | Kind::WallOpening | Kind::Axis)
                 || matches!(
                     kind,
                     Kind::Support
                         | Kind::Auxiliary
+                        | Kind::Axis
                         | Kind::Beam
                         | Kind::Triangulation
                         | Kind::Restraint
                 ) && !self.draft_line_closed,
             load: kind.is_load().then(|| super::loads::LoadData {
-                direction: if kind == Kind::LoadHole {
+                direction: if kind == Kind::LoadHole
+                    || (kind != Kind::LoadLine
+                        && self.new_load_direction == super::loads::Direction::NormalXoy)
+                {
                     Default::default()
                 } else {
                     self.new_load_direction
@@ -3788,7 +4156,7 @@ impl App {
                     inactive_edges: vec![],
 
                     name: if kind == Kind::Punching {
-                        format!("Область суммирования нагрузок {}", self.next_id)
+                        format!("Область суммирования {}", self.next_id)
                     } else {
                         format!("Область {}", self.next_region)
                     },
@@ -3797,11 +4165,17 @@ impl App {
             } else {
                 None
             },
-            curves: self.completed_curves(),
+            curves: if kind == Kind::WallOpening {
+                vec![]
+            } else {
+                self.completed_curves()
+            },
             id: self.next_id,
             kind,
             parent: if kind == Kind::LoadHole {
                 self.draft_parent.or_else(|| self.selected_load_area())
+            } else if kind == Kind::WallOpening {
+                self.draft_parent.or_else(|| self.selected_wall())
             } else if matches!(kind, Kind::Hole | Kind::MeshRegion) {
                 self.draft_parent.or_else(|| self.selected_slab())
             } else {
@@ -3809,6 +4183,26 @@ impl App {
             },
             points,
         };
+        if kind == Kind::Axis {
+            let used = self
+                .contours
+                .iter()
+                .filter(|c| c.kind == Kind::Axis)
+                .map(|c| c.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            c.name = (1..)
+                .map(|n| n.to_string())
+                .find(|name| !used.contains(name.as_str()))
+                .unwrap();
+        }
+        if kind == Kind::WallOpening {
+            c.placement.wall_opening_bottom_mm = 0.;
+            c.placement.wall_opening_height_mm = self.wall_opening.height_mm;
+            if let Err(error) = self.validate_wall_opening_ui(&c, &self.contours) {
+                self.status = error;
+                return;
+            }
+        }
         if let Err(e) = c.rebuild() {
             self.status = e;
             return;
@@ -3822,7 +4216,20 @@ impl App {
                     self.next_region += 1;
                 }
                 let id = c.id;
+                if kind == Kind::WallOpening && self.building.enabled {
+                    if let Some(parent) = c.parent {
+                        self.building
+                            .contour_floors
+                            .insert(id, self.building.owner(parent));
+                    }
+                }
                 self.contours.push(c);
+                if kind == Kind::WallOpening {
+                    self.fe_selection.items.clear();
+                    self.properties.open = true;
+                    self.wall_opening.segment = None;
+                    self.clear_mesh();
+                }
                 self.select_only(Some(id));
                 self.reset_dynamic();
                 self.draft.clear();
@@ -3847,6 +4254,7 @@ impl App {
         }
     }
     fn cancel(&mut self) {
+        self.wall_opening.segment = None;
         self.grid_pick_origin = false;
         self.section_pick_origin = None;
         self.cancel_foundation_interaction();
@@ -4031,6 +4439,7 @@ impl App {
                     .cloned()
                     .map(|mut c| {
                         c.placement.movement_locked = false;
+                        c.placement.floor_group = None;
                         if c.kind == Kind::Punching {
                             if let Some(r) = &mut c.refinement {
                                 r.inactive_edges.clear();
@@ -4245,6 +4654,19 @@ impl App {
             vertices.extend(path.iter().copied());
             edges.extend(path.windows(2).map(|p| [p[0], p[1]]));
         }
+        for (id, _, path) in self.column_rigid_outlines() {
+            if Some(id) == exclude {
+                continue;
+            }
+            vertices.extend(path.iter().copied());
+            edges.extend(
+                path.iter()
+                    .copied()
+                    .zip(path.iter().copied().cycle().skip(1))
+                    .take(path.len())
+                    .map(|(a, b)| [a, b]),
+            );
+        }
         if self.snap_settings.geometry_nodes {
             let radius = 10. / self.camera.zoom;
             let mut nearby = edges
@@ -4342,15 +4764,30 @@ impl App {
     }
     fn creation_ribbon(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("fem_ribbon").show(ctx, |ui| {
-            let _ = ui.selectable_label(true, "Создание");
+            ui.horizontal(|ui| {
+                let _ = ui.selectable_label(true, "Создание");
+                if ui
+                    .button("Генератор")
+                    .on_hover_text("Визуальный граф создания модели · прототип")
+                    .clicked()
+                {
+                    self.cancel();
+                    self.generator.open = true;
+                }
+            });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 for kind in Kind::ALL {
-                    let needs_parent = kind == Kind::Hole && self.selected_slab().is_none();
+                    let needs_parent = (kind == Kind::Hole && self.selected_slab().is_none())
+                        || (kind == Kind::WallOpening && self.selected_wall().is_none());
                     let enabled =
                         !self.is_kind_locked(kind) && self.load.is_none() && !needs_parent;
-                    let button = if kind == Kind::Foundation {
+                    let button = if kind == Kind::WallOpening {
+                        self.wall_opening_button(ui, enabled)
+                    } else if kind == Kind::Foundation {
                         self.foundation_button(ui, enabled)
+                    } else if kind == Kind::Axis {
+                        self.axis_button(ui, enabled)
                     } else {
                         let icon = Self::contour_icon(ui, kind).selected(self.mode == Some(kind));
                         ui.add_enabled(enabled, icon)
@@ -4358,7 +4795,11 @@ impl App {
                     if button
                         .on_hover_text(kind.label())
                         .on_disabled_hover_text(if needs_parent {
-                            "Отверстие: сначала выберите плиту"
+                            if kind == Kind::WallOpening {
+                                "Сначала выберите стену"
+                            } else {
+                                "Отверстие: сначала выберите плиту"
+                            }
                         } else {
                             kind.label()
                         })
@@ -4398,13 +4839,19 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Вершин: {}", self.draft.len()));
                     if let Some(parent) = self.draft_parent {
-                        ui.small(format!("Отверстие в плите {parent}"));
+                        ui.small(if kind == Kind::WallOpening {
+                            format!("Отверстие в стене {parent}")
+                        } else {
+                            format!("Отверстие в плите {parent}")
+                        });
                     }
                     let finish = if matches!(
                         kind,
                         Kind::LoadLine
+                            | Kind::WallOpening
                             | Kind::Support
                             | Kind::Auxiliary
+                            | Kind::Axis
                             | Kind::Beam
                             | Kind::Triangulation
                             | Kind::Restraint
@@ -4432,10 +4879,10 @@ impl App {
         let response = ui.add_enabled(
             enabled,
             egui::Button::new("")
-                .min_size(egui::vec2(42., 34.))
+                .min_size(egui::Vec2::splat(ICON_BUTTON_SIZE))
                 .selected(self.mode == Some(Kind::PointRestraint)),
         );
-        let at = |x, y| response.rect.center() + egui::vec2(x, y);
+        let at = |x, y| response.rect.center() + egui::vec2(x, y) * 0.78;
         let color = if enabled {
             Kind::PointRestraint.color()
         } else {
@@ -4458,11 +4905,11 @@ impl App {
         let response = ui.add_enabled(
             enabled,
             egui::Button::new("")
-                .min_size(egui::vec2(42., 34.))
+                .min_size(egui::Vec2::splat(ICON_BUTTON_SIZE))
                 .selected(self.mode == Some(Kind::RigidLink)),
         );
         let painter = ui.painter().with_clip_rect(response.rect);
-        let at = |x, y| response.rect.center() + egui::vec2(x, y);
+        let at = |x, y| response.rect.center() + egui::vec2(x, y) * 0.78;
         let corners = [at(-16., 9.), at(-4., 2.), at(16., 2.), at(5., 12.)];
         let joint = at(0., 7.);
         let weak = ui.visuals().weak_text_color();
@@ -4513,14 +4960,17 @@ impl App {
   ui.separator();
   egui::ScrollArea::new([compact, true]).show(ui,|ui|{
    self.project_controls(ui);
-   egui::CollapsingHeader::new("Импорт").default_open(false).show(ui, |ui| {
+   egui::CollapsingHeader::new("Импорт").default_open(self.smoke).show(ui, |ui| {
        ui.horizontal_wrapped(|ui| {
            if ui.add_enabled(self.load.is_none() && !self.pdf_busy(), egui::Button::new("Импорт *.DXF")).clicked() { self.open(ctx); }
            self.underlay_controls(ui);
            self.lir_import_button(ui);
+           self.spf_import_button(ui);
        });
        if self.load.is_some() { ui.spinner(); }
    });
+   self.export_controls(ui);
+   self.spf_source_controls(ui);
    if let Some(d)=&self.drawing{ui.add(egui::Label::new(&d.name).wrap());if !d.skipped.is_empty(){egui::CollapsingHeader::new("Диагностика импорта").show(ui,|ui|{for(k,v)in &d.skipped{ui.add(egui::Label::new(format!("{k}: {v}")).wrap());}});}}
    if self.underlays.is_empty(){ if let Some(d)=&self.drawing{let old=d.unit_mm;let mut unit=old;egui::ComboBox::from_label("Единицы DXF").selected_text(match old{1.=>"мм".into(),10.=>"см".into(),1000.=>"м".into(),25.4=>"дюймы".into(),304.8=>"футы".into(),_=>format!("{old} мм/ед.")}).show_ui(ui,|ui|{for(label,value)in[("мм",1.),("см",10.),("м",1000.),("дюймы",25.4),("футы",304.8)]{ui.selectable_value(&mut unit,value,label);}});if unit!=old{self.set_units(unit);}} }
    ui.separator();
@@ -4530,6 +4980,15 @@ impl App {
  });
     }
     fn canvas(&mut self, ui: &mut egui::Ui) {
+        // Rigid zones may be the only visible part of a column. Prepare their
+        // ownership before selection pruning and fitting the first frame.
+        if self.drawing_visibility.rigid_bodies
+            && self.support_height.rigid_columns
+            && !self.drawing_visibility.columns
+            && self.column_spider_cache.borrow().is_none()
+        {
+            let _ = self.column_spiders();
+        }
         if self.spatial.enabled {
             self.spatial_canvas(ui);
             return;
@@ -4649,10 +5108,12 @@ impl App {
         });
         let picking_grid_origin = self.grid_pick_origin;
         let grid_pointer = hovered.filter(|_| picking_grid_origin);
+        let grid_snap = grid_pointer.and_then(|p| self.snap(camera.world(p, rect), None));
         if let Some(p) = grid_pointer {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             if response.clicked_by(egui::PointerButton::Primary) {
-                self.construction_grid.center = camera.world(p, rect);
+                self.construction_grid.center =
+                    grid_snap.map_or_else(|| camera.world(p, rect), |s| s.point);
                 self.grid_pick_origin = false;
             }
         }
@@ -4693,7 +5154,7 @@ impl App {
         let measuring = self.measurements.active;
         let reusing = self.reuse_mode.is_some();
         let placing_arc = self.arc_placement.is_some();
-        let mut marker = None;
+        let mut marker = grid_snap;
         if placing_arc {
             if let Some(p) = hovered {
                 let raw = camera.world(p, rect);
@@ -4730,8 +5191,8 @@ impl App {
                 hovered,
             ) {
                 if let Some(c) = self.contours.iter().find(|c| c.id == id) {
-                    if let Some((vertex, _)) = c
-                        .handles()
+                    let handles = self.plan_edit_handles(c);
+                    if let Some((vertex, _)) = handles
                         .iter()
                         .enumerate()
                         .map(|(i, &q)| (i, screen(q).distance(p)))
@@ -4740,9 +5201,9 @@ impl App {
                     {
                         self.drag = Some(VertexDrag {
                             id,
-                            vertex: Some(vertex),
+                            vertex: (c.kind != Kind::Column).then_some(vertex),
                             edge: None,
-                            anchor: c.handles()[vertex],
+                            anchor: handles[vertex],
                             original: c.clone(),
                             before: self.contours.clone(),
                         });
@@ -4818,8 +5279,27 @@ impl App {
                 Ok(())
             };
             marker = found;
-            match moved.and_then(|_| model::validate_candidate(&self.contours, &candidate)) {
-                Ok(()) => {
+            let staged = moved.and_then(|_| {
+                if candidate.kind == Kind::Support
+                    && self
+                        .contours
+                        .iter()
+                        .any(|c| c.kind == Kind::WallOpening && c.parent == Some(candidate.id))
+                {
+                    let mut after = self.contours.clone();
+                    *after.iter_mut().find(|c| c.id == candidate.id).unwrap() = candidate.clone();
+                    self.remap_wall_opening_children(&drag.before, &mut after)?;
+                    model::validate_candidate(&after, &candidate)?;
+                    return Ok(Some(after));
+                }
+                model::validate_candidate(&self.contours, &candidate)?;
+                if candidate.kind == Kind::WallOpening {
+                    self.validate_wall_opening_ui(&candidate, &self.contours)?;
+                }
+                Ok(None)
+            });
+            match staged {
+                Ok(after) => {
                     let id = candidate.id;
                     if self.contours.iter().find(|c| c.id == id) != Some(&candidate) {
                         if candidate.is_mesh_input() {
@@ -4832,7 +5312,11 @@ impl App {
                             self.combination_cache = None;
                         }
                     }
-                    *self.contours.iter_mut().find(|c| c.id == id).unwrap() = candidate;
+                    if let Some(after) = after {
+                        self.contours = after;
+                    } else {
+                        *self.contours.iter_mut().find(|c| c.id == id).unwrap() = candidate;
+                    }
                     self.slab_cache = None;
                     self.status.clear();
                 }
@@ -5048,17 +5532,22 @@ impl App {
             .filter(|c| !c.kind.is_load() && self.contour_visible(c))
         {
             let contour_start = self.draw_order.start(&painter);
-            let ink = self.object_ink(c.id, c.kind);
+            let ink = self.source_ink(c);
             if self.drawing_visibility.border(c.kind)
                 && !(c.kind == Kind::Beam && self.beam_result_active(c.id))
             {
-                let stroke = Stroke::new(if self.is_selected(c.id) { 3_f32 } else { 2_f32 }, ink);
+                let stroke = Stroke::new(
+                    c.line_width(2.) + if self.is_selected(c.id) { 1. } else { 0. },
+                    ink,
+                );
                 if c.kind == Kind::PointRestraint {
-                    let tip = camera.screen(c.points[0], rect);
-                    painter.add(egui::Shape::closed_line(
-                        vec![tip, tip + egui::vec2(-5., 8.), tip + egui::vec2(5., 8.)],
-                        stroke,
-                    ));
+                    spatial_depth::paint_restraint(
+                        &painter,
+                        camera.screen(c.points[0], rect),
+                        c.restraint_mask,
+                    );
+                } else if c.kind == Kind::Axis {
+                    self.paint_axis_2d(&painter, c, camera, rect, stroke);
                 } else if punching::is_punching(c) {
                     self.paint_source_contour_outline(&painter, c, rect, stroke);
                 } else {
@@ -5075,6 +5564,15 @@ impl App {
                         stroke,
                     );
                     foundation_ui::draw_foundation_exclusions(&painter, c, camera, rect, stroke);
+                }
+                if c.kind == Kind::Restraint {
+                    for &point in &c.points {
+                        spatial_depth::paint_restraint(
+                            &painter,
+                            camera.screen(point, rect),
+                            c.restraint_mask,
+                        );
+                    }
                 }
                 if let Some(grid) = &c.grid {
                     if grid.dx().min(grid.dy()) * camera.zoom >= 6. {
@@ -5281,6 +5779,7 @@ impl App {
             self.punching_edge_buttons(ui, rect);
         }
         self.paint_result_annotations(&painter, rect, if measuring { None } else { hovered });
+        self.paint_mesh_numbers_2d(&painter, rect, camera);
         if let Some((index, range)) = self.length_mosaic(&painter, rect, None, None, |p| {
             (camera.screen([p[0], p[1]], rect), 0.)
         }) {
@@ -5294,7 +5793,14 @@ impl App {
         let mut closes = false;
         if let Some(p) = hovered.or(grid_pointer) {
             let raw = camera.world(p, rect);
-            if !picking_grid_origin && self.mode.is_some() && !reusing {
+            if !picking_grid_origin && self.mode == Some(Kind::WallOpening) && !reusing {
+                target = self.wall_opening_plan_target(p, camera, rect);
+                marker = target.map(|point| snap::Snap {
+                    point,
+                    kind: snap::Kind::Node,
+                });
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            } else if !picking_grid_origin && self.mode.is_some() && !reusing {
                 let first = self.draft.first().or(self.curve_controls.first()).copied();
                 let can_close = matches!(self.tool, Tool::Line | Tool::Spline | Tool::Arc)
                     && (self.can_finish_sketch()
@@ -5440,7 +5946,7 @@ impl App {
         {
             if let Some(p) = target {
                 self.sketch_click(p, closes);
-            } else if let Some(p) = hovered {
+            } else if let Some(p) = hovered.filter(|_| self.mode != Some(Kind::WallOpening)) {
                 let p = camera.world(p, rect);
                 if let Some(id) = self.measurement_hit(&painter, camera.screen(p, rect), rect) {
                     self.select_all_scene([], [], [id], ui.input(|i| i.modifiers));
@@ -5606,11 +6112,15 @@ impl App {
         }
     }
 }
+pub(crate) const ICON_BUTTON_SIZE: f32 = 34.;
+
 fn result_values_icon(ui: &mut egui::Ui, selected: bool) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(egui::vec2(42., 24.), egui::Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
     let v = ui.style().interact_selectable(&response, selected);
     let p = ui.painter();
     p.rect_filled(r, 3., v.bg_fill);
+    let r = Rect::from_center_size(r.center(), egui::vec2(34., 24.));
     p.circle_filled(r.min + egui::vec2(9., 15.), 2.5, v.fg_stroke.color);
     p.line_segment(
         [r.min + egui::vec2(11., 13.), r.min + egui::vec2(15., 8.)],
@@ -5627,10 +6137,12 @@ fn result_values_icon(ui: &mut egui::Ui, selected: bool) -> egui::Response {
 }
 // Vector icon: three storeys, with the active middle slab highlighted.
 fn active_floor_icon(ui: &mut egui::Ui, selected: bool) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(egui::vec2(30., 24.), egui::Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
     let v = ui.style().interact_selectable(&response, selected);
     let p = ui.painter();
     p.rect_filled(r, 3., v.bg_fill);
+    let r = Rect::from_center_size(r.center(), egui::vec2(30., 24.));
     for (dy, active) in [(4., false), (10., true), (16., false)] {
         let points = vec![
             r.min + egui::vec2(5., dy + 2.),
@@ -5656,10 +6168,12 @@ fn active_floor_icon(ui: &mut egui::Ui, selected: bool) -> egui::Response {
     response
 }
 fn input_lock_icon(ui: &mut egui::Ui, locked: bool) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(egui::vec2(30., 24.), egui::Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
     let v = ui.style().interact_selectable(&response, locked);
     let p = ui.painter();
     p.rect_filled(r, 3., v.bg_fill);
+    let r = Rect::from_center_size(r.center(), egui::vec2(30., 24.));
     let stroke = Stroke::new(1.6, v.fg_stroke.color);
     p.rect_stroke(
         Rect::from_min_max(r.min + egui::vec2(8., 10.), r.min + egui::vec2(22., 21.)),
@@ -5693,19 +6207,18 @@ fn input_lock_icon(ui: &mut egui::Ui, locked: bool) -> egui::Response {
     response
 }
 fn load_visibility_icon(ui: &mut egui::Ui, selected: bool, values: bool) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(
-        egui::vec2(if values { 44. } else { 30. }, 24.),
-        egui::Sense::click(),
-    );
+    let (r, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
     let p = ui.painter();
     p.rect_filled(r, 3., visuals.bg_fill);
     let ink = visuals.fg_stroke.color;
     let stroke = Stroke::new(1.4_f32, ink);
-    let left = r.left() + 6.;
-    for x in [left, left + 8., left + 16.] {
-        let top = r.top() + 5.;
-        let bottom = r.top() + 17.;
+    let left = r.left() + if values { 5. } else { 9. };
+    let step = if values { 6. } else { 8. };
+    let top = r.center().y - 7.;
+    let bottom = r.center().y + 5.;
+    for x in [left, left + step, left + 2. * step] {
         p.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], stroke);
         p.line_segment(
             [Pos2::new(x - 2.5, bottom - 3.), Pos2::new(x, bottom)],
@@ -5718,8 +6231,8 @@ fn load_visibility_icon(ui: &mut egui::Ui, selected: bool, values: bool) -> egui
     }
     p.line_segment(
         [
-            Pos2::new(left - 3., r.top() + 19.),
-            Pos2::new(left + 19., r.top() + 19.),
+            Pos2::new(left - 3., bottom + 2.),
+            Pos2::new(left + 2. * step + 3., bottom + 2.),
         ],
         stroke,
     );
@@ -5735,7 +6248,8 @@ fn load_visibility_icon(ui: &mut egui::Ui, selected: bool, values: bool) -> egui
     response
 }
 fn tool_icon(ui: &mut egui::Ui, tool: Tool, selected: bool) -> bool {
-    let (r, response) = ui.allocate_exact_size(Vec2::splat(30.), egui::Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
     let fill = if selected {
         ui.visuals().selection.bg_fill
     } else if response.hovered() {
@@ -5823,6 +6337,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pdf_tiles.borrow_mut().maintenance(ctx, self.show_dxf);
+        self.pdf_vectors
+            .borrow_mut()
+            .maintenance(ctx, self.show_dxf && self.vector_pdf);
         self.start_load_fill_frame();
         if self.smoke_section_toggle && self.frames % 8 == 0 {
             let enabled = self.frames % 16 == 0;
@@ -5853,6 +6371,8 @@ impl eframe::App for App {
         self.sync_building_objects();
         self.apply_appearance(ctx);
         self.sync_stiffness_sources();
+        #[cfg(target_arch = "wasm32")]
+        self.poll_revit_bridge(ctx);
         self.project_close_guard(ctx);
         #[cfg(target_arch = "wasm32")]
         self.opfs_dialog(ctx);
@@ -5882,6 +6402,7 @@ impl eframe::App for App {
             if self.prepare_load_mosaic_smoke(field) {
                 self.smoke_load_view = None;
                 self.capture_requested = false;
+                self.capture_received = false;
                 self.frames = 0;
             }
         }
@@ -5894,6 +6415,7 @@ impl eframe::App for App {
             let choosing_pdf = self.pdf_choice.is_some();
             self.pdf_page_dialog(ctx);
             self.lir_import_window(ctx);
+            self.spf_import_window(ctx);
             self.dxf_contours_dialog(ctx);
             self.measurement_window(ctx);
             self.scaling_dialog(ctx);
@@ -5971,11 +6493,16 @@ impl eframe::App for App {
             self.drawing_flags_window(ctx);
             self.contour_filter_window(ctx);
             self.object_properties_window(ctx);
+            self.fe_properties_windows(ctx);
             self.diagnostics_window(ctx);
             self.soil_pressure_window(ctx);
         } else {
             self.soil_editor_sidebars(ctx);
         }
+        self.saf_export_window(ctx);
+        self.spf_export_window(ctx);
+        self.generator_window(ctx);
+        self.boundary_alignment_window(ctx);
         let can_view_3d = self.support_height.enabled
             || self.building.enabled
             || self
@@ -6065,17 +6592,27 @@ impl eframe::App for App {
                     for p in &image.pixels {
                         bytes.extend_from_slice(&p.to_array()[..3]);
                     }
-                    let _ =
-                        crate::plan_trace::platform::write("target/slab_contours_smoke.ppm", bytes);
+                    crate::plan_trace::platform::write("target/slab_contours_smoke.ppm", bytes)
+                        .expect("write smoke screenshot");
+                    self.capture_received = true;
                 }
             }
-            if !self.capture_requested && self.started.elapsed() > Duration::from_millis(1200) {
+            if !self.capture_requested
+                && self.frames >= 20
+                && !self.pdf_vectors.borrow().busy()
+                && self.started.elapsed() > Duration::from_millis(1200)
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.capture_requested = true;
             }
-            let smoke_ready = self.mesh_job.is_none()
+            let smoke_ready = !self.pdf_vectors.borrow().busy()
+                && self.mesh_job.is_none()
                 && (self.smoke_load_view.is_none() || self.fe_mesh.is_none());
-            if smoke_ready && self.frames >= 60 && self.started.elapsed() > Duration::from_secs(3) {
+            if smoke_ready
+                && self.capture_received
+                && self.frames >= 60
+                && self.started.elapsed() > Duration::from_secs(3)
+            {
                 if !self.contours.is_empty() && !self.smoke_source_preview {
                     assert!(
                         self.mesh_job.is_none() && self.fe_mesh.is_some(),
@@ -6092,6 +6629,7 @@ impl eframe::App for App {
 fn curved_fixture() -> Vec<Contour> {
     let mut all = vec![
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -6124,6 +6662,7 @@ fn curved_fixture() -> Vec<Contour> {
             }],
         },
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -6143,6 +6682,7 @@ fn curved_fixture() -> Vec<Contour> {
             curves: vec![],
         },
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -6214,7 +6754,9 @@ pub fn run() -> eframe::Result {
     let smoke_building = smoke_properties || args.iter().any(|v| v == "--smoke-building");
     let smoke_section_toggle = args.iter().any(|v| v == "--smoke-sections");
     let smoke_soil_editor = args.iter().any(|v| v == "--smoke-soil-editor");
-    let smoke_source = smoke_soil_editor
+    let smoke_generator = args.iter().any(|v| v == "--smoke-generator");
+    let smoke_source = smoke_generator
+        || smoke_soil_editor
         || smoke_section_toggle
         || smoke_building
         || args.iter().any(|v| v == "--smoke-source-3d");
@@ -6376,6 +6918,7 @@ pub fn run() -> eframe::Result {
                     let id = app.next_id;
                     app.next_id += 1;
                     app.contours.push(Contour {
+                        auxiliary_style: None,
                         name: String::new(),
                         placement: Default::default(),
                         mesh_size_mm: 0.,
@@ -6427,6 +6970,7 @@ pub fn run() -> eframe::Result {
                 }
                 if smoke_loads {
                     app.contours.push(Contour {
+                        auxiliary_style: None,
                         name: String::new(),
                         placement: Default::default(),
                         mesh_size_mm: 0.,
@@ -6474,6 +7018,7 @@ pub fn run() -> eframe::Result {
                         (8, Kind::LoadPoint, vec![[8000., 4500.]], 99., 2),
                     ] {
                         app.contours.push(Contour {
+                            auxiliary_style: None,
                             name: String::new(),
                             placement: Default::default(),
                             mesh_size_mm: 0.,
@@ -6597,6 +7142,9 @@ pub fn run() -> eframe::Result {
                     })
                     .map(|c| c.id)
                     .collect();
+            }
+            if smoke_generator {
+                app.smoke_generator();
             }
             Ok(Box::new(app))
         }),
@@ -6771,7 +7319,7 @@ mod tests {
         assert!(app.contours.is_empty());
         app.undo();
         assert_eq!(app.contours.len(), 2);
-        app.selection_filter = [false; 14];
+        app.selection_filter = [false; 16];
         app.select_only(None);
         app.set_kind_lock(Kind::Slab, true);
         app.remove_region(2);
@@ -6866,6 +7414,7 @@ mod tests {
         };
         assert_eq!(app.snap([98., 198.], None).unwrap().point, [100., 200.]);
         app.contours.push(Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -7189,6 +7738,7 @@ mod tests {
                         rgba: vec![0, 0, 0, 255],
                         size_mm: [300., 300.],
                         page: 1,
+                        source: None,
                     },
                 });
                 app.building.underlay_floors.insert(10, 2);
@@ -7347,6 +7897,7 @@ mod tests {
             ..Default::default()
         });
         a.contours.push(Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -7394,6 +7945,10 @@ mod tests {
     }
     #[test]
     fn grid_origin_pick_keeps_the_slab_visible_and_consumes_the_click() {
+        check_grid_origin_pick(true);
+        check_grid_origin_pick(false);
+    }
+    fn check_grid_origin_pick(snapping: bool) {
         let ctx = egui::Context::default();
         let mut app = App::default();
         app.begin(Kind::Slab);
@@ -7404,6 +7959,9 @@ mod tests {
         app.select_only(None);
         app.fit = true;
         app.construction_grid.enabled = true;
+        app.snap_settings.geometry_nodes = snapping;
+        app.snap_settings.nearest = false;
+        app.snap_settings.grid_nodes = false;
         let frame = |app: &mut App, events| {
             ctx.run(
                 egui::RawInput {
@@ -7419,7 +7977,12 @@ mod tests {
         frame(&mut app, vec![]);
         let rect = app.dynamic_rect.unwrap();
         let corner = app.camera.screen([1000., 1000.], rect);
-        let expected = app.camera.world(corner, rect);
+        let pointer = corner + egui::vec2(-3., 2.);
+        let expected = if snapping {
+            [1000., 1000.]
+        } else {
+            app.camera.world(pointer, rect)
+        };
         let slab_color = app.slab_color;
         let fill = Color32::from_rgba_unmultiplied(
             slab_color[0],
@@ -7437,15 +8000,18 @@ mod tests {
 
         app.grid_pick_origin = true;
         let press = |pressed| egui::Event::PointerButton {
-            pos: corner,
+            pos: pointer,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Default::default(),
         };
-        assert!(has_slab(frame(
+        let output = frame(
             &mut app,
-            vec![egui::Event::PointerMoved(corner), press(true)],
-        )));
+            vec![egui::Event::PointerMoved(pointer), press(true)],
+        );
+        let highlighted = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.distance(corner)<0.01 && c.stroke.color==Color32::from_rgb(70,235,225)));
+        assert_eq!(highlighted, snapping);
+        assert!(has_slab(output));
         assert!(app.grid_pick_origin);
         assert!(has_slab(frame(&mut app, vec![press(false)])));
         assert!(!app.grid_pick_origin);
@@ -7671,7 +8237,7 @@ mod column_joint_regression {
                 &app.load_cases,
                 app.gravity,
                 app.mesh_size,
-                crate::plan_trace::fem::ElementType::Dkt,
+                crate::plan_trace::fem::ElementType::Mindlin,
                 &app.support_height,
             )
             .unwrap_or_else(|e| panic!("rigid={rigid}: {e}"));
@@ -8246,7 +8812,7 @@ mod explicit_restraint_regression {
             &app.load_cases,
             app.gravity,
             500.,
-            crate::plan_trace::fem::ElementType::Dkt,
+            crate::plan_trace::fem::ElementType::Mindlin,
             &app.support_height,
         )
         .unwrap();
@@ -8332,6 +8898,7 @@ mod modal_regression {
         let mut app = App::default();
         app.load_project_path("tests/fixtures/columns_two_levels.slab.zip".into())
             .unwrap();
+        app.calculate_effective_lengths = true;
         for contour in &mut app.contours {
             contour.calculate_effective_length = matches!(contour.id, 7 | 11);
         }
@@ -8382,6 +8949,7 @@ mod modal_regression {
         restored
             .apply_project(app.project_snapshot(), "spatial.slab.zip".into())
             .unwrap();
+        assert!(restored.calculate_effective_lengths);
         assert_eq!(restored.support_height.length_method, LengthMethod::Spatial);
     }
 

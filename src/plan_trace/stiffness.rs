@@ -568,6 +568,7 @@ mod tests {
     use super::*;
     fn slab(id: u64) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

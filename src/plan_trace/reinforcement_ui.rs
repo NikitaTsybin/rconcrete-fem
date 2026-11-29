@@ -929,7 +929,7 @@ impl App {
             && self.analysis_job.is_none()
             && self.mesh_job.is_none()
             && self.reinforcement.job.is_none();
-        if ui.add_enabled(enabled,egui::Button::new("Расчет армирования")).on_hover_text("ML с проверкой по НДМ, Капра–Мори через 10°. Расчётные и расчётные длительные (Rb × 0.9); трещины по нормативным и нормативным длительным").clicked() {
+        if ui.add_enabled(enabled,egui::Button::new("Расчет армирования")).on_hover_text("Подбор НДМ или ML с проверкой по НДМ. Капра–Мори: начальный шаг 15°, адаптивное уточнение до 1°. Расчётные и расчётные длительные (Rb × 0.9); трещины по нормативным и нормативным длительным").clicked() {
             match self.reinforcement_input() {
                 Ok(input)=>{
                     self.reinforcement.cancel.store(true,Ordering::Relaxed);

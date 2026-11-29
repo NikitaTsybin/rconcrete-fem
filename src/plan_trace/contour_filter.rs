@@ -45,16 +45,84 @@ enum Criterion {
     Design,
     RigidOffset,
     LoadMeshConstraint,
+    MovementLock,
+    LinkedFloors,
+    Parent,
+    LoadCase,
+    LoadKind,
+    LoadDirection,
+    LoadAdditive,
+    LevelAnchor,
+    BottomAnchor,
+    TopAnchor,
+    RestraintX,
+    RestraintY,
+    RestraintZ,
+    RotationX,
+    RotationY,
+    RotationZ,
+    EffectiveLength,
+    ColumnSubdivide,
+    IndividualMesh,
+    SlabCuts,
+    SlabFoundation,
+    IgnoreOpening,
+    WallRigidZones,
+    RigidLinkLinked,
+    Closed,
+    ParametricGrid,
+    InactiveEdges,
+    FoundationHorizontal,
+    FoundationInterior,
+    AnnotationColor,
+    AnnotationWidth,
+    BarRigidY,
+    BarRigidZ,
+    RegionMeshSize,
 }
 
 impl Criterion {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 40] = [
         Self::Floor,
+        Self::MovementLock,
+        Self::LinkedFloors,
         Self::Section,
         Self::Material,
         Self::Design,
         Self::RigidOffset,
+        Self::BarRigidY,
+        Self::BarRigidZ,
+        Self::Parent,
+        Self::LoadCase,
+        Self::LoadKind,
+        Self::LoadDirection,
         Self::LoadMeshConstraint,
+        Self::LoadAdditive,
+        Self::LevelAnchor,
+        Self::BottomAnchor,
+        Self::TopAnchor,
+        Self::RestraintX,
+        Self::RestraintY,
+        Self::RestraintZ,
+        Self::RotationX,
+        Self::RotationY,
+        Self::RotationZ,
+        Self::EffectiveLength,
+        Self::ColumnSubdivide,
+        Self::IndividualMesh,
+        Self::RegionMeshSize,
+        Self::WallRigidZones,
+        Self::SlabCuts,
+        Self::SlabFoundation,
+        Self::IgnoreOpening,
+        Self::RigidLinkLinked,
+        Self::Closed,
+        Self::ParametricGrid,
+        Self::InactiveEdges,
+        Self::FoundationHorizontal,
+        Self::FoundationInterior,
+        Self::AnnotationColor,
+        Self::AnnotationWidth,
     ];
 
     fn label(self) -> &'static str {
@@ -65,25 +133,131 @@ impl Criterion {
             Self::Design => "Конструирование",
             Self::RigidOffset => "Жёсткие вставки",
             Self::LoadMeshConstraint => crate::plan_trace::loads::MESH_CONSTRAINT_LABEL,
+            Self::MovementLock => "Блокировать перемещение",
+            Self::LinkedFloors => "Связь по этажам",
+            Self::Parent => "Родительский объект",
+            Self::LoadCase => "Загружение",
+            Self::LoadKind => "Сила / момент",
+            Self::LoadDirection => "Направление",
+            Self::LoadAdditive => "Наложение нагрузок",
+            Self::LevelAnchor => "Привязка уровня",
+            Self::BottomAnchor => "Привязка низа",
+            Self::TopAnchor => "Привязка верха",
+            Self::RestraintX => "Связь X",
+            Self::RestraintY => "Связь Y",
+            Self::RestraintZ => "Связь Z",
+            Self::RotationX => "Поворот вокруг X",
+            Self::RotationY => "Поворот вокруг Y",
+            Self::RotationZ => "Поворот вокруг Z",
+            Self::EffectiveLength => "Вычислять расчётную длину",
+            Self::ColumnSubdivide => "Разбивать на КЭ",
+            Self::IndividualMesh => "Индивидуальный размер КЭ",
+            Self::RegionMeshSize => "Размер КЭ области",
+            Self::SlabCuts => "Вырезать из других плит",
+            Self::SlabFoundation => "Основание C1",
+            Self::IgnoreOpening => "Не учитывать отверстие",
+            Self::WallRigidZones => "Генерация АЖТ",
+            Self::RigidLinkLinked => "Привязка АЖТ",
+            Self::Closed => "Замкнутость",
+            Self::ParametricGrid => "Параметрическая сетка",
+            Self::InactiveEdges => "Исключённые стороны",
+            Self::FoundationHorizontal => "Горизонтальная жёсткость",
+            Self::FoundationInterior => "Внутренние точки C1",
+            Self::AnnotationColor => "Цвет",
+            Self::AnnotationWidth => "Толщина линии",
+            Self::BarRigidY => "Жёсткая вставка Y",
+            Self::BarRigidZ => "Жёсткая вставка Z",
         }
     }
 
     fn applies(self, kind: Kind) -> bool {
         match self {
-            Self::Floor => true,
+            Self::Floor | Self::LinkedFloors => kind != Kind::Axis,
+            Self::MovementLock => true,
+            Self::Section | Self::Material | Self::Design => section_family(kind).is_some(),
+            Self::RigidOffset | Self::SlabCuts | Self::SlabFoundation => kind == Kind::Slab,
+            Self::BarRigidY | Self::BarRigidZ => matches!(kind, Kind::Beam | Kind::Column),
             Self::LoadMeshConstraint => kind.is_load() && kind != Kind::LoadHole,
-            _ => matches!(kind, Kind::Slab | Kind::Support),
+            Self::Parent => matches!(
+                kind,
+                Kind::Hole | Kind::WallOpening | Kind::MeshRegion | Kind::LoadHole | Kind::Punching
+            ),
+            Self::LoadCase | Self::LoadDirection => kind.is_load(),
+            Self::LoadKind => kind == Kind::LoadPoint,
+            Self::LoadAdditive => kind == Kind::LoadArea,
+            Self::LevelAnchor => matches!(
+                kind,
+                Kind::Slab
+                    | Kind::Beam
+                    | Kind::LoadPoint
+                    | Kind::LoadLine
+                    | Kind::LoadArea
+                    | Kind::Foundation
+                    | Kind::Restraint
+                    | Kind::PointRestraint
+            ),
+            Self::BottomAnchor | Self::TopAnchor => {
+                matches!(kind, Kind::Support | Kind::Column | Kind::RigidLink)
+            }
+            Self::RestraintX
+            | Self::RestraintY
+            | Self::RestraintZ
+            | Self::RotationX
+            | Self::RotationY
+            | Self::RotationZ => kind.is_restraint(),
+            Self::EffectiveLength => matches!(kind, Kind::Support | Kind::Column),
+            Self::ColumnSubdivide => kind == Kind::Column,
+            Self::IndividualMesh => section_family(kind).is_some(),
+            Self::RegionMeshSize => kind == Kind::MeshRegion,
+            Self::IgnoreOpening => kind == Kind::Hole,
+            Self::WallRigidZones => kind == Kind::Support,
+            Self::RigidLinkLinked => kind == Kind::RigidLink,
+            Self::Closed => matches!(
+                kind,
+                Kind::Support
+                    | Kind::Beam
+                    | Kind::Auxiliary
+                    | Kind::Triangulation
+                    | Kind::Restraint
+                    | Kind::LoadLine
+            ),
+            Self::ParametricGrid => kind == Kind::Triangulation,
+            Self::InactiveEdges => kind == Kind::Punching,
+            Self::FoundationHorizontal | Self::FoundationInterior => kind == Kind::Foundation,
+            Self::AnnotationColor | Self::AnnotationWidth => kind.is_annotation(),
         }
+    }
+
+    fn is_boolean(self) -> bool {
+        !matches!(
+            self,
+            Self::Floor
+                | Self::Section
+                | Self::Material
+                | Self::Design
+                | Self::RigidOffset
+                | Self::BarRigidY
+                | Self::BarRigidZ
+                | Self::Parent
+                | Self::LoadCase
+                | Self::LoadDirection
+                | Self::LevelAnchor
+                | Self::BottomAnchor
+                | Self::TopAnchor
+                | Self::AnnotationColor
+                | Self::AnnotationWidth
+                | Self::RegionMeshSize
+        )
     }
 
     fn value(self, app: &App, contour: &Contour) -> u64 {
         let library = &app.stiffnesses;
         let section = || {
-            library
-                .assignments
-                .get(&contour.id)
-                .copied()
-                .filter(|id| library.entries.get(id).is_some_and(|e| e.family.is_plate()))
+            library.assignments.get(&contour.id).copied().filter(|id| {
+                library.entries.get(id).is_some_and(|e| {
+                    Some(e.family.section_family()) == section_family(contour.kind)
+                })
+            })
         };
         match self {
             Self::Floor => app.building.owner(contour.id),
@@ -100,20 +274,127 @@ impl Criterion {
                 .unwrap_or(0),
             Self::Design => library
                 .design_id(contour.id)
-                .filter(|id| library.designs.get(id).is_some_and(|d| !d.bar))
+                .filter(|id| {
+                    library
+                        .designs
+                        .get(id)
+                        .is_some_and(|d| d.bar == matches!(contour.kind, Kind::Beam | Kind::Column))
+                })
                 .unwrap_or(0),
             Self::RigidOffset if contour.kind == Kind::Slab => {
                 offset_key(contour.placement.slab_rigid_z_mm)
             }
             Self::RigidOffset => 0,
-            Self::LoadMeshConstraint => u64::from(
+            Self::LoadMeshConstraint => {
+                u64::from(filter_load(app, contour).is_some_and(|load| load.mesh_constraint))
+            }
+            Self::MovementLock => u64::from(contour.placement.movement_locked),
+            Self::LinkedFloors => u64::from(contour.placement.floor_group.is_some()),
+            Self::Parent => contour.parent.unwrap_or(0),
+            Self::LoadCase => filter_load(app, contour).map_or(0, |load| load.case_id),
+            Self::LoadKind => u64::from(filter_load(app, contour).is_some_and(|load| load.moment)),
+            Self::LoadDirection => filter_load(app, contour).map_or(0, |load| {
+                load.direction.index() as u64 + if load.moment { 4 } else { 0 }
+            }),
+            Self::LoadAdditive => {
+                u64::from(filter_load(app, contour).is_some_and(|load| load.additive))
+            }
+            Self::LevelAnchor
+                if contour.kind == Kind::Beam && contour.placement.beam_z_mm.is_some() =>
+            {
+                2
+            }
+            Self::LevelAnchor => anchor_key(contour.placement.slab.anchor),
+            Self::BottomAnchor => anchor_key(contour.placement.bottom.anchor),
+            Self::TopAnchor => anchor_key(contour.placement.top.anchor),
+            Self::RestraintX
+            | Self::RestraintY
+            | Self::RestraintZ
+            | Self::RotationX
+            | Self::RotationY
+            | Self::RotationZ => {
+                let bit = match self {
+                    Self::RestraintX => 0,
+                    Self::RestraintY => 1,
+                    Self::RestraintZ => 2,
+                    Self::RotationX => 3,
+                    Self::RotationY => 4,
+                    _ => 5,
+                };
+                u64::from(contour.restraint_mask & (1 << bit) != 0)
+            }
+            Self::EffectiveLength => u64::from(contour.calculate_effective_length),
+            Self::ColumnSubdivide => u64::from(contour.placement.column_subdivide),
+            Self::IndividualMesh => u64::from(contour.mesh_size_mm > 0.),
+            Self::RegionMeshSize => offset_key(contour.refinement.as_ref().map_or(0., |r| r.size)),
+            Self::SlabCuts => u64::from(contour.placement.cut_other_slabs),
+            Self::SlabFoundation => u64::from(contour.use_foundation),
+            Self::IgnoreOpening => u64::from(contour.placement.ignore_opening),
+            Self::WallRigidZones => u64::from(contour.placement.wall_rigid_zones),
+            Self::RigidLinkLinked => u64::from(contour.placement.rigid_link_targets.is_some()),
+            Self::Closed => u64::from(contour.closed()),
+            Self::ParametricGrid => u64::from(contour.grid.is_some()),
+            Self::InactiveEdges => u64::from(
                 contour
-                    .load
+                    .refinement
                     .as_ref()
-                    .is_some_and(|load| load.mesh_constraint),
+                    .is_some_and(|r| !r.inactive_edges.is_empty()),
             ),
+            Self::FoundationHorizontal => u64::from(
+                contour
+                    .foundation
+                    .as_ref()
+                    .is_some_and(|d| d.horizontal_enabled),
+            ),
+            Self::FoundationInterior => u64::from(
+                contour
+                    .foundation
+                    .as_ref()
+                    .is_some_and(|d| !d.interior.is_empty()),
+            ),
+            Self::AnnotationColor => {
+                let [r, g, b] = app.annotation_style(contour).color;
+                (u64::from(r) << 16) | (u64::from(g) << 8) | u64::from(b)
+            }
+            Self::AnnotationWidth => offset_key(f64::from(app.annotation_style(contour).width)),
+            Self::BarRigidY => offset_key(contour.placement.rigid_yz_mm[0]),
+            Self::BarRigidZ => offset_key(contour.placement.rigid_yz_mm[1]),
         }
     }
+}
+
+fn section_family(kind: Kind) -> Option<crate::plan_trace::stiffness::Family> {
+    use crate::plan_trace::stiffness::Family;
+    match kind {
+        Kind::Slab | Kind::Support => Some(Family::Slab),
+        Kind::Beam => Some(Family::Beam),
+        Kind::Column => Some(Family::Column),
+        _ => None,
+    }
+}
+
+fn anchor_key(anchor: crate::plan_trace::model::LevelAnchor) -> u64 {
+    u64::from(anchor == crate::plan_trace::model::LevelAnchor::Top)
+}
+
+fn filter_load<'a>(
+    app: &'a App,
+    contour: &'a Contour,
+) -> Option<&'a crate::plan_trace::loads::LoadData> {
+    if contour.kind == Kind::LoadHole {
+        if let Some(load) = contour
+            .parent
+            .and_then(|id| {
+                app.contours
+                    .iter()
+                    .find(|c| c.id == id && c.kind == Kind::LoadArea)
+            })
+            .and_then(|c| c.load.as_ref())
+        {
+            return Some(load);
+        }
+    }
+    contour.load.as_ref()
 }
 
 fn offset_key(mm: f64) -> u64 {
@@ -147,6 +428,7 @@ pub(super) struct State {
     comparison: Comparison,
     value: String,
     choices: BTreeMap<Criterion, ChoiceFilter>,
+    name: Option<String>,
     draft: Option<(Criterion, BTreeSet<u64>)>,
     matched: Option<usize>,
 }
@@ -160,6 +442,7 @@ impl Default for State {
             comparison: Comparison::Less,
             value: String::new(),
             choices: BTreeMap::new(),
+            name: None,
             draft: None,
             matched: None,
         }
@@ -168,7 +451,7 @@ impl Default for State {
 
 impl State {
     fn area_active(&self) -> bool {
-        self.kind == Kind::Hole && self.use_area
+        matches!(self.kind, Kind::Hole | Kind::WallOpening) && self.use_area
     }
 
     fn area_limit(&self) -> Option<f64> {
@@ -236,32 +519,34 @@ impl State {
         let remove = ui
             .horizontal(|ui| {
                 ui.label(criterion.label());
-                egui::ComboBox::from_id_salt(("contour_filter_choice", criterion))
-                    .width(90.)
-                    .truncate()
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        if criterion != Criterion::LoadMeshConstraint {
-                            choose_multiple = ui.selectable_label(multiple, "Несколько…").clicked();
-                        }
-                        for option in options {
-                            let name = option.elevation_mm.map_or_else(
-                                || option.name.clone(),
-                                |z| format!("{} · {z:.0} мм", option.name),
-                            );
-                            if ui
-                                .selectable_label(!multiple && filter.contains(option.id), name)
-                                .clicked()
-                            {
-                                single = Some(option.id);
-                            }
-                        }
-                    });
                 ui.small_button("×")
                     .on_hover_text("Удалить фильтр")
                     .clicked()
             })
             .inner;
+        egui::ComboBox::from_id_salt(("contour_filter_choice", criterion))
+            .width(ui.available_width().max(90.))
+            .truncate()
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(220.);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if !criterion.is_boolean() {
+                    choose_multiple = ui.selectable_label(multiple, "Несколько…").clicked();
+                }
+                for option in options {
+                    let name = option.elevation_mm.map_or_else(
+                        || option.name.clone(),
+                        |z| format!("{} · {z:.0} мм", option.name),
+                    );
+                    if ui
+                        .selectable_label(!multiple && filter.contains(option.id), name)
+                        .clicked()
+                    {
+                        single = Some(option.id);
+                    }
+                }
+            });
         if remove {
             self.choices.remove(&criterion);
             self.matched = None;
@@ -377,7 +662,10 @@ impl State {
 }
 
 pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(30., 24.), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE),
+        egui::Sense::click(),
+    );
     let style = ui.style().interact_selectable(&response, open);
     let center = rect.center();
     let funnel = [
@@ -402,9 +690,11 @@ pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
 
 impl App {
     fn contour_filter_choices(&self, kind: Kind, criterion: Criterion) -> Vec<Choice> {
+        if !criterion.applies(kind) {
+            return vec![];
+        }
         let library = &self.stiffnesses;
         match criterion {
-            Criterion::LoadMeshConstraint => vec![Choice::named(1, "Да"), Choice::named(0, "Нет")],
             Criterion::Floor => self
                 .building
                 .floors
@@ -420,7 +710,9 @@ impl App {
                     library
                         .entries
                         .iter()
-                        .filter(|(_, entry)| entry.family.is_plate())
+                        .filter(|(_, entry)| {
+                            Some(entry.family.section_family()) == section_family(kind)
+                        })
                         .map(|(&id, entry)| Choice::named(id, format!("{} · №{id}", entry.name))),
                 )
                 .collect(),
@@ -436,43 +728,156 @@ impl App {
                     library
                         .designs
                         .iter()
-                        .filter(|(_, design)| !design.bar)
+                        .filter(|(_, design)| {
+                            design.bar == matches!(kind, Kind::Beam | Kind::Column)
+                        })
                         .map(|(&id, design)| Choice::named(id, format!("{} · №{id}", design.name))),
                 )
                 .collect(),
-            Criterion::RigidOffset => {
-                let mut options = vec![Choice::named(0, "Без вставки (0 мм)")];
-                if kind == Kind::Slab {
-                    let mut offsets = self
-                        .contours
+            Criterion::Parent => std::iter::once(Choice::named(0, "Без родительского объекта"))
+                .chain(
+                    self.contours
                         .iter()
-                        .filter(|c| c.kind == Kind::Slab)
-                        .map(|c| c.placement.slab_rigid_z_mm)
-                        .filter(|mm| mm.is_finite() && *mm != 0.)
-                        .collect::<Vec<_>>();
-                    offsets.sort_unstable_by(f64::total_cmp);
-                    offsets.dedup();
-                    options.extend(
-                        offsets
-                            .into_iter()
-                            .map(|mm| Choice::named(offset_key(mm), format!("{mm} мм по Z"))),
-                    );
+                        .filter(|c| match kind {
+                            Kind::WallOpening => c.kind == Kind::Support,
+                            Kind::LoadHole => c.kind == Kind::LoadArea,
+                            _ => c.kind == Kind::Slab,
+                        })
+                        .map(|c| Choice::named(c.id, c.display_name())),
+                )
+                .collect(),
+            Criterion::LoadCase => self
+                .load_cases
+                .iter()
+                .map(|case| Choice::named(case.id, case.display_name()))
+                .collect(),
+            Criterion::LoadKind => vec![Choice::named(0, "Сила"), Choice::named(1, "Момент")],
+            Criterion::LoadDirection => {
+                let mut options = vec![
+                    Choice::named(0, "X"),
+                    Choice::named(1, "Y"),
+                    Choice::named(2, "Z"),
+                ];
+                if kind == Kind::LoadLine {
+                    options.push(Choice::named(3, "n(XOY)"));
+                }
+                if kind == Kind::LoadPoint {
+                    options.extend([
+                        Choice::named(4, "Mx"),
+                        Choice::named(5, "My"),
+                        Choice::named(6, "Mz"),
+                    ]);
                 }
                 options
             }
+            Criterion::LevelAnchor | Criterion::BottomAnchor | Criterion::TopAnchor => {
+                let mut options = vec![
+                    Choice::named(0, "От низа этажа"),
+                    Choice::named(1, "От верха этажа"),
+                ];
+                if kind == Kind::Beam && criterion == Criterion::LevelAnchor {
+                    options.push(Choice::named(2, "Свободная"));
+                }
+                options
+            }
+            Criterion::LinkedFloors => vec![
+                Choice::named(1, "Связанные"),
+                Choice::named(0, "Независимые"),
+            ],
+            Criterion::RigidLinkLinked => vec![
+                Choice::named(1, "Связана с объектами"),
+                Choice::named(0, "Ручная"),
+            ],
+            Criterion::Closed => vec![
+                Choice::named(1, "Замкнутый"),
+                Choice::named(0, "Незамкнутый"),
+            ],
+            Criterion::IndividualMesh => vec![
+                Choice::named(1, "Индивидуальный"),
+                Choice::named(0, "Из проекта (0)"),
+            ],
+            Criterion::RigidOffset
+            | Criterion::BarRigidY
+            | Criterion::BarRigidZ
+            | Criterion::RegionMeshSize
+            | Criterion::AnnotationWidth => {
+                let mut values = self
+                    .contours
+                    .iter()
+                    .filter(|c| c.kind == kind)
+                    .map(|c| f64::from_bits(criterion.value(self, c)))
+                    .filter(|v| v.is_finite())
+                    .collect::<Vec<_>>();
+                values.sort_unstable_by(f64::total_cmp);
+                values.dedup();
+                let mut options = if matches!(
+                    criterion,
+                    Criterion::RigidOffset | Criterion::BarRigidY | Criterion::BarRigidZ
+                ) {
+                    vec![Choice::named(0, "Без вставки (0 мм)")]
+                } else {
+                    vec![]
+                };
+                let include_zero = options.is_empty();
+                options.extend(values.into_iter().filter(|v| *v != 0. || include_zero).map(
+                    |value| {
+                        let unit = if criterion == Criterion::AnnotationWidth {
+                            "пкс"
+                        } else {
+                            "мм"
+                        };
+                        Choice::named(
+                            offset_key(value),
+                            if value == 0. && criterion == Criterion::RegionMeshSize {
+                                "Не задан".into()
+                            } else {
+                                format!("{value} {unit}")
+                            },
+                        )
+                    },
+                ));
+                options
+            }
+            Criterion::AnnotationColor => self
+                .contours
+                .iter()
+                .filter(|c| c.kind == kind)
+                .map(|c| criterion.value(self, c))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|color| Choice::named(color, format!("#{color:06X}")))
+                .collect(),
+            _ => vec![Choice::named(1, "Да"), Choice::named(0, "Нет")],
         }
     }
 
+    #[cfg(test)]
     fn filtered_contour_ids(
         &self,
         kind: Kind,
         area: Option<(Comparison, f64)>,
         choices: &BTreeMap<Criterion, ChoiceFilter>,
     ) -> Vec<u64> {
+        self.filtered_contour_ids_named(kind, area, choices, None)
+    }
+
+    fn filtered_contour_ids_named(
+        &self,
+        kind: Kind,
+        area: Option<(Comparison, f64)>,
+        choices: &BTreeMap<Criterion, ChoiceFilter>,
+        name: Option<&str>,
+    ) -> Vec<u64> {
+        let name = name
+            .map(|name| name.trim().to_lowercase())
+            .filter(|name| !name.is_empty());
         self.contours
             .iter()
             .filter(|c| {
                 c.kind == kind
+                    && name
+                        .as_ref()
+                        .is_none_or(|name| c.display_name().to_lowercase().contains(name))
                     && choices.iter().all(|(&criterion, filter)| {
                         !criterion.applies(kind) || filter.contains(criterion.value(self, c))
                     })
@@ -480,8 +885,19 @@ impl App {
             })
             .filter(|c| {
                 area.is_none_or(|(comparison, limit)| {
-                    let area_m2 = geometry::area(&c.points) / 1e6;
-                    c.points.len() >= 3 && area_m2.is_finite() && comparison.matches(area_m2, limit)
+                    let area_m2 = if c.kind == Kind::WallOpening {
+                        let z = self.source_heights(c);
+                        c.points.first().zip(c.points.get(1)).map_or(0., |(a, b)| {
+                            (a[0] - b[0]).hypot(a[1] - b[1])
+                                * (z.last().copied().unwrap_or(z[0]) - z[0]).abs()
+                                / 1e6
+                        })
+                    } else {
+                        geometry::area(&c.points) / 1e6
+                    };
+                    (c.points.len() >= 3 || c.kind == Kind::WallOpening && c.points.len() == 2)
+                        && area_m2.is_finite()
+                        && comparison.matches(area_m2, limit)
                 })
             })
             .map(|c| c.id)
@@ -500,17 +916,26 @@ impl App {
         egui::Window::new("Фильтр объектов")
             .open(&mut open)
             .collapsible(false)
-            .default_size(egui::vec2(385., 280.))
-            .min_size(egui::vec2(320., 174.))
+            .default_size(egui::vec2(680., 440.))
+            .min_size(egui::vec2(540., 250.))
             .resizable(true)
             .show(ctx, |ui| {
-                let types_width = (0.43 * ui.available_width()).clamp(128., 260.);
-                let types_height = (ui.available_height() - ui.spacing().interact_size.y).max(100.);
+                ui.spacing_mut().scroll.floating = false;
+                ui.spacing_mut().scroll.bar_width = 10.;
+                let width = ui.available_width();
+                let height = ui.available_height().max(180.);
+                let types_width = (0.36 * width).clamp(185., 300.);
+                let filters_width = (width - types_width - 2. * ui.spacing().item_spacing.x - 6.).max(260.);
+                let types_height = (height - 28.).max(100.);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(types_width);
+                        ui.set_min_height(height);
                         ui.strong("Тип объекта");
                         egui::ScrollArea::vertical()
+                            .id_salt("filter_object_types")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                            .auto_shrink([false, false])
                             .max_height(types_height)
                             .show(ui, |ui| {
                                 for kind in selection::KINDS
@@ -524,9 +949,9 @@ impl App {
                                         .frame(false)
                                         .selected(filter.kind == kind)
                                         .wrap();
-                                    if ui.add(button).clicked() && filter.kind != kind {
+                                    if ui.add_sized([ui.available_width(), 24.], button).clicked() && filter.kind != kind {
                                         filter.kind = kind;
-                                        filter.choices.remove(&Criterion::RigidOffset);
+                                        filter.choices.retain(|criterion, choice| criterion.applies(kind) && self.contour_filter_choices(kind,*criterion).iter().any(|option|choice.contains(option.id)));
                                         filter.draft = None;
                                         filter.matched = None;
                                     }
@@ -535,12 +960,36 @@ impl App {
                     });
                     ui.separator();
                     ui.vertical(|ui| {
+                        ui.set_width(filters_width);
+                        ui.set_min_height(height);
                         ui.strong("Параметр и значение");
+                        egui::ScrollArea::vertical()
+                            .id_salt("filter_parameters")
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                            .max_height(types_height)
+                            .show(ui, |ui| {
+                        ui.set_min_width((filters_width - 20.).max(200.));
                         if filter.area_active() {
                             filter.area_controls(ui);
                         }
                         let mut invalid_choice = None;
-                        let mut any_choice = false;
+                        let mut any_choice = filter.name.is_some();
+                        let mut remove_name = false;
+                        if let Some(name) = &mut filter.name {
+                            ui.horizontal(|ui| {
+                                ui.label("Наименование содержит");
+                                remove_name = ui.small_button("×").on_hover_text("Удалить фильтр имени").clicked();
+                            });
+                            if ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).hint_text("Часть наименования")).changed() {
+                                filter.matched = None;
+                            }
+                        }
+                        if remove_name {
+                            filter.name = None;
+                            filter.matched = None;
+                            any_choice = false;
+                        }
                         for criterion in Criterion::ALL {
                             if !criterion.applies(filter.kind) || !filter.choices.contains_key(&criterion) {
                                 continue;
@@ -558,6 +1007,15 @@ impl App {
                             ui.label("По типу объекта");
                         }
                         ui.menu_button("Добавить фильтр", |ui| {
+                            // A menu with only one short item otherwise inherits
+                            // an almost zero width inside this resizable pane.
+                            ui.set_min_width(240.);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui.add_enabled(filter.name.is_none(),egui::Button::new("Наименование")).clicked() {
+                                filter.name = Some(String::new());
+                                filter.matched = None;
+                                ui.close_menu();
+                            }
                             for criterion in Criterion::ALL {
                                 if !criterion.applies(filter.kind) {
                                     continue;
@@ -565,15 +1023,15 @@ impl App {
                                 if ui.add_enabled(!filter.choices.contains_key(&criterion), egui::Button::new(criterion.label())).clicked() {
                                     let value = match criterion {
                                         Criterion::Floor => self.building.active,
-                                        Criterion::LoadMeshConstraint => 1,
-                                        _ => 0,
+                                        Criterion::LoadCase => self.active_load,
+                                        _ => self.contour_filter_choices(filter.kind,criterion).first().map_or(0, |choice|choice.id),
                                     };
                                     filter.choices.insert(criterion, ChoiceFilter::Single(value));
                                     filter.matched = None;
                                     ui.close_menu();
                                 }
                             }
-                            if filter.kind == Kind::Hole && ui.add_enabled(!filter.use_area, egui::Button::new("Площадь отверстия")).clicked() {
+                            if matches!(filter.kind, Kind::Hole | Kind::WallOpening) && ui.add_enabled(!filter.use_area, egui::Button::new("Площадь отверстия")).clicked() {
                                 filter.use_area = true;
                                 filter.matched = None;
                                 ui.close_menu();
@@ -599,6 +1057,7 @@ impl App {
                         if let Some(count) = filter.matched {
                             ui.label(format!("Найдено: {count}"));
                         }
+                        });
                     });
                 });
             });
@@ -612,7 +1071,12 @@ impl App {
             filter.draft = None;
         }
         if let Some((kind, area)) = apply {
-            let ids = self.filtered_contour_ids(kind, area, &filter.choices);
+            let ids = self.filtered_contour_ids_named(
+                kind,
+                area,
+                &filter.choices,
+                filter.name.as_deref(),
+            );
             filter.matched = Some(ids.len());
             self.status = format!("Выделено объектов: {}", ids.len());
             if !ids.is_empty() {
@@ -627,8 +1091,100 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn filter_window_resize_expands_the_parameter_fields() {
+        let mut app = App::default();
+        app.contour_filter.open = true;
+        app.contour_filter.kind = Kind::Support;
+        app.contour_filter
+            .choices
+            .insert(Criterion::Material, ChoiceFilter::Single(0));
+        let ctx = egui::Context::default();
+        let mut time = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.1;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600., 1000.),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.contour_filter_window(ctx),
+            )
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let before = ctx
+            .memory(|m| m.area_rect(egui::Id::new("Фильтр объектов")))
+            .unwrap();
+        let fields = |out: &egui::FullOutput| {
+            let header = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Параметр и значение" => {
+                        Some(t.pos.x)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.left() >= header - 1. && r.rect.height() < 40. =>
+                    {
+                        Some(r.rect.width())
+                    }
+                    _ => None,
+                })
+                .fold(0., f32::max)
+        };
+        let narrow = fields(&frame(&mut app, vec![]));
+        let start = before.max - egui::vec2(3., 3.);
+        let end = start + egui::vec2(350., 150.);
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let out = frame(&mut app, vec![]);
+        let after = ctx
+            .memory(|m| m.area_rect(egui::Id::new("Фильтр объектов")))
+            .unwrap();
+        assert!(
+            after.width() > before.width() + 200.,
+            "{before:?} => {after:?}"
+        );
+        assert!(
+            fields(&out) > narrow + 150.,
+            "fields: {narrow} => {}",
+            fields(&out)
+        );
+    }
+
     fn rectangle(id: u64, kind: Kind, width: f64) -> Contour {
         Contour {
+            auxiliary_style: None,
             id,
             kind,
             points: vec![[0., 0.], [width, 0.], [width, 1000.], [0., 1000.]],
@@ -842,23 +1398,304 @@ mod tests {
     }
 
     #[test]
-    fn wall_has_no_insert_and_other_contours_ignore_plate_filters() {
+    fn wall_uses_rigid_zone_generation_instead_of_a_fictitious_insert() {
         let mut app = App::default();
         app.contours = vec![
             rectangle(1, Kind::Support, 1000.),
             rectangle(2, Kind::Hole, 1000.),
         ];
         app.stiffnesses.assignments.insert(1, 2);
+        app.contours[0].placement.wall_rigid_zones = true;
         let wall = BTreeMap::from([
             (Criterion::Section, ChoiceFilter::Single(2)),
-            (Criterion::RigidOffset, ChoiceFilter::Single(0)),
+            (Criterion::WallRigidZones, ChoiceFilter::Single(1)),
         ]);
         assert_eq!(app.filtered_contour_ids(Kind::Support, None, &wall), [1]);
-        assert_eq!(
-            app.contour_filter_choices(Kind::Support, Criterion::RigidOffset)
-                .len(),
-            1
-        );
+        assert!(!Criterion::RigidOffset.applies(Kind::Support));
+        assert!(app
+            .contour_filter_choices(Kind::Support, Criterion::RigidOffset)
+            .is_empty());
         assert_eq!(app.filtered_contour_ids(Kind::Hole, None, &wall), [2]);
+    }
+
+    fn source(id: u64, kind: Kind) -> Contour {
+        let mut c = rectangle(id, kind, 1000.);
+        if matches!(kind, Kind::Column | Kind::LoadPoint | Kind::PointRestraint) {
+            c.points.truncate(1);
+        } else if matches!(
+            kind,
+            Kind::Beam
+                | Kind::Support
+                | Kind::Restraint
+                | Kind::RigidLink
+                | Kind::WallOpening
+                | Kind::LoadLine
+                | Kind::Auxiliary
+                | Kind::Axis
+        ) {
+            c.points.truncate(2);
+            c.support_open = true;
+        }
+        c
+    }
+
+    #[test]
+    fn structural_families_filter_real_materials_designs_and_bar_offsets() {
+        use crate::plan_trace::stiffness::{Design, ElasticMaterial, Family, NamedMaterial};
+        let mut app = App::default();
+        app.contours = vec![
+            source(1, Kind::Beam),
+            source(2, Kind::Column),
+            source(3, Kind::Slab),
+            source(4, Kind::Beam),
+        ];
+        let elastic = ElasticMaterial {
+            e_mpa: 30000.,
+            nu: 0.2,
+            rho: crate::plan_trace::loads::Magnitude {
+                value: 2.5,
+                units: crate::plan_trace::loads::ForceUnits::TonForce,
+            },
+        };
+        for id in [10, 11] {
+            app.stiffnesses.elastic.insert(
+                id,
+                NamedMaterial {
+                    name: format!("Материал {id}"),
+                    primary: elastic,
+                    alternative: elastic,
+                    concrete: None,
+                },
+            );
+        }
+        for (id, bar) in [(20, true), (21, false)] {
+            app.stiffnesses.designs.insert(
+                id,
+                Design {
+                    name: format!("Конструирование {id}"),
+                    bar,
+                    settings: Default::default(),
+                },
+            );
+        }
+        for (kind, id, family, design) in [
+            (Kind::Beam, 1, Family::Beam, 20),
+            (Kind::Column, 2, Family::Column, 20),
+            (Kind::Slab, 3, Family::Slab, 21),
+        ] {
+            let section = app.stiffnesses.add(family, Default::default());
+            app.stiffnesses.assignments.insert(id, section);
+            app.stiffnesses.elastic_assignments.insert(section, 10);
+            app.stiffnesses.design_assignments.insert(section, design);
+            if kind == Kind::Beam {
+                app.stiffnesses.assignments.insert(4, section);
+                app.stiffnesses.contour_materials.insert(4, 11);
+            }
+            let filters = BTreeMap::from([
+                (Criterion::Section, ChoiceFilter::Single(section)),
+                (Criterion::Material, ChoiceFilter::Single(10)),
+                (Criterion::Design, ChoiceFilter::Single(design)),
+            ]);
+            assert_eq!(app.filtered_contour_ids(kind, None, &filters), vec![id]);
+            assert!(app
+                .contour_filter_choices(kind, Criterion::Section)
+                .iter()
+                .any(|c| c.id == section));
+            assert!(!app
+                .contour_filter_choices(kind, Criterion::Design)
+                .iter()
+                .any(|c| c.id == if design == 20 { 21 } else { 20 }));
+        }
+        app.contours[0].placement.rigid_yz_mm = [-100., 250.];
+        app.contours[3].placement.rigid_yz_mm = [-100., 0.];
+        let filters = BTreeMap::from([
+            (
+                Criterion::BarRigidY,
+                ChoiceFilter::Single(offset_key(-100.)),
+            ),
+            (Criterion::BarRigidZ, ChoiceFilter::Single(offset_key(250.))),
+        ]);
+        assert_eq!(app.filtered_contour_ids(Kind::Beam, None, &filters), [1]);
+        assert!(app
+            .contour_filter_choices(Kind::Beam, Criterion::BarRigidY)
+            .iter()
+            .any(|c| c.id == offset_key(-100.)));
+    }
+
+    #[test]
+    fn point_forces_moments_and_load_holes_filter_their_actual_meaning() {
+        use crate::plan_trace::loads::{
+            Direction, ForceUnits, LoadCase, LoadData, LoadType, Magnitude,
+        };
+        let mut app = App::default();
+        app.show_loads = true;
+        app.load_cases.push(LoadCase {
+            id: 2,
+            name: "Ветер".into(),
+            kind: LoadType::Temporary,
+            gamma_f: 1.,
+            gamma_l: 1.,
+        });
+        let load = |case_id, direction, moment| LoadData {
+            case_id,
+            direction,
+            moment,
+            magnitude: Magnitude {
+                value: 2.,
+                units: ForceUnits::TonForce,
+            },
+            name: String::new(),
+            mesh_constraint: true,
+            additive: false,
+            closed: false,
+        };
+        app.contours = vec![
+            source(1, Kind::LoadArea),
+            source(2, Kind::LoadHole),
+            source(3, Kind::LoadPoint),
+            source(4, Kind::LoadPoint),
+            source(5, Kind::LoadLine),
+        ];
+        app.contours[0].load = Some(load(2, Direction::Z, false));
+        app.contours[1].parent = Some(1);
+        app.contours[1].load = Some(load(1, Direction::Y, false)); // A stale legacy copy must not override the owner.
+        app.contours[2].load = Some(load(1, Direction::X, false));
+        app.contours[3].load = Some(load(2, Direction::X, true));
+        app.contours[4].load = Some(load(1, Direction::NormalXoy, false));
+        // An explicit tree selection makes these case objects visible together.
+        app.tree_load_selection.extend(1..=5);
+        let force = BTreeMap::from([
+            (Criterion::LoadKind, ChoiceFilter::Single(0)),
+            (Criterion::LoadDirection, ChoiceFilter::Single(0)),
+        ]);
+        let moment = BTreeMap::from([
+            (Criterion::LoadKind, ChoiceFilter::Single(1)),
+            (Criterion::LoadDirection, ChoiceFilter::Single(4)),
+        ]);
+        assert_eq!(app.filtered_contour_ids(Kind::LoadPoint, None, &force), [3]);
+        assert_eq!(
+            app.filtered_contour_ids(Kind::LoadPoint, None, &moment),
+            [4]
+        );
+        let normal = BTreeMap::from([(Criterion::LoadDirection, ChoiceFilter::Single(3))]);
+        assert_eq!(app.filtered_contour_ids(Kind::LoadLine, None, &normal), [5]);
+        let hole = BTreeMap::from([
+            (Criterion::Parent, ChoiceFilter::Single(1)),
+            (Criterion::LoadCase, ChoiceFilter::Single(2)),
+            (Criterion::LoadDirection, ChoiceFilter::Single(2)),
+        ]);
+        assert_eq!(app.filtered_contour_ids(Kind::LoadHole, None, &hole), [2]);
+        assert!(!Criterion::LoadMeshConstraint.applies(Kind::LoadHole));
+        app.view_visibility.contours.insert(4);
+        assert!(app
+            .filtered_contour_ids(Kind::LoadPoint, None, &moment)
+            .is_empty());
+    }
+
+    #[test]
+    fn restraint_dofs_floor_links_movement_and_name_combine_without_hidden_objects() {
+        let mut app = App::default();
+        app.contours = (1..=4).map(|id| source(id, Kind::PointRestraint)).collect();
+        app.contours[0].name = "Опора у ЯДРА".into();
+        for c in &mut app.contours {
+            c.restraint_mask = 1 | 4 | 16;
+        }
+        for c in &mut app.contours[..2] {
+            c.placement.floor_group = Some(100);
+        }
+        app.contours[0].placement.movement_locked = true;
+        let filters = BTreeMap::from([
+            (Criterion::LinkedFloors, ChoiceFilter::Single(1)),
+            (Criterion::MovementLock, ChoiceFilter::Single(1)),
+            (Criterion::RestraintZ, ChoiceFilter::Single(1)),
+            (Criterion::RotationY, ChoiceFilter::Single(1)),
+            (Criterion::RotationZ, ChoiceFilter::Single(0)),
+        ]);
+        assert_eq!(
+            app.filtered_contour_ids_named(Kind::PointRestraint, None, &filters, Some(" ядра ")),
+            [1]
+        );
+        assert!(app
+            .filtered_contour_ids_named(Kind::PointRestraint, None, &filters, Some("фасад"))
+            .is_empty());
+        app.view_visibility.contours.insert(1);
+        assert!(app
+            .filtered_contour_ids_named(Kind::PointRestraint, None, &filters, Some("ядра"))
+            .is_empty());
+        assert!(!Criterion::Floor.applies(Kind::Axis));
+        assert!(!Criterion::LinkedFloors.applies(Kind::Axis));
+        assert!(Criterion::MovementLock.applies(Kind::Axis));
+        assert!(Criterion::AnnotationColor.applies(Kind::Axis));
+    }
+
+    #[test]
+    fn annotation_choices_are_unique_and_follow_shared_style_defaults() {
+        let mut app = App::default();
+        app.drawing_visibility.axes_color = [12, 34, 56];
+        app.contours = vec![
+            source(1, Kind::Axis),
+            source(2, Kind::Axis),
+            source(3, Kind::Axis),
+        ];
+        app.contours[2].auxiliary_style = Some(crate::plan_trace::model::LineStyle {
+            color: [255, 0, 0],
+            width: 5.,
+        });
+        let colors = app.contour_filter_choices(Kind::Axis, Criterion::AnnotationColor);
+        assert_eq!(colors.len(), 2);
+        let shared = Criterion::AnnotationColor.value(&app, &app.contours[0]);
+        let filters = BTreeMap::from([
+            (Criterion::AnnotationColor, ChoiceFilter::Single(shared)),
+            (
+                Criterion::AnnotationWidth,
+                ChoiceFilter::Single(offset_key(2.)),
+            ),
+        ]);
+        assert_eq!(app.filtered_contour_ids(Kind::Axis, None, &filters), [1, 2]);
+        let widths = app.contour_filter_choices(Kind::Axis, Criterion::AnnotationWidth);
+        assert_eq!(
+            widths.iter().map(|v| v.id).collect::<Vec<_>>(),
+            [offset_key(2.), offset_key(5.)]
+        );
+    }
+
+    #[test]
+    fn wall_opening_filters_use_clipped_vertical_area_and_floor() {
+        let mut app = App::default();
+        app.begin(Kind::Support);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([6000., 0.], false);
+        app.finish();
+        let parent = app.selected.unwrap();
+        app.begin(Kind::WallOpening);
+        app.sketch_click([1000., 0.], false);
+        app.sketch_click([2500., 0.], false);
+        let id = app.selected.unwrap();
+        app.contours
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .placement
+            .wall_opening_bottom_mm = -500.;
+        let floor = app.building.owner(parent);
+        let choices = BTreeMap::from([(
+            Criterion::Floor,
+            ChoiceFilter::Multiple(BTreeSet::from([floor])),
+        )]);
+        assert_eq!(
+            app.filtered_contour_ids(Kind::WallOpening, Some((Comparison::Less, 2.5)), &choices),
+            [id]
+        );
+        assert!(app
+            .filtered_contour_ids(
+                Kind::WallOpening,
+                Some((Comparison::Greater, 2.5)),
+                &choices
+            )
+            .is_empty());
+        app.selection_filter[14] = false;
+        assert!(app
+            .filtered_contour_ids(Kind::WallOpening, None, &choices)
+            .is_empty());
     }
 }

@@ -1,0 +1,9 @@
+# Add inside the FEM Web HTTPS server block. Preserve the request path and host.
+location ^~ /api/revit-bridge/ {
+    access_log off;
+    client_max_body_size 8m;
+    proxy_request_buffering on;
+    proxy_set_header Host $http_host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_pass http://127.0.0.1:8765;
+}

@@ -154,24 +154,58 @@ pub(super) fn arrow(
     };
     if moment {
         let step = -tail.signum() * 0.20;
+        let tube = |angle: f64, phase: f64| at(180. + 12. * phase.cos(), angle, 12. * phase.sin());
         for i in 0..24 {
             let a = f64::from(i) * step;
             let b = a + step;
+            for j in 0..6 {
+                let p = j as f64 * std::f64::consts::TAU / 6.;
+                let q = (j + 1) as f64 * std::f64::consts::TAU / 6.;
+                let quad = [tube(a, p), tube(b, p), tube(b, q), tube(a, q)];
+                triangle([quad[0], quad[1], quad[2]]);
+                triangle([quad[0], quad[2], quad[3]]);
+                if i == 0 {
+                    triangle([at(180., 0., 0.), tube(0., q), tube(0., p)]);
+                }
+            }
+        }
+        let end = 24. * step;
+        let center = at(180., end, 0.);
+        let tip = at(180., end + 2.2 * step, 0.);
+        let base = |phase: f64| {
+            let mut p = center;
+            p[axis] += 30. * phase.sin();
+            p[(axis + 1) % 3] += 30. * phase.cos() * (end + 1.1 * step).cos();
+            p[(axis + 2) % 3] += 30. * phase.cos() * (end + 1.1 * step).sin();
+            p
+        };
+        for i in 0..8 {
+            let a = i as f64 * std::f64::consts::TAU / 8.;
+            let b = (i + 1) as f64 * std::f64::consts::TAU / 8.;
+            triangle([tip, base(a), base(b)]);
+            triangle([center, base(b), base(a)]);
+        }
+        // Radial leader ties the arc to the actual point of application.
+        let leader = |r: f64, phase: f64| {
+            let mut p = anchor;
+            p[(axis + 1) % 3] += r;
+            p[(axis + 2) % 3] += 5. * phase.sin();
+            p[axis] += 5. * phase.cos();
+            p
+        };
+        for i in 0..6 {
+            let a = i as f64 * std::f64::consts::TAU / 6.;
+            let b = (i + 1) as f64 * std::f64::consts::TAU / 6.;
             let quad = [
-                at(162., a, 0.),
-                at(198., a, 0.),
-                at(198., b, 0.),
-                at(162., b, 0.),
+                leader(0., a),
+                leader(180., a),
+                leader(180., b),
+                leader(0., b),
             ];
             triangle([quad[0], quad[1], quad[2]]);
             triangle([quad[0], quad[2], quad[3]]);
+            triangle([anchor, leader(0., b), leader(0., a)]);
         }
-        let end = 24. * step;
-        triangle([
-            at(128., end, 0.),
-            at(232., end, 0.),
-            at(180., end + 3. * step, 0.),
-        ]);
         return;
     }
     let neck = 0.23 * tail;
@@ -188,6 +222,69 @@ pub(super) fn arrow(
         triangle([quad[0], quad[2], quad[3]]);
         triangle([anchor, at(48., a, neck), at(48., b, neck)]);
         triangle([at(0., 0., neck), at(48., b, neck), at(48., a, neck)]);
+    }
+}
+
+/// Picking uses a light outline proxy, not the tessellated tube on every frame.
+pub(super) fn moment_pick_faces(
+    anchor: [f64; 3],
+    axis: usize,
+    tail: f64,
+    mut face: impl FnMut(&[[f64; 3]]),
+) {
+    let at = |radius: f64, angle: f64, axial: f64| {
+        let mut p = anchor;
+        p[axis] += axial;
+        p[(axis + 1) % 3] += radius * angle.cos();
+        p[(axis + 2) % 3] += radius * angle.sin();
+        p
+    };
+    let step = -tail.signum() * 0.2;
+    for i in 0..24 {
+        let a = i as f64 * step;
+        let b = a + step;
+        face(&[
+            at(165., a, 0.),
+            at(195., a, 0.),
+            at(195., b, 0.),
+            at(165., b, 0.),
+            at(165., a, 0.),
+        ]);
+    }
+    let end = 24. * step;
+    let center = at(180., end, 0.);
+    let tip = at(180., end + 2.2 * step, 0.);
+    let base = |phase: f64| {
+        let mut p = center;
+        p[axis] += 30. * phase.sin();
+        p[(axis + 1) % 3] += 30. * phase.cos() * (end + 1.1 * step).cos();
+        p[(axis + 2) % 3] += 30. * phase.cos() * (end + 1.1 * step).sin();
+        p
+    };
+    for i in 0..8 {
+        face(&[
+            tip,
+            base(i as f64 * std::f64::consts::TAU / 8.),
+            base((i + 1) as f64 * std::f64::consts::TAU / 8.),
+            tip,
+        ]);
+    }
+    face(&[anchor, at(180., 0., 0.)]);
+}
+
+pub(super) fn line_offset(app: &App, c: &Contour, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    if c.load
+        .as_ref()
+        .is_some_and(|l| l.direction == crate::plan_trace::loads::Direction::NormalXoy)
+    {
+        let load = c.load.as_ref().unwrap();
+        let sign = app.displayed_load_value(c).map_or(1., f64::signum);
+        let [dx, dy, _] =
+            load.direction
+                .line_force(-sign * height(c.kind), [a[0], a[1]], [b[0], b[1]]);
+        [dx, dy, 25.]
+    } else {
+        offset(app, c)
     }
 }
 
@@ -237,12 +334,44 @@ pub(super) fn geometry(
             }
             Kind::LoadLine => {
                 for e in app.spatial_line_load_path(c).windows(2) {
-                    quad([e[0], e[1], raised(e[1]), raised(e[0])], side);
+                    let offset = line_offset(app, c, e[0], e[1]);
+                    let end = |p: [f64; 3]| std::array::from_fn(|i| p[i] + offset[i]);
+                    quad([e[0], e[1], end(e[1]), end(e[0])], side);
                 }
             }
             _ => {}
         }
-        if c.kind == Kind::LoadPoint || axis != 2 || delta[2] < 0. {
+        if c.kind == Kind::LoadLine {
+            for edge in app.spatial_line_load_path(c).windows(2) {
+                let [dx, dy, dz] = line_offset(app, c, edge[0], edge[1]);
+                for t in [0., 0.5, 1.] {
+                    let anchor: [f64; 3] =
+                        std::array::from_fn(|i| edge[0][i] + t * (edge[1][i] - edge[0][i]));
+                    if axis == 3 {
+                        let tail = dx.hypot(dy);
+                        if tail <= 1e-12 {
+                            continue;
+                        }
+                        arrow([0.; 3], 0, tail, false, |triangle| {
+                            out.extend(triangle.map(|[u, v, w]| {
+                                vertex(
+                                    [
+                                        anchor[0] + (dx * u - dy * v) / tail,
+                                        anchor[1] + (dy * u + dx * v) / tail,
+                                        anchor[2] + dz + w,
+                                    ],
+                                    cap,
+                                )
+                            }));
+                        });
+                    } else if delta[axis].abs() > 1e-12 {
+                        arrow(anchor, axis, delta[axis], false, |triangle| {
+                            out.extend(triangle.map(|p| vertex(p, cap)));
+                        });
+                    }
+                }
+            }
+        } else if c.kind == Kind::LoadPoint || axis != 2 || delta[2] < 0. {
             let point = if c.kind == Kind::LoadPoint {
                 c.points.first().copied()
             } else {
@@ -281,8 +410,13 @@ mod tests {
             for tail in [-450_f64, 450.] {
                 let mut moment = Vec::new();
                 arrow([0.; 3], axis, tail, true, |t| moment.push(t));
-                assert!(moment.iter().flatten().all(|p| p[axis] == 0.));
+                assert!(moment.iter().flatten().any(|p| p[axis] > 1.));
+                assert!(moment.iter().flatten().any(|p| p[axis] < -1.));
+                assert!(moment.iter().flatten().any(|p| *p == [0.; 3]));
                 assert_eq!(moment[0][2][(axis + 2) % 3].signum(), -tail.signum());
+                let mut count = 0;
+                moment_pick_faces([0.; 3], axis, tail, |_| count += 1);
+                assert!(count <= 33);
             }
         }
     }

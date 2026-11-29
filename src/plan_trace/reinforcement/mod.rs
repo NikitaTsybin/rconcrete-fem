@@ -603,7 +603,12 @@ fn batch_allowed() -> bool {
         true
     }
 }
+const INITIAL_ANGLE_STEP_DEG: usize = 15;
+const MIN_ANGLE_STEP_DEG: usize = 1;
+
 // Adapt angular sampling to the curvature of the transformed force tensors.
+// Integer degrees make the terminal step exactly 1 degree, rather than the
+// 0.9375 degrees obtained by repeatedly bisecting a 15-degree interval.
 // A shared deterministic set keeps ML batches and NDM verification aligned.
 fn adaptive_angles(group: &Group, combined: &[Combined]) -> Vec<f64> {
     let i = group.displays[0];
@@ -623,31 +628,36 @@ fn adaptive_angles(group: &Group, combined: &[Combined]) -> Vec<f64> {
     {
         tensors.push(reversed.m);
     }
-    fn split(a: f64, b: f64, tensors: &[[f64; 3]], out: &mut Vec<f64>) {
-        let m = (a + b) * 0.5;
+    fn split(a: usize, b: usize, tensors: &[[f64; 3]], out: &mut Vec<f64>) {
+        if b - a <= MIN_ANGLE_STEP_DEG {
+            out.push((a as f64).to_radians());
+            return;
+        }
+        let m = a + (b - a) / 2;
+        let fraction = (m - a) as f64 / (b - a) as f64;
+        // Tensor projections contain sin(2 theta) and cos(2 theta). Tie their
+        // interpolation tolerance to the requested terminal angular resolution;
+        // the old 1% tolerance stopped refinement around 5.625 degrees.
+        let tolerance = 1. - (MIN_ANGLE_STEP_DEG as f64).to_radians().cos();
         let refine = tensors.iter().any(|t| {
             let scale = t.iter().fold(0.0_f64, |x, y| x.max(y.abs()));
-            let value = |x: f64| {
-                let (s, c) = x.sin_cos();
+            let value = |degrees: usize| {
+                let (s, c) = (degrees as f64).to_radians().sin_cos();
                 t[0] * c * c + t[1] * s * s + 2.0 * t[2] * s * c
             };
-            scale > 1e-12 && (value(m) - (value(a) + value(b)) * 0.5).abs() > scale * 0.01
+            let interpolated = value(a) * (1. - fraction) + value(b) * fraction;
+            scale > 1e-12 && (value(m) - interpolated).abs() > scale * tolerance
         });
-        if refine && b - a > 1.25_f64.to_radians() {
+        if refine {
             split(a, m, tensors, out);
             split(m, b, tensors, out);
         } else {
-            out.push(a);
+            out.push((a as f64).to_radians());
         }
     }
     let mut out = vec![];
-    for j in 0..8 {
-        split(
-            (j as f64 * 22.5).to_radians(),
-            ((j + 1) as f64 * 22.5).to_radians(),
-            &tensors,
-            &mut out,
-        );
+    for a in (0..180).step_by(INITIAL_ANGLE_STEP_DEG) {
+        split(a, (a + INITIAL_ANGLE_STEP_DEG).min(180), &tensors, &mut out);
     }
     out
 }
@@ -1883,6 +1893,83 @@ pub(crate) fn benchmark_ml_vs_mechanics(input: Input, weights: &[f64]) -> serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capra_angles_start_at_fifteen_and_reach_one_degree_near_rotated_extrema() {
+        let group = Group {
+            id: 1,
+            displays: vec![0],
+            h: 200.,
+            settings: Settings::default(),
+            wall: None,
+        };
+        let constant = Forces {
+            n: [100., 100., 0.],
+            m: [20., 20., 0.],
+        };
+        let mut combined = [Combined {
+            id: 1,
+            design: vec![constant],
+            design_long: vec![constant],
+            norm: vec![constant],
+            long: vec![constant],
+            reverse: Default::default(),
+            wall_errors: Default::default(),
+        }];
+        assert_eq!(
+            adaptive_angles(&group, &combined),
+            (0..180)
+                .step_by(15)
+                .map(|angle| (angle as f64).to_radians())
+                .collect::<Vec<_>>()
+        );
+        // A rotated uniaxial moment has a known maximum away from the seed grid.
+        // Every action source, including reversed wall moments, must refine it.
+        let axis = 13.4_f64.to_radians();
+        let (s, c) = axis.sin_cos();
+        let moment = Forces {
+            n: [0.; 3],
+            m: [20. * c * c, 20. * s * s, 20. * s * c],
+        };
+        for source in 0..5 {
+            let row = &mut combined[0];
+            row.design[0] = constant;
+            row.design_long[0] = constant;
+            row.norm[0] = constant;
+            row.long[0] = constant;
+            row.reverse.clear();
+            match source {
+                0 => row.design[0] = moment,
+                1 => row.design_long[0] = moment,
+                2 => row.norm[0] = moment,
+                3 => row.long[0] = moment,
+                _ => {
+                    row.reverse.insert(0, [Some(moment), None]);
+                }
+            }
+            let angles = adaptive_angles(&group, &combined);
+            assert_eq!(angles, adaptive_angles(&group, &combined));
+            assert_eq!(angles[0], 0.);
+            assert!(angles.iter().all(|a| {
+                let degrees = a.to_degrees();
+                (0. ..180.).contains(&degrees) && (degrees - degrees.round()).abs() < 1e-10
+            }));
+            let mut gaps: Vec<_> = angles
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).to_degrees())
+                .collect();
+            gaps.push((std::f64::consts::PI - angles.last().unwrap()).to_degrees());
+            assert!(gaps
+                .iter()
+                .all(|gap| *gap >= 1. - 1e-10 && *gap <= 15. + 1e-10));
+            assert!(gaps.iter().any(|gap| (*gap - 1.).abs() < 1e-10));
+            let maximum = angles
+                .iter()
+                .map(|angle| moment.angle(*angle)[1])
+                .fold(0., f64::max);
+            assert!(20. - maximum <= 20. * 0.5_f64.to_radians().sin().powi(2));
+        }
+    }
 
     #[test]
     fn ndm_checks_allowed_steel_when_the_proposal_growth_stalls_in_compression() {

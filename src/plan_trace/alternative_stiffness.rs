@@ -22,7 +22,7 @@ impl App {
         if self
             .analysis_input
             .as_ref()
-            .is_some_and(|key| *key != self.analysis_key())
+            .is_some_and(|key| !key.same_static_input(&self.analysis_key()))
         {
             self.analysis = None;
             self.analysis_input = None;
@@ -60,6 +60,10 @@ impl App {
         self.switch_stiffness_variant(next);
     }
     pub(super) fn start_variant_analyses(&mut self, ctx: &egui::Context) {
+        if let Err(error) = self.spf_stiffness_check() {
+            self.status = error;
+            return;
+        }
         if self.analysis_job.is_some() || self.alternative_job.is_some() {
             return;
         }
@@ -244,6 +248,7 @@ mod tests {
         let mut app = App::default();
         let points = vec![[0., 0.], [4000., 0.], [4000., 4000.], [0., 4000.]];
         let slab = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

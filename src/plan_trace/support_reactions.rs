@@ -20,7 +20,8 @@ impl App {
                 return totals.clone();
             }
         }
-        let groups = mesh
+        let mut contacts = BTreeSet::new();
+        let mut groups = mesh
             .support_boundary
             .iter()
             .filter(|(_, nodes)| {
@@ -40,7 +41,33 @@ impl App {
                         .collect::<BTreeSet<_>>(),
                 )
             })
+            .filter(|(id, nodes)| {
+                !self.building.enabled
+                    || self.support_height.columns.contains_key(id)
+                    || contacts.insert(nodes.clone())
+            })
             .collect::<Vec<_>>();
+        if let Some(shell) = &case.shell {
+            groups.extend(
+                shell
+                    .restraint_groups
+                    .iter()
+                    .filter(|(id, _)| !mesh.support_boundary.contains_key(id))
+                    .map(|(&id, nodes)| {
+                        (
+                            id,
+                            nodes
+                                .iter()
+                                .copied()
+                                .filter(|&n| {
+                                    n < mesh.nodes.len()
+                                        && (self.spatial.enabled || self.mesh_node_on_floor(n))
+                                })
+                                .collect::<BTreeSet<_>>(),
+                        )
+                    }),
+            );
+        }
         let mut membership = vec![0usize; mesh.nodes.len()];
         for (_, nodes) in &groups {
             for &n in nodes {
@@ -62,14 +89,14 @@ impl App {
                     .unwrap_or_else(|| {
                         nodes
                             .iter()
-                            .map(|&n| case.reaction_kn[n] / membership[n] as f64)
+                            .map(|&n| self.reaction_node_value(case, n) / membership[n] as f64)
                             .sum::<f64>()
                             * self.force_result_factor()
                     });
-                let contour = self
-                    .contours
-                    .iter()
-                    .find(|c| c.id == id && matches!(c.kind, Kind::Support | Kind::Column));
+                let contour = self.contours.iter().find(|c| {
+                    c.id == id
+                        && (matches!(c.kind, Kind::Support | Kind::Column) || c.kind.is_restraint())
+                });
                 let point = contour.and_then(line_center).unwrap_or_else(|| {
                     [
                         nodes
@@ -94,10 +121,10 @@ impl App {
         if rect.contains(p) {
             return Some(p);
         }
-        let c = self
-            .contours
-            .iter()
-            .find(|c| c.id == total.id && matches!(c.kind, Kind::Support | Kind::Column))?;
+        let c = self.contours.iter().find(|c| {
+            c.id == total.id
+                && (matches!(c.kind, Kind::Support | Kind::Column) || c.kind.is_restraint())
+        })?;
         edges(c)
             .filter_map(|[a, b]| {
                 clip_line(
@@ -180,11 +207,10 @@ impl App {
                 let mut distance = self
                     .reaction_screen_anchor(total, rect)
                     .map_or(f32::INFINITY, |q| q.distance(p));
-                if let Some(c) = self
-                    .contours
-                    .iter()
-                    .find(|c| c.id == total.id && matches!(c.kind, Kind::Support | Kind::Column))
-                {
+                if let Some(c) = self.contours.iter().find(|c| {
+                    c.id == total.id
+                        && (matches!(c.kind, Kind::Support | Kind::Column) || c.kind.is_restraint())
+                }) {
                     for [a, b] in edges(c) {
                         let d = [b[0] - a[0], b[1] - a[1]];
                         let len = d[0] * d[0] + d[1] * d[1];
@@ -283,6 +309,7 @@ mod tests {
             (20, vec![[1000., 0.], [1000., 1000.]]),
         ] {
             a.contours.push(Contour {
+                auxiliary_style: None,
                 name: String::new(),
                 placement: Default::default(),
                 mesh_size_mm: 0.,
@@ -317,6 +344,7 @@ mod tests {
                 moments: vec![],
                 shears: vec![],
                 reaction_kn: vec![-10., -6., -20., 123.],
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2: vec![],
                 foundation_pressure_kn_m2: vec![],
                 applied_kn: 36.,

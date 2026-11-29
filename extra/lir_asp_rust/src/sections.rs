@@ -62,7 +62,9 @@ fn table(bytes: &[u8], start: usize) -> Result<(Vec<Definition>, usize)> {
         let kind = r.u16(o)?;
         let id = r.u16(o + 2)?;
         let flag = r.u32(o + 4)?;
-        if id as usize != i || flag > 1 {
+        // This is opaque service metadata, not a boolean. Real LIR tables
+        // contain values such as 660 without changing the physical layout.
+        if id as usize != i {
             return Err("Unsupported section record header".into());
         }
         let (name_offset, tail) = match kind {
@@ -130,8 +132,6 @@ pub fn read(
             || bytes[o + 1] != 0
             || bytes[o + 2] != 1
             || bytes[o + 3] != 0
-            || bytes[o + 4] > 1
-            || bytes[o + 5..o + 8] != [0, 0, 0]
         {
             continue;
         }
@@ -274,6 +274,39 @@ mod tests {
             &BTreeMap::from([(1, 10), (2, 10), (3, 10)]),
         );
         assert!(d.is_empty());
+    }
+    #[test]
+    fn non_boolean_service_metadata_preserves_the_table_and_assignments() {
+        let mut shell = record(36, 1, true);
+        shell[4..8].copy_from_slice(&660u32.to_le_bytes());
+        let beam = record(0, 2, false);
+        let records = [shell, beam].concat();
+        let mut bytes = 2u16.to_le_bytes().to_vec();
+        bytes.extend(&records);
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(&records);
+        bytes.extend([0, 0, 34, 0]);
+        bytes.extend([0, 0, 1, 0]);
+        let (sections, assignments, _) = read(
+            &bytes,
+            0,
+            &[true, true],
+            &BTreeMap::from([(1, 44), (2, 10)]),
+        );
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[&1].flag, 660);
+        assert_eq!(sections[&1].parameters[3], 70.);
+        assert_eq!(assignments, [1, 2]);
+        // The same relaxation must not permit incompatible FE assignments.
+        bytes.truncate(bytes.len() - 4);
+        bytes.extend([1, 0, 0, 0]);
+        let (sections, assignments, _) = read(
+            &bytes,
+            0,
+            &[true, true],
+            &BTreeMap::from([(1, 44), (2, 10)]),
+        );
+        assert!(sections.is_empty() && assignments.is_empty());
     }
     #[test]
     fn shell_poisson_limit_keeps_the_mixed_section_table_readable() {

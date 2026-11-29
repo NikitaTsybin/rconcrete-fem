@@ -559,6 +559,7 @@ mod tests {
     use super::*;
     fn contour(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -728,7 +729,7 @@ mod tests {
         let mut all = fixture();
         all.last_mut().unwrap().kind = Kind::Punching;
         let mesh = super::super::super::meshing::generate(&all, 500.).unwrap();
-        for kind in [ElementType::Dkt, ElementType::MindlinCr] {
+        for kind in [ElementType::Mindlin, ElementType::MindlinCr] {
             let result = solve_with_type(
                 &mesh,
                 &all,
@@ -769,7 +770,7 @@ mod tests {
     fn cut_recovers_point_resultant_and_global_moments_for_both_triangle_types() {
         let all = fixture();
         let mesh = super::super::super::meshing::generate(&all, 500.).unwrap();
-        for kind in [ElementType::Dkt, ElementType::MindlinCr] {
+        for kind in [ElementType::Mindlin, ElementType::MindlinCr] {
             let result = solve_with_type(
                 &mesh,
                 &all,
@@ -815,6 +816,12 @@ mod tests {
     }
     #[test]
     fn mixed_and_shell_cuts_recover_same_eccentric_resultant() {
+        for kind in [ElementType::Mindlin, ElementType::Kirchhoff] {
+            check_mixed_and_shell_cut(kind);
+        }
+    }
+
+    fn check_mixed_and_shell_cut(kind: ElementType) {
         let mut all = fixture();
         all.last_mut().unwrap().kind = Kind::Punching;
         let mesh = super::super::super::meshing::generate(&all, 500.).unwrap();
@@ -835,7 +842,7 @@ mod tests {
             &[1],
             10.,
             500.,
-            ElementType::Dkt,
+            kind,
         )
         .unwrap();
         let settings = shell::Settings {
@@ -850,7 +857,7 @@ mod tests {
             &[super::super::super::loads::LoadCase::new(1)],
             10.,
             500.,
-            ElementType::Dkt,
+            kind,
             &settings,
         )
         .unwrap();
@@ -868,7 +875,7 @@ mod tests {
         all[2].kind = Kind::LoadArea;
         all[2].points = all[0].points.clone();
         all[2].load.as_mut().unwrap().magnitude.value = 1.;
-        for kind in [ElementType::Dkt, ElementType::MindlinCr] {
+        for kind in [ElementType::Mindlin, ElementType::MindlinCr] {
             let mesh = super::super::super::meshing::generate(&all, 500.).unwrap();
             let result = solve_with_type(
                 &mesh,

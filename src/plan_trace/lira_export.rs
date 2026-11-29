@@ -5,7 +5,7 @@ use super::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 /// Positive values act downward along global Z (LIRA load convention).
-/// No nodal moments: area and beam gravity remain element loads.
+/// Uniform pressures/member loads remain element loads in global axes.
 // Match the physical width axis, rather than copying an angle between
 // different zero-angle conventions. LIRA vertical Y1 points against global Y.
 fn beam_export_angle(scene: &Scene, beam: &super::fem::shell::BeamGeometry) -> Result<f64, String> {
@@ -31,13 +31,23 @@ fn beam_export_angle(scene: &Scene, beam: &super::fem::shell::BeamGeometry) -> R
         .to_degrees())
 }
 
+pub struct ComponentLoads {
+    pub axis: usize,
+    pub nodal: Vec<f64>,
+    pub surface: Vec<f64>,
+    pub beam: Vec<f64>,
+}
 pub struct CaseLoads {
+    /// Mechanical nodal couples, kN m, positive by the right-hand rule.
+    /// Empty when there are no couples; otherwise one triple per scene node.
+    pub nodal_moments: Vec<[f64; 3]>,
+    pub components: Vec<ComponentLoads>,
     pub nodal: Vec<f64>,
     pub surface: Vec<f64>,
     pub beam: Vec<f64>,
 }
 impl CaseLoads {
-    /// Mechanical resultant [Fz, Mx, My], kN and kN m; for interchange checks.
+    /// Vertical-load resultant plus direct couples [Fz, Mx, My], kN and kN m.
     pub fn resultant(&self, scene: &Scene) -> [f64; 3] {
         let mut result = [0.; 3];
         let mut add = |p: [f64; 3], down: f64| {
@@ -68,6 +78,10 @@ impl CaseLoads {
             let [a, b] = beam.nodes.map(|n| scene.xyz[n]);
             let length = (0..3).map(|j| (b[j] - a[j]).powi(2)).sum::<f64>().sqrt() / 1000.;
             add(std::array::from_fn(|j| (a[j] + b[j]) / 2.), q * length);
+        }
+        for moment in &self.nodal_moments {
+            result[1] += moment[0];
+            result[2] += moment[1];
         }
         result
     }
@@ -223,7 +237,7 @@ pub(super) fn encode_with_rigid_and_springs(
     rigid: &[super::columns::Rigid],
     horizontal: &BTreeMap<usize, f64>,
 ) -> Result<Export, String> {
-    if scene.xyz.is_empty() || scene.surfaces.is_empty() {
+    if scene.xyz.is_empty() || (scene.surfaces.is_empty() && scene.beams.is_empty()) {
         return Err("Нет КЭ для экспорта".into());
     }
     if !g.is_finite() || g <= 0. || loads.len() != cases.len() {
@@ -470,45 +484,72 @@ pub(super) fn encode_with_rigid_and_springs(
     let mut value_id = 0;
     for (case, load) in loads.iter().enumerate() {
         super::fem::progress::check_cancel()?;
-        if load.nodal.len() != scene.xyz.len()
-            || load.surface.len() != scene.surfaces.len()
-            || load.beam.len() != scene.beams.len()
-        {
-            return Err("Нагрузки относятся к другой сетке".into());
-        }
-        // Type 0: a nodal vertical force; type 16: uniform element load.
-        // LIRA positive load is opposite the positive displacement axis:
-        // positive Z load acts DOWN. Do not serialize mechanical Fz directly.
-        let records = load
-            .nodal
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i + 1, 0, v))
-            .chain(
-                load.surface
+        for (axis, nodal, surface, beam) in
+            std::iter::once((2, &load.nodal, &load.surface, &load.beam)).chain(
+                load.components
                     .iter()
-                    .enumerate()
-                    .map(|(i, &v)| (i + 1, 16, v)),
+                    .map(|c| (c.axis, &c.nodal, &c.surface, &c.beam)),
             )
-            .chain(
-                load.beam
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| (scene.surfaces.len() + i + 1, 16, v)),
-            );
-        for (object, kind, value) in records {
-            if !value.is_finite() {
-                return Err("Нечисловая нагрузка".into());
+        {
+            if axis > 2 {
+                return Err("Некорректная ось нагрузки ЛИРА".into());
             }
-            if value.abs() < 1e-14 {
-                continue;
+            if nodal.len() != scene.xyz.len()
+                || surface.len() != scene.surfaces.len()
+                || beam.len() != scene.beams.len()
+            {
+                return Err("Нагрузки относятся к другой сетке".into());
             }
-            value_id += 1;
-            writeln!(doc6, "{object} {kind} 3 {value_id} {}/", case + 1).unwrap();
-            if kind == 0 {
-                writeln!(doc7, "{value_id} {:.12e} 0/", value / g).unwrap();
-            } else {
-                writeln!(doc7, "{value_id} {:.12e} 0 0 0/", value / g).unwrap();
+            // Type 0: a nodal vertical force; type 16: uniform element load.
+            // LIRA positive load is opposite the positive displacement axis:
+            // positive Z load acts DOWN. Do not serialize mechanical Fz directly.
+            let records = nodal
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i + 1, 0, v))
+                .chain(surface.iter().enumerate().map(|(i, &v)| (i + 1, 16, v)))
+                .chain(
+                    beam.iter()
+                        .enumerate()
+                        .map(|(i, &v)| (scene.surfaces.len() + i + 1, 16, v)),
+                );
+            for (object, kind, value) in records {
+                if !value.is_finite() {
+                    return Err("Нечисловая нагрузка".into());
+                }
+                if value.abs() < 1e-14 {
+                    continue;
+                }
+                value_id += 1;
+                writeln!(
+                    doc6,
+                    "{object} {kind} {} {value_id} {}/",
+                    axis + 1,
+                    case + 1
+                )
+                .unwrap();
+                if kind == 0 {
+                    writeln!(doc7, "{value_id} {:.12e} 0/", value / g).unwrap();
+                } else {
+                    writeln!(doc7, "{value_id} {:.12e} 0 0 0/", value / g).unwrap();
+                }
+            }
+        }
+        if !load.nodal_moments.is_empty() && load.nodal_moments.len() != scene.xyz.len() {
+            return Err("Моменты относятся к другой сетке".into());
+        }
+        for (node, moments) in load.nodal_moments.iter().enumerate() {
+            for (axis, &value) in moments.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err("Нечисловой сосредоточенный момент".into());
+                }
+                if value.abs() < 1e-14 {
+                    continue;
+                }
+                value_id += 1;
+                // LIRA UX/UY/UZ = 4/5/6; positive clockwise, opposite FEM.
+                writeln!(doc6, "{} 0 {} {value_id} {}/", node + 1, axis + 4, case + 1).unwrap();
+                writeln!(doc7, "{value_id} {:.12e} 0/", -value / g).unwrap();
             }
         }
     }
@@ -806,6 +847,7 @@ mod tests {
             model::{Contour, Kind},
         };
         let contour = |id, kind, points| Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -968,6 +1010,8 @@ mod tests {
         };
         let cases = vec![LoadCase::new(1)];
         let loads = vec![CaseLoads {
+            nodal_moments: vec![],
+            components: vec![],
             nodal: vec![0., 0., 10., 0.],
             surface: vec![0.],
             beam: vec![],
@@ -984,6 +1028,8 @@ mod tests {
         assert!(exported.text.contains("1 1.000000000000e0 0/"));
         assert_eq!(exported.elements, 1);
         let upward = vec![CaseLoads {
+            nodal_moments: vec![],
+            components: vec![],
             nodal: vec![0., 0., -10., 0.],
             surface: vec![0.],
             beam: vec![],

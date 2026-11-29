@@ -51,3 +51,17 @@ pub fn solver_parallel_configure(channel:String,start:f64,limit:usize){plan_trac
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn solver_worker_run_bytes(input:&str,progress:&js_sys::Function)->Result<Vec<u8>,wasm_bindgen::JsValue>{plan_trace::solver_worker_run_bytes(input,progress)}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn pdf_worker_open(bytes: Vec<u8>) -> Result<(), wasm_bindgen::JsValue> {
+    plan_trace::pdf_import::worker_open(bytes).map_err(|e| wasm_bindgen::JsValue::from_str(&e))
+}
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn pdf_worker_render(page: u32, level: u8, x: u32, y: u32) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
+    plan_trace::pdf_import::worker_render(page, level, x, y).map_err(|e| wasm_bindgen::JsValue::from_str(&e))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn pdf_worker_vector(bytes:Vec<u8>,page:u32)->Result<Vec<u8>,wasm_bindgen::JsValue> {
+    plan_trace::pdf_vector::extract(bytes,page).map(|mesh|mesh.encode()).map_err(|e|wasm_bindgen::JsValue::from_str(&e))
+}

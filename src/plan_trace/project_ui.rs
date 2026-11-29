@@ -1,4 +1,7 @@
 //! Self-contained, versioned ZIP project; derived FE mesh/results are rebuilt.
+#[cfg(test)]
+#[path = "../../verification/project_roundtrip.rs"]
+mod reference_models;
 use super::*;
 #[cfg(target_arch = "wasm32")]
 use crate::plan_trace::platform::dialog as rfd;
@@ -25,12 +28,13 @@ const LOAD_CONTOUR_KINDS: [Kind; 4] = [
     Kind::LoadPoint,
     Kind::LoadHole,
 ];
-const CONTOUR_TREE_GROUPS: [(Kind, &str); 12] = [
+const CONTOUR_TREE_GROUPS: [(Kind, &str); 13] = [
     (Kind::Slab, "Плиты"),
     (Kind::Hole, "Отверстия"),
     (Kind::Support, "Стены"),
+    (Kind::WallOpening, "Отверстия в стенах"),
     (Kind::Auxiliary, "Вспомогательные линии"),
-    (Kind::Punching, "Области суммирования нагрузок"),
+    (Kind::Punching, "Области суммирования"),
     (Kind::Foundation, "Основания"),
     (Kind::Column, "Колонны"),
     (Kind::Beam, "Балки"),
@@ -39,6 +43,99 @@ const CONTOUR_TREE_GROUPS: [(Kind, &str); 12] = [
     (Kind::PointRestraint, "Точечные опоры"),
     (Kind::RigidLink, "АЖТ"),
 ];
+
+#[cfg(test)]
+mod wall_opening_project_tests {
+    use super::*;
+    #[test]
+    fn common_axes_roundtrip_and_old_filters_default_to_enabled() {
+        let mut app = App::default();
+        app.begin(Kind::Axis);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 0.], false);
+        app.cancel();
+        app.sync_building_objects();
+        app.selection_filter[15] = false;
+        app.drawing_visibility.axes_locked = true;
+        app.drawing_visibility.axes_color = [40, 150, 220];
+        let mut project = app.project_snapshot();
+        project.validate().unwrap();
+        let mut json = serde_json::to_value(&project).unwrap();
+        let decoded: Project = serde_json::from_value(json.clone()).unwrap();
+        let mut other = App::default();
+        other
+            .apply_project(decoded, PathBuf::from("axes.slab.zip"))
+            .unwrap();
+        assert_eq!(other.contours, app.contours);
+        assert!(!other
+            .building
+            .contour_floors
+            .contains_key(&app.contours[0].id));
+        assert!(!other.selection_filter[15]);
+        assert!(other.drawing_visibility.axes_locked);
+        assert_eq!(other.drawing_visibility.axes_color, [40, 150, 220]);
+        json["settings"]["selection_filter"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let decoded: Project = serde_json::from_value(json.clone()).unwrap();
+        assert!(decoded.settings.selection_filter[15]);
+        json["settings"]["drawing_visibility"]
+            .as_object_mut()
+            .unwrap()
+            .remove("axes_color");
+        let legacy: Project = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            legacy.settings.drawing_visibility.axes_color,
+            [185, 185, 195]
+        );
+    }
+
+    #[test]
+    fn wall_opening_project_roundtrip_and_legacy_selection_filter() {
+        let mut app = App::default();
+        app.begin(Kind::Support);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([6000., 0.], false);
+        app.finish();
+        app.begin(Kind::WallOpening);
+        app.sketch_click([1000., 0.], false);
+        app.sketch_click([2500., 0.], false);
+        let id = app.selected.unwrap();
+        app.property_apply(
+            &[object_properties::Item::Contour(id)],
+            object_properties::Change::WallOpeningBottom(300.),
+            egui::Id::new("bottom"),
+        );
+        app.selection_filter[14] = false;
+        let mut project = app.project_snapshot();
+        project.validate().unwrap();
+        let json = serde_json::to_vec(&project).unwrap();
+        let restored: Project = serde_json::from_slice(&json).unwrap();
+        let mut other = App::default();
+        other
+            .apply_project(restored, PathBuf::from("wall-opening.slab.zip"))
+            .unwrap();
+        assert_eq!(other.contours, app.contours);
+        assert!(!other.selection_filter[14]);
+        let mut legacy = serde_json::to_value(&project).unwrap();
+        legacy["settings"]["selection_filter"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(14);
+        let decoded: Project = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.settings.selection_filter[14]);
+        let mut invalid = app.project_snapshot();
+        invalid
+            .contours
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .placement
+            .wall_opening_bottom_mm = 4000.;
+        assert!(invalid.validate().unwrap_err().contains("вне высоты"));
+    }
+}
 
 pub(super) fn contour_tree_menu(
     response: &egui::Response,
@@ -66,8 +163,14 @@ fn default_true() -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Project {
+    #[serde(default)]
+    generator: generator::Data,
+    #[serde(default)]
+    revit_identity: revit_bridge::Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lir_source: Option<lir_import::Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spf_source: Option<spf_import::Source>,
     #[serde(default)]
     building: building::Building,
     #[serde(default)]
@@ -120,6 +223,8 @@ struct Settings {
     #[serde(default)]
     rounding_options: rounding::Options,
     #[serde(default)]
+    boundary_alignment_options: boundary_alignment::Options,
+    #[serde(default)]
     sections: sections::State,
     #[serde(default = "rounding::default_step")]
     wall_connection_tolerance: f64,
@@ -146,6 +251,10 @@ struct Settings {
     #[serde(default = "default_point_size")]
     point_size: f32,
     result_field: usize,
+    #[serde(default)]
+    load_result_direction: crate::plan_trace::loads::Direction,
+    #[serde(default)]
+    load_result_moment: bool,
     #[serde(default = "default_displacement_axes")]
     displacement_axes: u8,
     #[serde(default)]
@@ -179,7 +288,7 @@ struct Settings {
         default = "selection::all_enabled",
         deserialize_with = "selection::read_filter"
     )]
-    selection_filter: [bool; 14],
+    selection_filter: [bool; 16],
     #[serde(default)]
     selection_all_floors: bool,
     #[serde(default = "default_underlay_filter")]
@@ -212,6 +321,8 @@ struct Settings {
     slab_opacity: f32,
     #[serde(default = "default_true")]
     show_dxf: bool,
+    #[serde(default = "default_true")]
+    vector_pdf: bool,
     show_text: bool,
     contrast_text: bool,
     counters: [u64; 4],
@@ -227,6 +338,7 @@ impl Project {
         self.validate_impl(true)
     }
     fn validate_impl(&mut self, preserve_self_intersections: bool) -> Result<(), String> {
+        self.generator.validate()?;
         self.building.validate()?;
         if !self.building.enabled && self.contours.iter().any(|c| c.kind == Kind::RigidLink) {
             return Err("АЖТ требуют режима здания".into());
@@ -275,6 +387,7 @@ impl Project {
             || !s.new_load.value.is_finite()
             || !s.grid.parameters_valid()
             || !s.rounding_options.radius_mm.is_finite()
+            || !s.boundary_alignment_options.valid()
             || s.rounding_options.radius_mm <= 0.
             || !s.grid.dx.is_finite()
             || !s.grid.dy.is_finite()
@@ -361,8 +474,10 @@ impl Project {
             let punching = crate::plan_trace::fem::cut_forces::is_cut(c);
             if c.kind.is_load() != c.load.is_some()
                 || (c.kind == Kind::MeshRegion || punching) != c.refinement.is_some()
-                || (!matches!(c.kind, Kind::Hole | Kind::MeshRegion | Kind::LoadHole)
-                    && !punching
+                || (!matches!(
+                    c.kind,
+                    Kind::Hole | Kind::MeshRegion | Kind::LoadHole | Kind::WallOpening
+                ) && !punching
                     && c.parent.is_some())
                 || (punching
                     && (c.parent.is_some_and(|id| !slab_ids.contains(&id))
@@ -416,6 +531,32 @@ impl Project {
                 {
                     return Err(format!("{} №{}: {e}", c.kind.label(), c.id));
                 }
+            }
+            if c.kind == Kind::WallOpening {
+                let parent = self
+                    .contours
+                    .iter()
+                    .find(|wall| Some(wall.id) == c.parent && wall.kind == Kind::Support)
+                    .ok_or_else(|| format!("Отверстие {}: отсутствует родительская стена", c.id))?;
+                if self.building.enabled
+                    && self.building.owner(c.id) != self.building.owner(parent.id)
+                {
+                    return Err(format!(
+                        "Отверстие {} должно находиться на этаже родительской стены",
+                        c.id
+                    ));
+                }
+                let extent = if self.building.enabled {
+                    self.building.extent(self.building.owner(parent.id))
+                } else {
+                    [0., self.building.floors[0].height_mm]
+                };
+                let z = if !self.building.enabled && parent.placement.levels_default() {
+                    self.settings.support_height.extent()
+                } else {
+                    parent.placement.wall(extent)
+                };
+                crate::plan_trace::wall_openings::resolve(c, parent, z)?;
             }
         }
         if self.materials.keys().any(|id| !slab_ids.contains(id)) {
@@ -623,6 +764,12 @@ impl Project {
             ] {
                 settings.remove(key);
             }
+            if let Some(visibility) = settings
+                .get_mut("drawing_visibility")
+                .and_then(|v| v.as_object_mut())
+            {
+                visibility.remove("axes_locked");
+            }
         }
         serde_json::to_vec(&value).ok()
     }
@@ -633,8 +780,11 @@ mod tests {
     use super::*;
     #[test]
     fn ui_settings_roundtrip_and_migrate_in_one_project() {
+        use crate::plan_trace::fem::beam::Theory;
         use crate::plan_trace::reinforcement::Method;
         let mut source = sample();
+        source.element_type = ElementType::Kirchhoff;
+        source.support_height.beam_theory = Theory::Timoshenko;
         source.reinforcement_method = Method::Ml;
         source.sum_reactions = true;
         source.drawing_visibility.fill = false;
@@ -643,6 +793,7 @@ mod tests {
         source.drawing_visibility.load_colors = [[1, 2, 3], [40, 50, 60], [70, 80, 90]];
         source.selection_filter = [
             true, false, true, false, true, false, true, true, true, true, true, true, true, false,
+            true, true,
         ];
         source.contour_colors = [[1, 2, 3], [40, 50, 60], [200, 210, 220]];
         source.display_text = drawing_flags::TextStyle {
@@ -657,6 +808,8 @@ mod tests {
             PathBuf::from("settings.slab.zip"),
         )
         .unwrap();
+        assert_eq!(app.element_type, ElementType::Kirchhoff);
+        assert_eq!(app.support_height.beam_theory, Theory::Timoshenko);
         assert!(app.reinforcement_method == Method::Ml);
         assert!(app.sum_reactions);
         assert!(!app.drawing_visibility.fill);
@@ -694,11 +847,20 @@ mod tests {
         ] {
             settings.remove(key);
         }
+        settings
+            .get_mut("support_height")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("beam_theory");
+        settings.insert("element_type".into(), "Dkt".into());
         app.apply_project(
             serde_json::from_value(data).unwrap(),
             PathBuf::from("legacy.slab.zip"),
         )
         .unwrap();
+        assert_eq!(app.element_type, ElementType::Mindlin);
+        assert_eq!(app.support_height.beam_theory, Theory::EulerBernoulli);
         assert!(app.reinforcement_method == Method::Ndm);
         assert!(!app.sum_reactions);
         assert!(app.drawing_visibility.fill);
@@ -707,7 +869,7 @@ mod tests {
         assert_eq!(app.display_text.decimals, 2);
         assert_eq!(app.display_text.size, 12.);
         assert_eq!(app.display_text.color, [255; 3]);
-        assert_eq!(app.selection_filter, [true; 14]);
+        assert_eq!(app.selection_filter, [true; 16]);
         assert_eq!(app.contour_colors, drawing_flags::default_contour_colors());
     }
     #[test]
@@ -896,7 +1058,7 @@ mod tests {
             &app.load_cases,
             app.gravity,
             app.mesh_size,
-            ElementType::Dkt,
+            ElementType::Mindlin,
         )
         .unwrap();
         for c in &flat.cases {
@@ -918,7 +1080,7 @@ mod tests {
                 &app.load_cases,
                 app.gravity,
                 app.mesh_size,
-                ElementType::Dkt,
+                ElementType::Mindlin,
                 &settings,
             )
             .unwrap();
@@ -1108,6 +1270,7 @@ mod tests {
                 rgba: vec![255; 4],
                 size_mm: [210., 297.],
                 page: 1,
+                source: None,
             },
         });
         a.sync_underlays();
@@ -1634,7 +1797,10 @@ impl App {
         let mut support_height = self.support_height.clone();
         support_height.materials = library.resolve(&self.contours, Kind::Support);
         Project {
+            generator: self.generator.data.clone(),
+            revit_identity: self.revit_identity.clone(),
             lir_source: self.lir_source.clone(),
+            spf_source: self.spf_source.clone(),
             building: self.building.snapshot(&self.contours, &self.underlays),
             stiffnesses: Some(library),
             format: "mini-fem-slab-project".into(),
@@ -1669,6 +1835,7 @@ impl App {
                 mesh_options: self.mesh_options,
                 rounding_step: self.rounding_step,
                 rounding_options: self.rounding_options.clone(),
+                boundary_alignment_options: self.boundary_alignment.options.clone(),
                 sections: self.sections.clone(),
                 wall_connection_tolerance: self.intersections.tolerance,
                 simplify_tolerance: self.simplify_tolerance,
@@ -1688,6 +1855,8 @@ impl App {
                 iso_displacements: self.iso_displacements,
                 point_size: self.point_size,
                 result_field: self.result_field,
+                load_result_direction: self.load_result_direction,
+                load_result_moment: self.load_result_moment,
                 displacement_axes: self.displacement_axes,
                 repeat_sketch: self.repeat_sketch,
                 left_open: self.left_open,
@@ -1725,6 +1894,7 @@ impl App {
                 summation_method: self.summation_method,
                 slab_opacity: self.slab_opacity,
                 show_dxf: self.show_dxf,
+                vector_pdf: self.vector_pdf,
                 show_text: self.show_text,
                 contrast_text: self.contrast_text,
                 counters: [
@@ -1753,8 +1923,11 @@ impl App {
             scales.try_into().map_err(|_| "Некорректные шкалы")?;
         let s = p.settings;
         let mut next = Self {
+            generator: generator::State::restore(p.generator, &p.contours),
+            revit_identity: p.revit_identity,
             building: p.building,
             lir_source: p.lir_source,
+            spf_source: p.spf_source,
             project_path: Some(path),
             stiffness_variant: if p
                 .stiffnesses
@@ -1791,11 +1964,16 @@ impl App {
                         c.kind = Kind::Punching;
                     }
                     if c.kind == Kind::Punching {
+                        if c.name == format!("Область суммирования нагрузок {}", c.id)
+                        {
+                            c.name = format!("Область суммирования {}", c.id);
+                        }
                         if let Some(r) = &mut c.refinement {
                             if r.name.trim().is_empty()
                                 || r.name == format!("Контур суммирования нагрузок {}", c.id)
+                                || r.name == format!("Область суммирования нагрузок {}", c.id)
                             {
-                                r.name = format!("Область суммирования нагрузок {}", c.id);
+                                r.name = format!("Область суммирования {}", c.id);
                             }
                         }
                     }
@@ -1823,6 +2001,9 @@ impl App {
             mesh_options: s.mesh_options,
             rounding_step: s.rounding_step,
             rounding_options: s.rounding_options,
+            boundary_alignment: boundary_alignment::State::with_options(
+                s.boundary_alignment_options,
+            ),
             sections: s.sections,
             intersections: intersections_ui::State::with_tolerance(s.wall_connection_tolerance),
             simplify_tolerance: s.simplify_tolerance,
@@ -1843,6 +2024,8 @@ impl App {
             iso_displacements: s.iso_displacements,
             point_size: s.point_size,
             result_field: s.result_field,
+            load_result_direction: s.load_result_direction,
+            load_result_moment: s.load_result_moment,
             displacement_axes: s.displacement_axes,
             repeat_sketch: s.repeat_sketch,
             left_open: s.left_open,
@@ -1898,6 +2081,7 @@ impl App {
             }),
             slab_opacity: s.slab_opacity,
             show_dxf: s.show_dxf,
+            vector_pdf: s.vector_pdf,
             show_text: s.show_text,
             contrast_text: s.contrast_text,
             ..Self::default()
@@ -2004,7 +2188,10 @@ impl App {
             .on_hover_text(path.display().to_string());
         }
         #[cfg(target_arch = "wasm32")]
-        self.opfs_controls(ui, ready);
+        {
+            self.opfs_controls(ui, ready);
+            self.revit_bridge_controls(ui);
+        }
         ui.separator();
     }
     pub(super) fn save_project(&mut self, save_as: bool) -> bool {
@@ -2097,6 +2284,7 @@ impl App {
             .default_open(false)
             .show(ui, |ui| {
                 self.soil_models_controls(ui);
+                self.axis_tree(ui);
                 if self.building.enabled {
                     let floors = self.building.floors.clone();
                     for floor in floors {
@@ -2178,10 +2366,16 @@ impl App {
                         .max_height(180.)
                         .show(ui, |ui| {
                             for c in &items {
-                                let parent = c
-                                    .parent
-                                    .filter(|_| !punching::is_punching(c))
-                                    .map_or(String::new(), |p| format!(" · плита {p}"));
+                                let parent = c.parent.filter(|_| !punching::is_punching(c)).map_or(
+                                    String::new(),
+                                    |p| {
+                                        if c.kind == Kind::WallOpening {
+                                            format!(" · стена {p}")
+                                        } else {
+                                            format!(" · плита {p}")
+                                        }
+                                    },
+                                );
                                 ui.push_id(c.id, |ui| {
                                     let leaf = ui.selectable_label(
                                         self.is_selected(c.id),
@@ -2320,7 +2514,12 @@ impl App {
         let Some(&first) = ids.first() else {
             return;
         };
-        if self.building.enabled {
+        if self.building.enabled
+            && self
+                .contours
+                .iter()
+                .any(|c| c.id == first && c.kind != Kind::Axis)
+        {
             self.change_floor(self.building.owner(first));
         }
         self.cancel();
@@ -2416,6 +2615,10 @@ impl App {
                     self.load_lir_path(path.clone(), ctx);
                     Ok(())
                 }
+                "spf" => {
+                    self.load_spf_path(path.clone(), ctx);
+                    Ok(())
+                }
                 "dxf" => import::from_bytes(&bytes, &name).map(|d| self.append_dxf(d)),
                 "pdf" => underlay_ui::prepare_pdf(bytes, name).map(|p| self.accept_pdf_import(p)),
                 "json" => {
@@ -2441,6 +2644,7 @@ mod punching_save_regression {
     fn punching_contour_archive_roundtrip_preserves_parent_and_geometry() {
         let mut app = App::default();
         let slab = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

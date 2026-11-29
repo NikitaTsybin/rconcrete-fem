@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use super::mesh_backend::Backend;
 
 const MAX_NODES: usize = super::limits::MAX_NODES;
-const NODE_TOL: f64 = 1e-6; // mm: numerical coincidence only
+const NODE_TOL: f64 = super::building_mesh::WELD_TOLERANCE_MM;
 
 /// Use the very same representative at shared fragment endpoints BEFORE
 /// sampling straight constraints. Welding only the later CDT insertions leaves
@@ -199,7 +199,7 @@ impl Mesh {
     pub fn contour_floor(&self, id: u64) -> u64 {
         self.building.as_ref().map_or(0, |b| b.layout.owner(id))
     }
-    /// Loads on intermediate landings must not also act on other plates of their storey.
+    /// Loads follow the physical plate elevation, including a slab at the top of the storey below.
     pub fn load_matches_element(&self, load: &Contour, i: usize) -> bool {
         self.building.as_ref().is_none_or(|b| {
             self.elements[i].nodes.iter().all(|&n| {
@@ -255,8 +255,9 @@ pub(super) fn on_segment(p: Point, s: [Point; 2]) -> bool {
         return false;
     }
     let t = ((p[0] - s[0][0]) * d[0] + (p[1] - s[0][1]) * d[1]) / (len * len);
-    (-1e-8..=1. + 1e-8).contains(&t)
-        && ((p[0] - s[0][0]) * d[1] - (p[1] - s[0][1]) * d[0]).abs() / len < 1e-5
+    let end_tolerance = (NODE_TOL / len).max(1e-8);
+    (-end_tolerance..=1. + end_tolerance).contains(&t)
+        && ((p[0] - s[0][0]) * d[1] - (p[1] - s[0][1]) * d[0]).abs() / len < NODE_TOL
 }
 pub fn generate(all: &[Contour], size: f64) -> Result<Mesh, String> {
     generate_backend(all, size, Backend::Spade)
@@ -298,7 +299,12 @@ pub(super) fn generate_with_contacts_and_pins(
         load_points.push(point.points[0]);
     }
     let prepared = model::mesh_sources(all)
-        .filter(|c| !matches!(c.kind, Kind::LoadPoint | Kind::PointRestraint))
+        .filter(|c| {
+            !matches!(
+                c.kind,
+                Kind::LoadPoint | Kind::PointRestraint | Kind::WallOpening
+            )
+        })
         .map(|c| {
             let mut c = c.clone();
             c.rebuild()?;
@@ -1014,6 +1020,44 @@ mod tests {
     }
 
     #[test]
+    fn boolean_roundoff_at_translated_support_keeps_one_connected_boundary() {
+        // Coordinates from the 800 mm Viktorienko mesh: the two boundary
+        // chains differ by 0.0000127 mm, despite representing the same edge.
+        let y = 60049.99996439616;
+        let noisy_y = 60049.99997711182;
+        let slab = rect(1, Kind::Slab, None, 83930., y, 2250., 63050. - y);
+        let mut support = rect(2, Kind::Support, None, 0., 0., 1., 1.);
+        support.support_open = true;
+        support.points = vec![[83930., noisy_y], [84180., noisy_y], [86180., noisy_y]];
+        let mesh = generate(&[slab, support], 800.).unwrap();
+        let expected_area = 2250. * (63050. - y);
+        let mut area = 0.;
+        for element in &mesh.elements {
+            let xy = element.nodes.map(|n| mesh.nodes[n].xy);
+            assert!(!numerical_sliver(xy), "element {}: {xy:?}", element.id);
+            area += super::super::geometry::area(&xy);
+        }
+        assert!((area - expected_area).abs() < 0.1);
+        let nodes = &mesh.support_boundary[&2];
+        let boundary = nodes.iter().copied().collect::<BTreeSet<_>>();
+        let length: f64 = mesh
+            .edges
+            .iter()
+            .filter(|[a, b]| boundary.contains(a) && boundary.contains(b))
+            .map(|&[a, b]| {
+                let a = mesh.nodes[a].xy;
+                let b = mesh.nodes[b].xy;
+                (a[0] - b[0]).hypot(a[1] - b[1])
+            })
+            .sum();
+        assert!((length - 2250.).abs() < NODE_TOL);
+        assert!(nodes.iter().all(|&n| {
+            let p = mesh.nodes[n].xy;
+            (p[1] - y).abs() < NODE_TOL && mesh.elements.iter().any(|e| e.nodes.contains(&n))
+        }));
+    }
+
+    #[test]
     fn collinear_boundary_faces_are_not_physical_elements() {
         assert!(numerical_sliver([
             [5500., 6000.],
@@ -1290,6 +1334,7 @@ mod tests {
     #[test]
     fn almost_straight_spline_boundary_is_not_recursively_split_into_a_fan() {
         let all = vec![Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -1463,6 +1508,7 @@ mod tests {
         let map = |p: &[[f64; 2]]| p.iter().map(|p| [p[0] * 5., -p[1] * 5.]).collect();
         let all = vec![
             Contour {
+                auxiliary_style: None,
                 name: String::new(),
                 placement: Default::default(),
                 mesh_size_mm: 0.,
@@ -1482,6 +1528,7 @@ mod tests {
                 points: map(&[[48., 477.], [124., 180.], [449., 60.], [585., 452.]]),
             },
             Contour {
+                auxiliary_style: None,
                 name: String::new(),
                 placement: Default::default(),
                 mesh_size_mm: 0.,
@@ -1572,6 +1619,7 @@ mod tests {
     }
     fn rect(id: u64, kind: Kind, parent: Option<u64>, x: f64, y: f64, w: f64, h: f64) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

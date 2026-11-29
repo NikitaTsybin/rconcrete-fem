@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(super) const KINDS: [Kind; 14] = [
+pub(super) const KINDS: [Kind; 16] = [
     Kind::Slab,
     Kind::Hole,
     Kind::Support,
@@ -16,9 +16,11 @@ pub(super) const KINDS: [Kind; 14] = [
     Kind::Punching,
     Kind::Restraint,
     Kind::RigidLink,
+    Kind::WallOpening,
+    Kind::Axis,
 ];
-pub(super) fn all_enabled() -> [bool; 14] {
-    [true; 14]
+pub(super) fn all_enabled() -> [bool; 16] {
+    [true; 16]
 }
 
 impl App {
@@ -491,9 +493,9 @@ fn segment_hits(r: Rect, a: Pos2, b: Pos2) -> bool {
     true
 }
 
-pub(super) fn read_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; 14], D::Error> {
+pub(super) fn read_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; 16], D::Error> {
     let values = <Vec<bool> as serde::Deserialize>::deserialize(d)?;
-    if !(7..=14).contains(&values.len()) {
+    if !(7..=16).contains(&values.len()) {
         return Err(serde::de::Error::custom("Некорректный фильтр выделения"));
     }
     let mut result = all_enabled();
@@ -549,7 +551,7 @@ impl FeSelection {
         }
     }
 }
-fn fe_segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(super) fn fe_segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     if ab.length_sq() < 1e-8 {
         return p.distance(a);

@@ -2,6 +2,7 @@
 /dist/
 /tmp/
 /reports/
+/outputs/
 /fem_web/pkg/
 /fem_web/pkg_parallel/
 /fem_web/target_parallel/

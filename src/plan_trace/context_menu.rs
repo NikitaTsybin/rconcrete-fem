@@ -180,7 +180,7 @@ impl App {
 
     pub(super) fn scene_context_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("Свойства").clicked() {
-            self.properties.open = true;
+            self.open_properties_window();
             ui.close_menu();
             return;
         }
@@ -209,6 +209,15 @@ impl App {
         self.dxf_contours_menu(ui);
         self.scaling_menu(ui);
         self.load_transfer_menu(ui);
+        if self.selected_wall().is_some()
+            && ui.add_enabled(!self.is_kind_locked(Kind::WallOpening), egui::Button::new("Отверстие в стене"))
+                .on_hover_text("Две точки ширины на одном прямом участке выбранной стены; смещение и высота — в свойствах")
+                .clicked()
+        {
+            self.begin(Kind::WallOpening);
+            ui.close_menu();
+            return;
+        }
         if self.building.enabled {
             let walls: Vec<_> = self
                 .contours

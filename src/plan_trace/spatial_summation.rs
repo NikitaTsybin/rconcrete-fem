@@ -116,7 +116,7 @@ impl App {
                             hover = Some((
                                 mid.1,
                                 format!(
-                                    "Область суммирования нагрузок {} · ребро {}\n{}",
+                                    "Область суммирования {} · ребро {}\n{}",
                                     c.id,
                                     index + 1,
                                     text
@@ -175,7 +175,7 @@ impl App {
                         hover = Some((
                             at.1,
                             format!(
-                                "Область суммирования нагрузок {}\n{}",
+                                "Область суммирования {}\n{}",
                                 c.id,
                                 if r.diagnostic.is_empty() {
                                     all
@@ -237,6 +237,7 @@ mod tests {
         app.building.enabled = true;
         app.building.floors[0].elevation_mm = 3000.;
         app.contours = vec![Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -300,6 +301,7 @@ mod tests {
                 moments: vec![],
                 shears: vec![],
                 reaction_kn: vec![],
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2: vec![],
                 foundation_pressure_kn_m2: vec![],
                 applied_kn: 0.,

@@ -271,6 +271,7 @@ fn beam_chains(
 }
 fn contour(id: u64, kind: Kind, points: Vec<Point>, parent: Option<u64>) -> Contour {
     Contour {
+        auxiliary_style: None,
         id,
         kind,
         points,
@@ -726,6 +727,48 @@ pub(super) fn recover(
     g: f64,
 ) -> Result<Recovered, String> {
     recover_options(model, name, unit_mm, units, g, None, None, 1.)
+}
+/// End-to-end file conversion fixture with the same defaults as the import UI.
+#[cfg(test)]
+pub(super) fn recover_for_export_check(
+    path: &std::path::Path,
+    g: f64,
+) -> Result<Recovered, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    println!("LIR: parsing {} bytes", bytes.len());
+    let model = lir_asp_parser::read_model(&bytes)?;
+    println!(
+        "LIR: parsed {} nodes, {} elements",
+        model.nodes.len(),
+        model.elements.len()
+    );
+    let stamps = lir_asp_parser::stamp_loads::read(&bytes).unwrap_or_else(|error| {
+        lir_asp_parser::stamp_loads::Report {
+            stamps: vec![],
+            notes: vec![format!("Нагрузки LIR не прочитаны: {error}")],
+        }
+    });
+    let physical = lir_asp_parser::physical_loads::read_uniform(&bytes).unwrap_or_else(|error| {
+        lir_asp_parser::physical_loads::Report::empty(format!(
+            "Физические нагрузки LIR не прочитаны: {error}"
+        ))
+    });
+    drop(bytes);
+    println!("LIR: restoring source geometry");
+    let mut result = recover(
+        &model,
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        1000.,
+        crate::plan_trace::loads::ForceUnits::TonForce,
+        g,
+    )?;
+    println!("LIR: restoring stamps and physical loads");
+    append_stamp_loads(&mut result, &stamps, None);
+    append_uniform_loads(&mut result, &model, &physical, None);
+    Ok(result)
 }
 fn recover_options(
     model: &lir_asp_parser::Model,
@@ -1759,23 +1802,34 @@ fn append_stamp_loads(
         // Source contours remain independent of the old FE projection. The
         // 1-based source sequence identifies its case metadata; different old
         // projection elevation, clipping or incomplete coverage is not a gate.
+        if !lir_asp_parser::stamp_loads::cardinal_direction(stamp.source_direction) {
+            recovered.source.notes.push(format!(
+                "Штамп {}: направление {:?} пока не поддержано",
+                stamp.id, stamp.source_direction
+            ));
+            continue;
+        }
+        // The verified physical attachment is authoritative for the global
+        // component; opaque source header vectors are not load-axis codes.
+        let confirmed = stamp
+            .case_id
+            .zip(stamp.direction_code)
+            .filter(|(_, code)| matches!(code, 151..=153));
         let fallback = stamp
             .attachment_case_id
-            .filter(|_| stamp.attachment_direction_code == Some(153));
-        if stamp.case_id.is_none() && fallback.is_some() {
+            .zip(stamp.attachment_direction_code)
+            .filter(|(_, code)| matches!(code, 151..=153));
+        if confirmed.is_none() && fallback.is_some() {
             sequence_assigned += 1;
         }
-        let Some(case) = stamp
-            .case_id
-            .filter(|_| stamp.direction_code == Some(153))
-            .or(fallback)
-        else {
+        let Some((case, code)) = confirmed.or(fallback) else {
             recovered.source.notes.push(format!(
-                "Штамп {} «{}»: загружение или вертикальное направление не подтверждено, пропущен",
+                "Штамп {} «{}»: загружение или глобальное направление не подтверждено, пропущен",
                 stamp.id, stamp.name
             ));
             continue;
         };
+        let axis = (code - 151) as usize;
         let points = stamp
             .points
             .iter()
@@ -1818,14 +1872,22 @@ fn append_stamp_loads(
         c.name = stamp.name.clone();
         c.placement.slab.offset_mm = z - floor.elevation_mm;
         c.load = Some(LoadData {
-            direction: Default::default(),
+            direction: [
+                crate::plan_trace::loads::Direction::X,
+                crate::plan_trace::loads::Direction::Y,
+                crate::plan_trace::loads::Direction::Z,
+            ][axis],
             moment: false,
             additive: false,
             name: stamp.name.clone(),
             mesh_constraint: false,
             case_id: case as u64,
             magnitude: Magnitude {
-                value: stamp.value,
+                value: if axis < 2 {
+                    -stamp.global_value()
+                } else {
+                    stamp.global_value()
+                },
                 units: recovered.source.force_units,
             },
             closed: kind == Kind::LoadArea || closed,
@@ -1904,8 +1966,66 @@ fn append_stamp_loads(
     ));
     recovered.load_cases = cases.into_iter().map(LoadCase::new).collect();
     if !recovered.load_cases.is_empty() {
-        recovered.source.notes.push("Импортированы исходные вертикальные штампы. Их дискретизация на КЭ повторно не импортируется. Для загружений установлены γf=γl=1. Проверьте коэффициенты перед расчётом.".into());
+        recovered.source.notes.push("Импортированы исходные штампы X/Y/Z. Их дискретизация на КЭ повторно не импортируется. Для загружений установлены γf=γl=1. Проверьте коэффициенты перед расчётом.".into());
     }
+}
+// LIRA type 6 uses member axes; type 16 uses global axes.
+// Values below retain LIRA's sign (opposite the corresponding positive axis).
+fn local_uniform_load_axes(
+    model: &lir_asp_parser::Model,
+    element: &lir_asp_parser::ModelElement,
+    xyz: &[[f64; 3]],
+) -> Option<[[f64; 3]; 3]> {
+    let unit = |v: [f64; 3]| {
+        let l = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        (l > 1e-12).then(|| v.map(|x| x / l))
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let points = element
+        .nodes
+        .iter()
+        .map(|&n| xyz.get(n.checked_sub(1)? as usize).copied())
+        .collect::<Option<Vec<_>>>()?;
+    let a = *points.first()?;
+    let b = *points.get(1)?;
+    let x = unit(std::array::from_fn(|i| b[i] - a[i]))?;
+    if element.kind == 10 {
+        let h = x[0].hypot(x[1]);
+        let y = if h < 1e-10 {
+            [0., -1., 0.]
+        } else {
+            [-x[1] / h, x[0] / h, 0.]
+        };
+        let z = cross(x, y);
+        let (sn, cs) = model
+            .bar_angles_deg
+            .get(&element.id)
+            .copied()
+            .unwrap_or(0.)
+            .to_radians()
+            .sin_cos();
+        return Some([
+            x,
+            std::array::from_fn(|i| cs * y[i] + sn * z[i]),
+            std::array::from_fn(|i| -sn * y[i] + cs * z[i]),
+        ]);
+    }
+    if matches!(element.kind, 41 | 42 | 44) {
+        let c = if matches!(element.kind, 41 | 44) {
+            *points.get(2)?
+        } else {
+            *points.last()?
+        };
+        let z = unit(cross(x, std::array::from_fn(|i| c[i] - a[i])))?;
+        return Some([x, cross(z, x), z]);
+    }
+    None
 }
 fn append_uniform_loads(
     recovered: &mut Recovered,
@@ -1969,22 +2089,48 @@ fn append_uniform_loads(
     // Sum source contributions on each physical FE BEFORE reconstructing zones.
     // Different zones then tile the source mesh instead of relying on max-q to
     // combine independent overlapping source actions.
-    let mut intensities = BTreeMap::<(u16, u32), f64>::new();
-    let mut nodal = BTreeMap::<(u16, u32), f64>::new();
+    let mut intensities = BTreeMap::<(u16, u32, u8), f64>::new();
+    let mut nodal = BTreeMap::<(u16, u32, u8), f64>::new();
     for target in &report.records {
         let r = &target.record;
         if !r.payload.first().is_some_and(|v| v.is_finite()) {
             continue;
         }
         let map = match target.target_kind {
-            TargetKind::Element if matches!(r.code, 63 | 163) => &mut intensities,
-            TargetKind::Node if r.code == 103 => &mut nodal,
+            TargetKind::Element if matches!(r.code, 61..=63 | 161..=163) => &mut intensities,
+            TargetKind::Node if matches!(r.code, 101..=106) => &mut nodal,
             _ => continue,
         };
-        *map.entry((r.case_id, target.target_id)).or_default() += r.payload[0] as f64;
+        let axis = (r.code % 10 - 1) as usize;
+        if target.target_kind == TargetKind::Node {
+            *map.entry((r.case_id, target.target_id, axis as u8))
+                .or_default() += r.payload[0] as f64;
+            continue;
+        }
+        let direction = if r.code < 100 {
+            let Some(basis) = elements
+                .get(&target.target_id)
+                .and_then(|e| local_uniform_load_axes(model, e, &xyz))
+            else {
+                recovered.source.notes.push(format!(
+                    "КЭ {}: не удалось определить местные оси нагрузки {}",
+                    target.target_id, r.code
+                ));
+                continue;
+            };
+            basis[axis]
+        } else {
+            std::array::from_fn(|i| if i == axis { 1. } else { 0. })
+        };
+        for component in 0..3 {
+            if direction[component].abs() > 1e-12 {
+                *map.entry((r.case_id, target.target_id, component as u8))
+                    .or_default() += r.payload[0] as f64 * direction[component];
+            }
+        }
     }
-    let mut zones = BTreeMap::<(usize, i64, u16, u64), Plate>::new();
-    let mut lines = BTreeMap::<(usize, i64, u16, u64), Vec<([Point; 2], u32)>>::new();
+    let mut zones = BTreeMap::<(usize, i64, u16, u8, u64), Plate>::new();
+    let mut lines = BTreeMap::<(usize, i64, u16, u8, u64), Vec<([Point; 2], u32)>>::new();
     let floor_at = |z: f64| {
         recovered
             .building
@@ -1993,7 +2139,7 @@ fn append_uniform_loads(
             .saturating_sub(1)
     };
     let mut skipped = 0usize;
-    for ((case, id), q) in intensities {
+    for ((case, id, axis), q) in intensities {
         if q == 0. {
             continue;
         }
@@ -2018,7 +2164,13 @@ fn append_uniform_loads(
         }
         let z = (lo + hi) * 0.5;
         let floor = floor_at(z);
-        let key = (floor, (z * 100.).round() as i64, case, q.to_bits());
+        let key = (
+            floor,
+            (z * 100.).round() as i64,
+            case,
+            axis,
+            (if axis < 2 { -q } else { q }).to_bits(),
+        );
         if e.kind == 10 && p.len() == 2 {
             lines
                 .entry(key)
@@ -2040,8 +2192,12 @@ fn append_uniform_loads(
     let initial = next;
     let mut imported_area = 0usize;
     let mut imported_line = 0usize;
-    let data = |case: u16, q: f64, name: String, closed: bool| LoadData {
-        direction: Default::default(),
+    let data = |case: u16, axis: u8, q: f64, name: String, closed: bool| LoadData {
+        direction: [
+            crate::plan_trace::loads::Direction::X,
+            crate::plan_trace::loads::Direction::Y,
+            crate::plan_trace::loads::Direction::Z,
+        ][axis as usize],
         moment: false,
         additive: false,
         name,
@@ -2053,7 +2209,7 @@ fn append_uniform_loads(
         },
         closed,
     };
-    for ((floor, z, case, bits), plate) in zones {
+    for ((floor, z, case, axis, bits), plate) in zones {
         // Preserve loaded-mesh boundaries: no engineering-tolerance smoothing
         // between adjacent zones with different pressures.
         let rings = plate
@@ -2066,7 +2222,7 @@ fn append_uniform_loads(
             c.name = name.clone();
             c.placement.slab.offset_mm =
                 z as f64 / 100. - recovered.building.floors[floor].elevation_mm;
-            c.load = Some(data(case, f64::from_bits(bits), name, true));
+            c.load = Some(data(case, axis, f64::from_bits(bits), name, true));
             if let Err(error) = model::validate_candidate(&recovered.contours, &c) {
                 recovered
                     .source
@@ -2107,6 +2263,7 @@ fn append_uniform_loads(
             c.placement = placement.clone();
             c.load = Some(data(
                 case,
+                axis,
                 f64::from_bits(bits),
                 "Отверстие нагрузки LIR".into(),
                 true,
@@ -2121,14 +2278,14 @@ fn append_uniform_loads(
             }
         }
     }
-    for ((floor, z, case, bits), segments) in lines {
+    for ((floor, z, case, axis, bits), segments) in lines {
         for (points, ids, closed) in beam_chains(segments, 1e-6) {
             let name = format!("Линейная LIR · загружение {case}");
             let mut c = contour(next, Kind::LoadLine, points, None);
             c.name = name.clone();
             c.placement.slab.offset_mm =
                 z as f64 / 100. - recovered.building.floors[floor].elevation_mm;
-            c.load = Some(data(case, f64::from_bits(bits), name, closed));
+            c.load = Some(data(case, axis, f64::from_bits(bits), name, closed));
             if model::validate_candidate(&recovered.contours, &c).is_err() {
                 skipped += ids.len();
                 continue;
@@ -2147,7 +2304,7 @@ fn append_uniform_loads(
         }
     }
     let mut imported_point = 0;
-    for ((case, id), q) in nodal {
+    for ((case, id, axis), q) in nodal {
         if q == 0. {
             continue;
         }
@@ -2172,14 +2329,44 @@ fn append_uniform_loads(
                     < 0.05
                     && geometry::inside([p[0], p[1]], &c.points)
             });
-        if !supported {
+        let on_member = recovered
+            .contours
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Beam | Kind::Column | Kind::Support))
+            .any(|c| {
+                recovered
+                    .source
+                    .contour_elements
+                    .get(&c.id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| elements.get(e))
+                    .any(|e| e.nodes.contains(&id))
+            });
+        if !supported && !on_member {
             skipped += 1;
             continue;
         }
         let mut c = contour(next, Kind::LoadPoint, vec![[p[0], p[1]]], None);
-        c.name = format!("Узловая LIR {id}");
+        let moment = axis >= 3;
+        c.name = if moment {
+            format!("Момент LIR {id}")
+        } else {
+            format!("Узловая LIR {id}")
+        };
         c.placement.slab.offset_mm = p[2] - recovered.building.floors[floor].elevation_mm;
-        c.load = Some(data(case, q, c.name.clone(), false));
+        c.load = Some(data(
+            case,
+            axis % 3,
+            if moment || axis < 2 { -q } else { q },
+            c.name.clone(),
+            false,
+        ));
+        if moment {
+            let data = c.load.as_mut().unwrap();
+            data.moment = true;
+            data.mesh_constraint = true;
+        }
         recovered
             .building
             .contour_floors
@@ -2193,7 +2380,7 @@ fn append_uniform_loads(
     }
     recovered.source.notes.push(format!("Физические нагрузки LIR: площадных {imported_area}, линейных {imported_line}, сосредоточенных {imported_point}; неподдержанных по геометрии/отметке записей {skipped}."));
     if !report.unsupported_counts.is_empty() {
-        recovered.source.notes.push(format!("Физические записи иных типов/направлений не преобразованы в обычные нагрузки: {}. Код 153 обрабатывается только через подтверждённые исходные штампы.",report.unsupported_counts.iter().map(|(code,n)|format!("{code}: {n}")).collect::<Vec<_>>().join(", ")));
+        recovered.source.notes.push(format!("Физические записи иных типов/направлений не преобразованы в обычные нагрузки: {}. Коды 151–153 обрабатываются только через подтверждённые исходные штампы.",report.unsupported_counts.iter().map(|(code,n)|format!("{code}: {n}")).collect::<Vec<_>>().join(", ")));
     }
     if next > initial {
         recovered.source.notes.push("Соседние КЭ с одинаковой суммарной интенсивностью объединены по областям. Типы загружений и γ пока требуют проверки (γf=γl=1); перенесены числовые значения LIR без повторного применения коэффициентов.".into());
@@ -2755,6 +2942,280 @@ mod tests {
         assert_eq!(loads[0].load.as_ref().unwrap().case_id, 2);
         assert_eq!(recovered.load_cases.len(), 2);
         assert_eq!(recovered.load_cases[0].name, "Полезная");
+    }
+    #[test]
+    fn physical_horizontal_loads_keep_axes_signs_and_beam_intensities() {
+        use crate::plan_trace::loads::{Direction, ForceUnits};
+        use lir_asp_parser::physical_loads::{Record, Report, TargetKind, TargetRecord};
+        use lir_asp_parser::{Model, ModelElement};
+        let mut model = Model {
+            foundations: BTreeMap::new(),
+            nodes: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            elements: vec![
+                ModelElement {
+                    id: 1,
+                    definition: 2,
+                    kind: 42,
+                    nodes: vec![1, 2, 3],
+                },
+                ModelElement {
+                    id: 2,
+                    definition: 2,
+                    kind: 42,
+                    nodes: vec![1, 3, 4],
+                },
+                ModelElement {
+                    id: 3,
+                    definition: 3,
+                    kind: 10,
+                    nodes: vec![1, 2],
+                },
+            ],
+            properties: Default::default(),
+            sections: Default::default(),
+            section_assignments: vec![],
+            section_notes: vec![],
+            bar_angles_deg: Default::default(),
+            inactive_elements: 0,
+            inferred_types: 0,
+            skipped_unknown: Default::default(),
+            skipped_invalid: 0,
+        };
+        model.bar_angles_deg.insert(3, 90.);
+        let mut result =
+            recover(&model, "XYZ.lir".into(), 1000., ForceUnits::TonForce, 10.).unwrap();
+        let r = |target_kind, target_id, code, value| TargetRecord {
+            target_kind,
+            target_id,
+            record: Record {
+                offset: 0,
+                tag: 0,
+                code,
+                case_id: 2,
+                group_raw: 0,
+                payload: vec![value],
+            },
+        };
+        let report = Report {
+            records: vec![
+                r(TargetKind::Node, 1, 101, 2.),
+                r(TargetKind::Node, 1, 102, -3.),
+                r(TargetKind::Node, 1, 103, 4.),
+                r(TargetKind::Node, 1, 104, 2.5),
+                r(TargetKind::Node, 1, 105, -3.5),
+                r(TargetKind::Node, 1, 106, 4.5),
+                r(TargetKind::Element, 3, 161, 5.),
+                r(TargetKind::Element, 3, 162, -6.),
+                r(TargetKind::Element, 3, 62, 2.),
+                r(TargetKind::Element, 3, 63, 1.),
+            ],
+            ..Default::default()
+        };
+        append_uniform_loads(&mut result, &model, &report, Some(1.));
+        for (kind, direction, value) in [
+            (Kind::LoadPoint, Direction::X, -2.),
+            (Kind::LoadPoint, Direction::Y, 3.),
+            (Kind::LoadPoint, Direction::Z, 4.),
+            (Kind::LoadLine, Direction::X, -5.),
+            (Kind::LoadLine, Direction::Y, 7.),
+            (Kind::LoadLine, Direction::Z, 2.),
+        ] {
+            let c = result
+                .contours
+                .iter()
+                .find(|c| {
+                    c.kind == kind && c.load.as_ref().is_some_and(|l| l.direction == direction)
+                })
+                .unwrap_or_else(|| panic!("{direction:?}: {:?}", result.source.notes));
+            let data = c.load.as_ref().unwrap();
+            assert!((data.magnitude.value - value).abs() < 1e-10);
+            assert_eq!(data.case_id, 2);
+            assert_eq!(data.magnitude.units, ForceUnits::TonForce);
+            if kind == Kind::LoadLine {
+                assert!(
+                    (c.points
+                        .windows(2)
+                        .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]))
+                        .sum::<f64>()
+                        - 1000.)
+                        .abs()
+                        < 1e-8
+                );
+            }
+        }
+        for (direction, value) in [
+            (Direction::X, -2.5),
+            (Direction::Y, 3.5),
+            (Direction::Z, -4.5),
+        ] {
+            let c = result
+                .contours
+                .iter()
+                .find(|c| {
+                    c.load
+                        .as_ref()
+                        .is_some_and(|l| l.moment && l.direction == direction)
+                })
+                .unwrap();
+            let data = c.load.as_ref().unwrap();
+            assert_eq!(data.magnitude.value, value);
+            assert_eq!(data.case_id, 2);
+            assert_eq!(data.magnitude.units, ForceUnits::TonForce);
+            assert!(data.mesh_constraint);
+        }
+        let mut stamped = recover(
+            &model,
+            "stamp-XY.lir".into(),
+            1000.,
+            ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        let report = lir_asp_parser::stamp_loads::Report {
+            notes: vec![],
+            stamps: vec![lir_asp_parser::stamp_loads::Stamp {
+                id: 10,
+                kind: 2,
+                raw_kind: 770,
+                source_group: 1,
+                source_direction: [0., 0., 1.],
+                end_value: 2.5,
+                physical_resultant: Some(2.5),
+                attachment_case_id: Some(9),
+                attachment_direction_code: Some(152),
+                name: "Horizontal stamp".into(),
+                points: vec![[0., 0., 0.], [1., 0., 0.]],
+                contours: vec![vec![[0., 0., 0.], [1., 0., 0.]]],
+                value: 2.5,
+                case_id: None,
+                direction_code: None,
+            }],
+        };
+        append_stamp_loads(&mut stamped, &report, Some(1.));
+        let stamp = stamped
+            .contours
+            .iter()
+            .find(|c| c.kind == Kind::LoadLine)
+            .unwrap()
+            .load
+            .as_ref()
+            .unwrap();
+        assert_eq!(stamp.direction, Direction::Y);
+        assert_eq!(stamp.magnitude.value, -2.5);
+        assert_eq!(stamp.case_id, 9);
+    }
+    #[test]
+    fn signed_wind_stamps_with_rotated_direction_cosines_reach_editable_loads() {
+        use lir_asp_parser::stamp_loads::{Report, Stamp};
+        let model = super::touching_boundaries_tests::model_with_beam();
+        let mut recovered = recover(
+            &model,
+            "wind.lir".into(),
+            1000.,
+            crate::plan_trace::loads::ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        let mut stamps = vec![];
+        for (i, (axis, sign)) in [(0, -1.), (0, 1.), (1, -1.), (1, 1.)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut v = [1e-16; 3];
+            v[axis] = sign;
+            let points = vec![[0., 0., 0.], [1., 0., 0.]];
+            stamps.push(Stamp {
+                id: i as u32 + 1,
+                kind: 2,
+                raw_kind: 770,
+                source_group: i as u16 + 1,
+                source_direction: v,
+                end_value: 2.,
+                physical_resultant: Some(2. * sign),
+                attachment_case_id: Some(19 + i as u16),
+                attachment_direction_code: Some(151 + axis as u16),
+                name: format!("wind {i}"),
+                points: points.clone(),
+                contours: vec![points],
+                value: 2.,
+                case_id: None,
+                direction_code: None,
+            });
+        }
+        append_stamp_loads(
+            &mut recovered,
+            &Report {
+                stamps,
+                notes: vec![],
+            },
+            None,
+        );
+        let loads = recovered
+            .contours
+            .iter()
+            .filter_map(|c| c.load.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(loads.len(), 4);
+        for (i, q) in [2., -2., 2., -2.].into_iter().enumerate() {
+            let l = loads.iter().find(|l| l.case_id == 19 + i as u64).unwrap();
+            assert_eq!(l.magnitude.value, q);
+            assert_eq!(
+                l.direction,
+                if i < 2 {
+                    crate::plan_trace::loads::Direction::X
+                } else {
+                    crate::plan_trace::loads::Direction::Y
+                }
+            );
+        }
+    }
+    #[test]
+    #[ignore = "requires MINI_FEM_LIR_WIND for the Pryad control file"]
+    fn real_pryad_static_wind_preserves_all_104_lines_and_four_resultants() {
+        let bytes =
+            std::fs::read(std::env::var_os("MINI_FEM_LIR_WIND").expect("wind LIR path")).unwrap();
+        let mut report = lir_asp_parser::stamp_loads::read(&bytes).unwrap();
+        report
+            .stamps
+            .retain(|s| s.attachment_case_id.is_some_and(|c| (19..=22).contains(&c)));
+        assert_eq!(report.stamps.len(), 104);
+        let model = super::touching_boundaries_tests::model_with_beam();
+        let mut recovered = recover(
+            &model,
+            "wind.lir".into(),
+            1000.,
+            crate::plan_trace::loads::ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        append_stamp_loads(&mut recovered, &report, None);
+        for (case, expected) in [
+            (19, 101.96044208481908),
+            (20, -101.96044208481908),
+            (21, 91.38951884582639),
+            (22, -91.38951884582639),
+        ] {
+            let lines = recovered
+                .contours
+                .iter()
+                .filter(|c| c.load.as_ref().is_some_and(|l| l.case_id == case))
+                .collect::<Vec<_>>();
+            assert_eq!(lines.len(), 26);
+            let f = lines
+                .iter()
+                .map(|c| {
+                    c.load.as_ref().unwrap().magnitude.value
+                        * c.points
+                            .windows(2)
+                            .map(|p| ((p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1])) / 1000.)
+                            .sum::<f64>()
+                })
+                .sum::<f64>();
+            assert!(
+                (f - expected).abs() < 3e-5,
+                "case {case}: {f} vs {expected}"
+            );
+        }
     }
     #[test]
     fn straight_imported_runs_collapse_without_losing_corners() {
@@ -3441,7 +3902,7 @@ mod touching_boundaries_tests {
             );
         }
     }
-    fn model_with_beam() -> lir_asp_parser::Model {
+    pub(super) fn model_with_beam() -> lir_asp_parser::Model {
         use lir_asp_parser::{Model, ModelElement, SectionDefinition};
         let section = |id, kind, p| SectionDefinition {
             id,

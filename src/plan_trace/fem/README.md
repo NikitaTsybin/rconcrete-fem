@@ -1,16 +1,20 @@
-# Mixed triangle/quad correction (2026-10-29)
+# Current shell and beam formulations (2026-11-17)
 
-Current mixed::solve uses MITC3 triangles and MITC4 quads in the same
-Reissner–Mindlin theory. Shell::build makes the same choice for all triangles
-when its scene contains any quad (including walls); pure triangular scenes
-retain DKT. Both stiffness and M/Q recovery use the selected kernel. No
-smoothing, fictitious midside nodes, or extra global DOFs were introduced.
+The independent shell selector uses DKT triangles and DKQ quads for `Kirchhoff`
+(DK, no transverse shear deformation), or MITC3 triangles and MITC4 quads for
+`Mindlin` (MIT, transverse shear included). The selected theory applies to both
+flat and spatial solves, including pure triangular scenes. Both stiffness and
+M/Q recovery use the selected kernel. The default is MIT; the historical saved
+name `Dkt` migrates to `Mindlin` because it previously denoted the automatic mode.
 MITC3 covariant shear is a+c*s, b-c*r with three edge-midpoint ties, linear
 rotations and three-point integration. See Lee/Bathe 2004, Fig8, DOI
 10.1016/j.compstruc.2004.02.004. Plain MITC3 can lock for very thin plates;
 it is not the improved MITC3+ nor the separate P2/CR formulation.
-Source-based and mixed-patch tests plus current Project2 interface diagnostics
-passed. Production EXE still requires an explicitly requested rebuild.
+Beams and columns independently select Euler–Bernoulli or Timoshenko (default).
+The theory is saved in shell::Settings, passed to the solver worker, and retained
+in stiffness, nonlinear interpolation, geometric stiffness and both effective
+length methods. Euler–Bernoulli sets the shear compliance parameter to zero;
+axial and torsional stiffness remain active in both formulations.
 
 The historical DKT pilot description below only describes that kernel;
 its exclusions do not describe the current application as a whole.
@@ -118,8 +122,8 @@ and large-model timing before treating this as a validated engineering solver.
 
 ## Element selector and Mindlin P2/CR
 
-Default `ElementType::Dkt` keeps the original kernel. DKT omits transverse shear,
-so it already does not exhibit transverse-shear locking. The optional independent
+`ElementType::Kirchhoff` selects the DKT/DKQ kernels without transverse shear.
+The default `ElementType::Mindlin` selects MITC3/MITC4. The optional independent
 Reissner–Mindlin kernel uses continuous quadratic w (vertices + globally shared
 edge midpoints) and nonconforming linear CR rotations (two globally shared
 components at each edge midpoint). Local order: w at vertices 0..3, w at edges

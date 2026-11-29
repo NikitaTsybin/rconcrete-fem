@@ -15,6 +15,94 @@ pub(super) struct Drag {
     bounds: [Point; 4],
 }
 impl App {
+    pub(super) fn spatial_underlay_edit(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        projected: &[(Pos2, f64)],
+    ) -> bool {
+        if self.input_locked || self.underlays_locked {
+            self.cancel_underlay_drag();
+            return false;
+        }
+        if self.mode.is_some()
+            || self.clipboard_op.is_some()
+            || self.scaling_op.is_some()
+            || self.measurements.active
+            || self.drag.is_some()
+            || self.arc_placement.is_some()
+        {
+            return false;
+        }
+        let Some(u) = self
+            .selected_underlay
+            .and_then(|id| self.underlays.iter().find(|u| u.id == id))
+            .filter(|u| self.underlay_selectable(u))
+        else {
+            self.cancel_underlay_drag();
+            return false;
+        };
+        let z = if self.building.enabled {
+            let floor = self
+                .building
+                .underlay_floors
+                .get(&u.id)
+                .copied()
+                .unwrap_or(self.building.floors[0].id);
+            self.building.floor(floor).elevation_mm
+        } else {
+            0.
+        };
+        let Some(bounds) = u.corners() else {
+            return false;
+        };
+        let Some(camera) = spatial_edit::plane_camera(project, z) else {
+            return false;
+        };
+        let occlusion = self
+            .spatial
+            .cache
+            .as_ref()
+            .map(|s| spatial_results::Occlusion::new_visible(rect, &s.4, projected, self));
+        let visible = |p: Point| {
+            let world = [p[0], p[1], z];
+            let q = project(world);
+            self.sections.contains(world)
+                && rect.contains(q.0)
+                && occlusion.as_ref().is_none_or(|o| o.visible(q.0, q.1))
+        };
+        let pointer = response
+            .hover_pos()
+            .filter(|p| !self.toolbar_rect.is_some_and(|r| r.contains(*p)));
+        let hovered = pointer.filter(|p| {
+            let corner = bounds
+                .iter()
+                .find(|&&q| project([q[0], q[1], z]).0.distance(*p) <= 10.);
+            visible(corner.copied().unwrap_or_else(|| camera.world(*p, rect)))
+        });
+        for p in bounds.into_iter().filter(|&p| visible(p)) {
+            let at = project([p[0], p[1], z]).0;
+            let hot = hovered.is_some_and(|p| p.distance(at) <= 10.);
+            ui.painter().rect_filled(
+                Rect::from_center_size(at, Vec2::splat(if hot { 11. } else { 8. })),
+                0.,
+                if hot { Color32::WHITE } else { Color32::YELLOW },
+            );
+        }
+        if ui.input(|i| i.modifiers.shift || i.modifiers.ctrl) && self.underlay_drag.is_none() {
+            return false;
+        }
+        let saved = self.camera;
+        self.camera = camera;
+        let handled = self.handle_underlay_drag(ui, response, rect, hovered);
+        self.camera = saved;
+        if handled {
+            self.spatial.lock_edit_camera();
+        }
+        handled
+    }
     pub(super) fn underlay_corners(&self, id: u64) -> Option<[Point; 4]> {
         let u = self
             .underlays
@@ -343,6 +431,110 @@ impl App {
 mod delete_regression {
     use super::*;
     #[test]
+    fn spatial_pdf_corner_resize_keeps_opposite_corner_and_can_be_undone() {
+        use crate::plan_trace::underlay::{Data, Underlay};
+        let mut app = App::new_project();
+        app.spatial.enabled = true;
+        let floor = app.building.active;
+        app.building
+            .floors
+            .iter_mut()
+            .find(|f| f.id == floor)
+            .unwrap()
+            .elevation_mm = 3000.;
+        app.underlays.push(Underlay {
+            id: 17,
+            name: "rotated.pdf".into(),
+            visible: true,
+            transparency: 0.,
+            origin: [500., 700.],
+            scale: 2.,
+            scale_y: Some(3.),
+            angle_rad: 0.3,
+            data: Data::Pdf {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+                size_mm: [1000., 800.],
+                page: 1,
+                source: None,
+            },
+        });
+        app.building.underlay_floors.insert(17, floor);
+        app.selected_underlay = Some(17);
+        let original = app.underlays[0].transform();
+        let corners = app.underlays[0].corners().unwrap();
+        let opposite = corners[2];
+        let target: Point =
+            std::array::from_fn(|i| opposite[i] + (corners[0][i] - opposite[i]) * 1.5);
+        let project = |[x, y, z]: [f64; 3]| {
+            (
+                egui::pos2(
+                    (100. + 0.1 * x + 0.025 * y) as f32,
+                    (700. - 0.06 * y - 0.1 * z) as f32,
+                ),
+                z,
+            )
+        };
+        let at = project([corners[0][0], corners[0][1], 3000.]).0;
+        let to = project([target[0], target[1], 3000.]).0;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            ui.available_size(),
+                            egui::Sense::click_and_drag(),
+                        );
+                        app.spatial_underlay_edit(ui, &response, rect, &project, &[]);
+                    });
+                },
+            )
+        };
+        frame(&mut app, vec![]);
+        let out = frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.center()==at && r.fill==Color32::WHITE)));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut app, vec![button(at, true)]);
+        assert!(app.underlay_drag.is_some());
+        frame(&mut app, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut app, vec![button(to, false)]);
+        assert!(app.underlay_drag.is_none());
+        assert!((app.underlays[0].scale - 3.).abs() < 1e-5);
+        assert!((app.underlays[0].scale_y.unwrap() - 4.5).abs() < 1e-5);
+        assert_eq!(app.underlays[0].angle_rad, original.angle);
+        let resized = app.underlays[0].corners().unwrap();
+        for i in 0..2 {
+            assert!((resized[2][i] - opposite[i]).abs() < 1e-5);
+        }
+        assert_eq!(app.underlay_history.len(), 1);
+        assert!(app.undo_underlay());
+        assert_eq!(app.underlays[0].transform(), original);
+        app.underlays_locked = true;
+        let out = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(at), button(at, true)],
+        );
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.center()==at && r.fill==Color32::WHITE)));
+        assert!(app.underlay_drag.is_none());
+        frame(&mut app, vec![button(at, false)]);
+        app.underlays_locked = false;
+        app.underlays[0].visible = false;
+        frame(&mut app, vec![button(at, true)]);
+        assert!(app.underlay_drag.is_none());
+    }
+    #[test]
     fn delete_pdf_undo_keeps_data_order_and_floor() {
         let mut app = App::default();
         app.underlays.push(crate::plan_trace::underlay::Underlay {
@@ -360,6 +552,7 @@ mod delete_regression {
                 rgba: vec![10, 20, 30, 255],
                 size_mm: [210., 297.],
                 page: 1,
+                source: None,
             },
         });
         app.building.underlay_floors.insert(17, 1);
@@ -393,6 +586,7 @@ mod delete_regression {
                 rgba: vec![255; 4],
                 size_mm: [210., 297.],
                 page: 1,
+                source: None,
             },
         };
         let center = underlay.point([105., 148.5]);

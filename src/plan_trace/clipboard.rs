@@ -4,7 +4,139 @@ use crate::plan_trace::stiffness::{Design, Entry, NamedMaterial};
 use rstar::{primitives::GeomWithData, RTree, AABB};
 use std::collections::{BTreeMap, BTreeSet};
 const PREFIX: &str = "mini-fem-slab-objects-v1\n";
+
+#[cfg(test)]
+mod common_axis_copy_tests {
+    use super::*;
+    #[test]
+    fn axis_copy_is_global_and_duplicate_detection_ignores_active_floor() {
+        let mut app = App::default();
+        app.building.enabled = true;
+        app.building.floors.push(building::Floor {
+            id: 2,
+            name: "Этаж 2".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        app.begin(Kind::Axis);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 0.], false);
+        app.cancel();
+        app.sync_building_objects();
+        app.select_only(Some(app.contours[0].id));
+        let bundle = app.copy_bundle().unwrap();
+        assert!(bundle.source_floor.is_none());
+        let base = bundle.base;
+        app.change_floor(2);
+        app.start_paste(bundle.clone(), None).unwrap();
+        app.commit_paste(base).unwrap();
+        assert_eq!(app.contours.len(), 1);
+        app.start_paste(bundle, None).unwrap();
+        app.commit_paste([base[0] + 1000., base[1] + 500.]).unwrap();
+        app.sync_building_objects();
+        assert_eq!(app.contours.len(), 2);
+        assert!(app.building.contour_floors.is_empty());
+        assert!(app
+            .contours
+            .iter()
+            .all(|c| app.source_heights(c) == vec![3000.]));
+        app.undo();
+        assert_eq!(app.contours.len(), 1);
+    }
+}
 const PASTE_TOLERANCE_MM: f64 = crate::plan_trace::building_mesh::WELD_TOLERANCE_MM;
+
+#[cfg(test)]
+mod wall_opening_copy_tests {
+    use super::*;
+    fn fixture() -> App {
+        let mut app = App::default();
+        app.building.enabled = true;
+        app.building.floors.push(building::Floor {
+            id: 2,
+            name: "Этаж 2".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        let wall:Contour=serde_json::from_value(serde_json::json!({"id":1,"kind":"Support",
+            "points":[[10.,20.],[3010.,4020.]],"parent":null,"support_open":true,"load":null,"refinement":null,"curves":[]})).unwrap();
+        let mut hole = wall.clone();
+        hole.id = 2;
+        hole.kind = Kind::WallOpening;
+        hole.parent = Some(1);
+        hole.points = vec![[610., 820.], [1210., 1620.]];
+        hole.placement.wall_opening_bottom_mm = 500.;
+        hole.placement.wall_opening_height_mm = 1000.;
+        app.contours = vec![wall, hole];
+        app.next_id = 3;
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        app
+    }
+    #[test]
+    fn wall_opening_copies_with_wall_and_rebinds_alone_on_target_storey() {
+        let mut app = fixture();
+        app.select_only(Some(1));
+        let before = app.contours.clone();
+        let bundle = app.copy_bundle().unwrap();
+        assert_eq!(bundle.contours.len(), 2);
+        let decoded = Bundle::read(&bundle.text().unwrap()).unwrap().unwrap();
+        app.building.active = 2;
+        app.paste_bundle(decoded, None).unwrap();
+        assert_eq!(app.contours.len(), 4);
+        assert_eq!(app.contours[3].parent, Some(app.contours[2].id));
+        assert_eq!(app.building.owner(app.contours[3].id), 2);
+        app.undo();
+        assert_eq!(app.contours, before);
+        let mut target = app.contours[0].clone();
+        target.id = 3;
+        app.contours.push(target);
+        app.building.contour_floors.insert(3, 2);
+        app.next_id = 4;
+        app.building.active = 1;
+        app.select_only(Some(2));
+        let bundle = app.copy_bundle().unwrap();
+        assert_eq!(bundle.contours.len(), 1);
+        let bundle = Bundle::read(&bundle.text().unwrap()).unwrap().unwrap();
+        app.building.active = 2;
+        let before = app.contours.clone();
+        app.paste_bundle(bundle, Some(3)).unwrap();
+        assert_eq!(app.contours.len(), 4);
+        assert_eq!(app.contours[3].parent, Some(3));
+        model::validate_candidate(&app.contours, &app.contours[3]).unwrap();
+        app.undo();
+        assert_eq!(app.contours, before);
+    }
+
+    #[test]
+    fn wall_opening_clipboard_ghost_uses_preview_host_and_target_storey_heights() {
+        let mut app = fixture();
+        app.contours[0].placement.bottom.offset_mm = 200.;
+        app.contours[0].placement.top.offset_mm = -100.;
+        app.select_only(Some(1));
+        let bundle = app.copy_bundle().unwrap();
+        let preview = bundle
+            .moved([bundle.base[0] + 500., bundle.base[1] - 250.])
+            .unwrap();
+        app.building.active = 2;
+        let face = app
+            .clipboard_wall_opening_face(&preview[1], Some(&preview[0]), None)
+            .unwrap();
+        assert_eq!(face[0], [1110., 570., 3700.]);
+        assert_eq!(face[2], [1710., 1370., 4700.]);
+        let mut target = preview[0].clone();
+        target.id = 3;
+        target.placement.bottom.offset_mm = 700.;
+        app.contours.push(target);
+        app.building.contour_floors.insert(3, 2);
+        let face = app
+            .clipboard_wall_opening_face(&preview[1], None, Some(3))
+            .unwrap();
+        assert_eq!(face[0], [1110., 570., 4200.]);
+        assert_eq!(face[2], [1710., 1370., 5200.]);
+        assert_eq!(app.source_heights(&app.contours[0]), vec![200., 2900.]);
+    }
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CopiedMaterial {
     material: NamedMaterial,
@@ -37,7 +169,25 @@ pub(super) enum Operation {
     Base(Pending),
     Place(Pending),
 }
+struct PastePlan {
+    contours: Vec<Contour>,
+    map: BTreeMap<u64, u64>,
+    duplicates: BTreeMap<u64, u64>,
+    floor: u64,
+    next_id: u64,
+}
 impl Bundle {
+    fn column_outline(&self, c: &Contour) -> Option<[Point; 4]> {
+        if c.kind != Kind::Column {
+            return None;
+        }
+        let entry = self.properties.get(&c.id)?;
+        let section = crate::plan_trace::fem::beam::Section {
+            material: entry.material,
+            width_mm: entry.width_mm,
+        };
+        Some(crate::plan_trace::columns::section_corners(c, &section))
+    }
     fn text(&self) -> Result<String, String> {
         if self.contours.len() > 10000 {
             return Err("Слишком много объектов для буфера".into());
@@ -84,7 +234,11 @@ impl Bundle {
                     && c.refinement.is_some())
                 || (!matches!(
                     c.kind,
-                    Kind::Hole | Kind::MeshRegion | Kind::LoadHole | Kind::Punching
+                    Kind::Hole
+                        | Kind::WallOpening
+                        | Kind::MeshRegion
+                        | Kind::LoadHole
+                        | Kind::Punching
                 ) && c.parent.is_some())
             {
                 return Err("Некорректная геометрия в буфере".into());
@@ -161,6 +315,8 @@ impl Bundle {
                         && p.kind
                             != if c.kind == Kind::LoadHole {
                                 Kind::LoadArea
+                            } else if c.kind == Kind::WallOpening {
+                                Kind::Support
                             } else {
                                 Kind::Slab
                             }
@@ -168,7 +324,24 @@ impl Bundle {
             }) {
                 return Err("Некорректная связь вложенного объекта".into());
             }
-            if matches!(c.kind, Kind::Hole | Kind::MeshRegion | Kind::LoadHole) {
+            if c.kind == Kind::WallOpening {
+                if c.parent.is_none_or(|id| id == 0 || id == u64::MAX)
+                    || c.points.len() != 2
+                    || !c.curves.is_empty()
+                {
+                    return Err(
+                        "Отверстие стены в буфере должно иметь родителя и две точки ширины".into(),
+                    );
+                }
+                if (c.points[0][0] - c.points[1][0]).hypot(c.points[0][1] - c.points[1][1])
+                    <= PASTE_TOLERANCE_MM
+                {
+                    return Err("Отверстие стены: ширина должна быть положительной".into());
+                }
+                if data.contours.iter().any(|p| Some(p.id) == c.parent) {
+                    model::validate_candidate(&data.contours, c)?;
+                }
+            } else if matches!(c.kind, Kind::Hole | Kind::MeshRegion | Kind::LoadHole) {
                 if c.parent.is_none_or(|id| id == 0 || id == u64::MAX) {
                     return Err("Не задана плита вложенного объекта".into());
                 }
@@ -259,9 +432,13 @@ fn paste_index_point(c: &Contour) -> [f64; 3] {
 }
 
 fn same_paste_contour(a: &Contour, b: &Contour) -> bool {
+    let mut a_placement = a.placement.clone();
+    let mut b_placement = b.placement.clone();
+    a_placement.floor_group = None;
+    b_placement.floor_group = None;
     if a.kind != b.kind
         || a.parent != b.parent
-        || !a.placement.same_except_movement_lock(&b.placement)
+        || !a_placement.same_except_movement_lock(&b_placement)
         || a.closed() != b.closed()
         || a.points.len() != b.points.len()
         || a.curves != b.curves
@@ -339,16 +516,21 @@ impl App {
         self.prune_selection();
         let mut ids = self.selection_ids.clone();
         ids.extend(self.selected);
+        self.copy_contour_bundle(ids)
+    }
+    fn copy_contour_bundle(&self, mut ids: BTreeSet<u64>) -> Option<Bundle> {
         if ids.is_empty() {
             return None;
         }
         let slabs = self
             .contours
             .iter()
-            .filter(|c| ids.contains(&c.id) && matches!(c.kind, Kind::Slab | Kind::LoadArea))
+            .filter(|c| {
+                ids.contains(&c.id) && matches!(c.kind, Kind::Slab | Kind::LoadArea | Kind::Support)
+            })
             .map(|c| c.id)
             .collect::<BTreeSet<_>>();
-        // A copied slab retains its actual openings and local meshing regions.
+        // Hosts retain their actual openings and local meshing regions.
         ids.extend(
             self.contours
                 .iter()
@@ -429,7 +611,8 @@ impl App {
                     .map(|design| (c.id, design.clone()))
             })
             .collect();
-        let source_floor = if self.building.enabled {
+        let source_floor = if self.building.enabled && contours.iter().all(|c| c.kind != Kind::Axis)
+        {
             let floors = contours
                 .iter()
                 .map(|c| self.building.owner(c.id))
@@ -480,7 +663,7 @@ impl App {
                 }
                 egui::Event::Paste(text) => match Bundle::read(&text) {
                     Ok(Some(data)) => {
-                        let parent = self.selected_load_area().or_else(|| self.selected_slab());
+                        let parent = self.clipboard_target_parent();
                         let result = self.paste_bundle(data, parent);
 
                         if let Err(e) = result {
@@ -499,7 +682,7 @@ impl App {
         let Some(bundle) = self.copy_bundle() else {
             return;
         };
-        let parent = self.selected_load_area().or_else(|| self.selected_slab());
+        let parent = self.clipboard_target_parent();
         let ids = self.selection_ids.clone();
         let selected = self.selected;
         self.cancel();
@@ -525,6 +708,16 @@ impl App {
             Ok(())
         }
     }
+    fn clipboard_target_parent(&self) -> Option<u64> {
+        self.selected
+            .filter(|id| {
+                self.contours.iter().any(|c| {
+                    c.id == *id && matches!(c.kind, Kind::Slab | Kind::LoadArea | Kind::Support)
+                })
+            })
+            .or_else(|| self.selected_load_area())
+            .or_else(|| self.selected_slab())
+    }
     fn start_paste(&mut self, bundle: Bundle, parent: Option<u64>) -> Result<(), String> {
         if bundle.contours.iter().any(|c| self.is_kind_locked(c.kind)) {
             return Err("Вставка заблокирована. Снимите блокировку соответствующих типов объектов или исходных данных".into());
@@ -538,20 +731,18 @@ impl App {
         self.status = "Укажите точку вставки. Esc — отменить".into();
         Ok(())
     }
-    fn commit_paste(&mut self, target: Point) -> Result<(), String> {
-        let Some(Operation::Place(pending)) = &self.clipboard_op else {
-            return Ok(());
-        };
-        if pending
-            .bundle
-            .contours
-            .iter()
-            .any(|c| self.is_kind_locked(c.kind))
-        {
+    fn prepare_paste(
+        &self,
+        bundle: &Bundle,
+        target_parent: Option<u64>,
+        target: Point,
+        floor: u64,
+        next_id: u64,
+    ) -> Result<PastePlan, String> {
+        if bundle.contours.iter().any(|c| self.is_kind_locked(c.kind)) {
             return Err("Вставка заблокирована".into());
         }
-        let repeat = pending.repeat.then(|| pending.clone());
-        let start = self.next_id.max(
+        let start = next_id.max(
             self.contours
                 .iter()
                 .map(|c| c.id)
@@ -561,17 +752,16 @@ impl App {
                 .ok_or("Исчерпаны ID")?,
         );
         let end = start
-            .checked_add(pending.bundle.contours.len() as u64)
+            .checked_add(bundle.contours.len() as u64)
             .ok_or("Исчерпаны ID")?;
-        let map = pending
-            .bundle
+        let map = bundle
             .contours
             .iter()
             .enumerate()
             .map(|(i, c)| (c.id, start + i as u64))
             .collect::<BTreeMap<_, _>>();
-        let mut candidates = pending.bundle.moved(target)?;
-        let preserve_load_cases = pending.bundle.preserve_load_cases;
+        let mut candidates = bundle.moved(target)?;
+        let preserve_load_cases = bundle.preserve_load_cases;
         if preserve_load_cases {
             if candidates
                 .iter()
@@ -586,6 +776,7 @@ impl App {
             return Err("Не найдено активное загружение".into());
         }
         for c in &mut candidates {
+            c.placement.floor_group = None;
             c.id = map[&c.id];
             if let Some(source) = c.placement.cut_source {
                 c.placement.cut_source = Some(map.get(&source).copied().unwrap_or(source));
@@ -610,21 +801,19 @@ impl App {
                 if let Some(&new) = map.get(&parent) {
                     c.parent = Some(new);
                 } else {
-                    let parents = pending
-                        .parent
-                        .filter(|id| {
-                            !self.building.enabled
-                                || self.building.owner(*id) == self.building.active
-                        })
+                    let parents = target_parent
+                        .filter(|id| !self.building.enabled || self.building.owner(*id) == floor)
                         .into_iter()
                         .chain(
                             self.contours
                                 .iter()
                                 .filter(|p| {
-                                    self.on_active_floor(p)
+                                    (!self.building.enabled || self.building.owner(p.id) == floor)
                                         && p.kind
                                             == if c.kind == Kind::LoadHole {
                                                 Kind::LoadArea
+                                            } else if c.kind == Kind::WallOpening {
+                                                Kind::Support
                                             } else {
                                                 Kind::Slab
                                             }
@@ -646,7 +835,11 @@ impl App {
                             }
                             model::validate_candidate(&self.contours, &probe).is_ok()
                         })
-                        .ok_or("Вложенный объект нужно вставить внутрь плиты")?;
+                        .ok_or(if c.kind == Kind::WallOpening {
+                            "Для отверстия нужна стена на целевом этаже, совпадающая с его осью"
+                        } else {
+                            "Вложенный объект нужно вставить внутрь плиты"
+                        })?;
                     c.parent = Some(parent);
                     if c.kind == Kind::LoadHole {
                         c.load.as_mut().unwrap().case_id = self
@@ -665,7 +858,12 @@ impl App {
             self.contours
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| self.on_active_floor(c) && !c.points.is_empty())
+                .filter(|(_, c)| {
+                    (c.kind == Kind::Axis
+                        || !self.building.enabled
+                        || self.building.owner(c.id) == floor)
+                        && !c.points.is_empty()
+                })
                 .map(|(i, c)| GeomWithData::new(paste_index_point(c), i))
                 .collect(),
         );
@@ -687,7 +885,7 @@ impl App {
             let [x, y, kind] = paste_index_point(c);
             let eps = PASTE_TOLERANCE_MM;
             let area = AABB::from_corners([x - eps, y - eps, kind], [x + eps, y + eps, kind]);
-            let source = pending.bundle.contours[i].id;
+            let source = bundle.contours[i].id;
             let duplicate = index
                 .locate_in_envelope_intersecting(&area)
                 .map(|item| item.data)
@@ -695,15 +893,11 @@ impl App {
                     if j < existing_count {
                         let existing = &self.contours[j];
                         same_paste_contour(c, existing)
-                            && pending
-                                .bundle
-                                .matches_existing_properties(source, self, existing.id)
+                            && bundle.matches_existing_properties(source, self, existing.id)
                     } else {
                         let j = j - existing_count;
                         same_paste_contour(c, &candidates[j])
-                            && pending
-                                .bundle
-                                .matches_staged_properties(source, pending.bundle.contours[j].id)
+                            && bundle.matches_staged_properties(source, bundle.contours[j].id)
                     }
                 })
                 .min();
@@ -718,63 +912,65 @@ impl App {
                 index.insert(GeomWithData::new([x, y, kind], existing_count + i));
             }
         }
-        let skipped = duplicates.len();
-        let suffix = if repeat.is_some() {
-            "Укажите следующую точку вставки. Esc — завершить"
-        } else {
-            "Ctrl+Z — отменить"
-        };
         candidates.retain(|c| !duplicates.contains_key(&c.id));
-        if candidates.is_empty() {
-            self.clipboard_op = repeat.map(Operation::Place);
-            self.status = format!("Пропущено совпадающих объектов: {skipped}");
-            if self.clipboard_op.is_some() {
-                self.status.push_str(". ");
-                self.status.push_str(suffix);
+        if !candidates.is_empty() {
+            let mut combined = self.contours.clone();
+            combined.extend(candidates.iter().cloned());
+            for c in &candidates {
+                model::validate_candidate(&combined, c)?;
+                if c.kind == Kind::WallOpening {
+                    let parent = combined
+                        .iter()
+                        .find(|p| Some(p.id) == c.parent)
+                        .ok_or("Не найдена стена отверстия")?;
+                    crate::plan_trace::wall_openings::resolve(
+                        c,
+                        parent,
+                        parent.placement.wall(self.building.extent(floor)),
+                    )?;
+                }
             }
-            return Ok(());
         }
-        let mut combined = self.contours.clone();
-        combined.extend(candidates.iter().cloned());
-        for c in &candidates {
-            model::validate_candidate(&combined, c)?;
-        }
-        let materials = pending
-            .bundle
+        Ok(PastePlan {
+            contours: candidates,
+            map,
+            duplicates,
+            floor,
+            next_id: end,
+        })
+    }
+
+    fn apply_paste_plan(&mut self, plan: PastePlan, bundle: &Bundle) {
+        let PastePlan {
+            contours,
+            map,
+            duplicates,
+            floor,
+            next_id,
+        } = plan;
+        let materials = bundle
             .materials
             .iter()
             .filter(|(id, _)| !duplicates.contains_key(&map[id]))
             .map(|(id, m)| (map[id], *m))
             .collect::<Vec<_>>();
-        let ids = candidates.iter().map(|c| c.id).collect::<Vec<_>>();
-        let Some(Operation::Place(pending)) = self.clipboard_op.take() else {
-            return Ok(());
-        };
-        if pending.bundle.named_designs.is_empty()
-            && !candidates
-                .iter()
-                .any(|c| c.placement.rigid_link_targets.is_some())
-        {
-            self.history.push(self.contours.clone());
-        } else {
-            self.push_contour_property_undo();
-        }
+        let ids = contours
+            .iter()
+            .filter(|c| c.kind != Kind::Axis)
+            .map(|c| c.id)
+            .collect::<Vec<_>>();
         for &id in &ids {
-            self.building
-                .contour_floors
-                .insert(id, self.building.active);
+            self.building.contour_floors.insert(id, floor);
         }
-        let geometry = candidates.iter().any(|c| c.is_mesh_input());
-        let calculation = candidates.iter().any(|c| c.kind.affects_calculation());
-        self.contours = combined;
+        self.contours.extend(contours);
         self.materials.extend(materials);
-        for (old, property) in &pending.bundle.properties {
+        for (old, property) in &bundle.properties {
             let new = map[old];
             if duplicates.contains_key(&new) {
                 continue;
             }
-            let named = pending.bundle.named_materials.get(old);
-            let has_design = pending.bundle.named_designs.contains_key(old);
+            let named = bundle.named_materials.get(old);
+            let has_design = bundle.named_designs.contains_key(old);
             let found = self
                 .stiffnesses
                 .entries
@@ -815,13 +1011,13 @@ impl App {
                 self.stiffnesses.contour_materials.insert(new, material);
             }
         }
-        for (old, design) in pending.bundle.named_designs {
-            let new = map[&old];
+        for (old, design) in &bundle.named_designs {
+            let new = map[old];
             if duplicates.contains_key(&new) {
                 continue;
             }
             let library = &mut self.stiffnesses;
-            let id = if let Some((&id, _)) = library.designs.iter().find(|(_, d)| **d == design) {
+            let id = if let Some((&id, _)) = library.designs.iter().find(|(_, d)| *d == design) {
                 id
             } else {
                 let id = library
@@ -830,13 +1026,60 @@ impl App {
                     .next_back()
                     .and_then(|id| id.checked_add(1))
                     .unwrap_or_else(|| (1..).find(|id| !library.designs.contains_key(id)).unwrap());
-                library.designs.insert(id, design);
+                library.designs.insert(id, design.clone());
                 id
             };
             library.contour_designs.insert(new, id);
         }
+        self.next_id = next_id;
+    }
+
+    fn commit_paste(&mut self, target: Point) -> Result<(), String> {
+        let Some(Operation::Place(pending)) = &self.clipboard_op else {
+            return Ok(());
+        };
+        let plan = self.prepare_paste(
+            &pending.bundle,
+            pending.parent,
+            target,
+            self.building.active,
+            self.next_id,
+        )?;
+        let repeat = pending.repeat.then(|| pending.clone());
+        let skipped = plan.duplicates.len();
+        let suffix = if repeat.is_some() {
+            "Укажите следующую точку вставки. Esc — завершить"
+        } else {
+            "Ctrl+Z — отменить"
+        };
+        if plan.contours.is_empty() {
+            self.clipboard_op = repeat.map(Operation::Place);
+            self.status = format!("Пропущено совпадающих объектов: {skipped}");
+            if self.clipboard_op.is_some() {
+                self.status.push_str(". ");
+                self.status.push_str(suffix);
+            }
+            return Ok(());
+        }
+        let ids = plan.contours.iter().map(|c| c.id).collect::<Vec<_>>();
+        let count = ids.len();
+        let geometry = plan.contours.iter().any(|c| c.is_mesh_input());
+        let calculation = plan.contours.iter().any(|c| c.kind.affects_calculation());
+        let Some(Operation::Place(pending)) = self.clipboard_op.take() else {
+            return Ok(());
+        };
+        if pending.bundle.named_designs.is_empty()
+            && !plan
+                .contours
+                .iter()
+                .any(|c| c.placement.rigid_link_targets.is_some())
+        {
+            self.history.push(self.contours.clone());
+        } else {
+            self.push_contour_property_undo();
+        }
+        self.apply_paste_plan(plan, &pending.bundle);
         self.sync_stiffness_sources();
-        self.next_id = end;
         self.clipboard_op = repeat.map(Operation::Place);
         self.select_ids(ids, egui::Modifiers::NONE);
         self.prune_selection();
@@ -856,10 +1099,143 @@ impl App {
         } else {
             format!(
                 "Вставлено объектов: {}. Пропущено совпадающих: {skipped}. {suffix}",
-                candidates.len()
+                count
             )
         };
         Ok(())
+    }
+
+    pub(super) fn create_floor_copies(
+        &mut self,
+        ids: &[u64],
+        floors: &BTreeSet<u64>,
+    ) -> Result<usize, String> {
+        if !self.building.enabled || ids.is_empty() || floors.is_empty() {
+            return Err("Выберите элементы и этажи для тиражирования".into());
+        }
+        if self.input_locked
+            || self.mesh_job.is_some()
+            || self.analysis_job.is_some()
+            || self.alternative_job.is_some()
+        {
+            return Err("Исходные данные заблокированы".into());
+        }
+        if floors
+            .iter()
+            .any(|id| !self.building.floors.iter().any(|floor| floor.id == *id))
+        {
+            return Err("Выбранный этаж удалён".into());
+        }
+        if ids.iter().any(|id| {
+            self.contours.iter().find(|c| c.id == *id).is_none_or(|c| {
+                c.kind == Kind::Axis || !self.selectable(c) || self.is_kind_locked(c.kind)
+            })
+        }) {
+            return Err("Элемент скрыт, отфильтрован или заблокирован".into());
+        }
+        self.sync_stiffness_sources();
+        let mut bundle = self
+            .copy_contour_bundle(ids.iter().copied().collect())
+            .ok_or("Нет элементов для тиражирования")?;
+        if ids
+            .iter()
+            .any(|id| !bundle.contours.iter().any(|c| c.id == *id))
+        {
+            return Err(
+                "Для тиражирования закреплённого АЖТ выберите оба связанных элемента".into(),
+            );
+        }
+        bundle.preserve_load_cases = true;
+        let mut links = bundle
+            .contours
+            .iter()
+            .map(|c| (c.id, c.placement.floor_group.unwrap_or(c.id)))
+            .collect::<Vec<_>>();
+        let mut plans = Vec::new();
+        let mut next_id = self.next_id;
+        let mut count = 0;
+        for &floor in floors {
+            let mut floor_bundle = bundle.clone();
+            for contour in &mut floor_bundle.contours {
+                let source_z = self
+                    .building
+                    .floor(self.building.owner(contour.id))
+                    .elevation_mm;
+                let delta_z = self.building.floor(floor).elevation_mm - source_z;
+                if let Some(zs) = &mut contour.placement.beam_z_mm {
+                    for z in zs {
+                        *z += delta_z;
+                    }
+                }
+            }
+            let mut plan = self.prepare_paste(&floor_bundle, None, bundle.base, floor, next_id)?;
+            for source in &bundle.contours {
+                let group = source.placement.floor_group.unwrap_or(source.id);
+                let mapped = plan.map[&source.id];
+                let target = plan.duplicates.get(&mapped).copied().unwrap_or(mapped);
+                if let Some(existing) = self.contours.iter().find(|c| c.id == target) {
+                    if existing.placement.floor_group.is_some_and(|g| g != group) {
+                        return Err("Совпадающий элемент уже связан с другой группой этажей".into());
+                    }
+                }
+                if let Some(c) = plan.contours.iter_mut().find(|c| c.id == target) {
+                    c.placement.floor_group = Some(group);
+                    if let (Some(target), Some(original)) = (&mut c.refinement, &source.refinement)
+                    {
+                        target.name.clone_from(&original.name);
+                    }
+                }
+                links.push((target, group));
+            }
+            if !plan.contours.is_empty() {
+                count += plan.contours.len();
+                if self.contours.len() + count > 100_000 {
+                    return Err("Слишком много элементов в проекте".into());
+                }
+                next_id = plan.next_id;
+                plans.push(plan);
+            }
+        }
+        let link_change = links.iter().any(|&(id, group)| {
+            self.contours
+                .iter()
+                .find(|c| c.id == id)
+                .is_some_and(|c| c.placement.floor_group != Some(group))
+        });
+        if count == 0 && !link_change {
+            return Ok(0);
+        }
+        let geometry = plans
+            .iter()
+            .flat_map(|p| &p.contours)
+            .any(|c| c.is_mesh_input());
+        let calculation = plans
+            .iter()
+            .flat_map(|p| &p.contours)
+            .any(|c| c.kind.affects_calculation());
+        self.push_contour_property_undo();
+        for plan in plans {
+            self.apply_paste_plan(plan, &bundle);
+        }
+        for (id, group) in links {
+            if let Some(c) = self.contours.iter_mut().find(|c| c.id == id) {
+                c.placement.floor_group = Some(group);
+            }
+        }
+        self.sync_stiffness_sources();
+        self.prune_selection();
+        if geometry {
+            self.fe_mesh = None;
+            self.discard_mesh_job();
+            self.slab_cache = None;
+        }
+        if calculation {
+            self.analysis = None;
+            self.analysis_input = None;
+            self.analysis_job = None;
+            self.combination_cache = None;
+        }
+        Ok(count)
     }
     pub(super) fn clipboard_canvas(
         &mut self,
@@ -894,7 +1270,17 @@ impl App {
             if preview.center.iter().all(|v| v.is_finite()) {
                 for c in &pending.bundle.contours {
                     let color = self.object_ink(c.id, c.kind).gamma_multiply(alpha);
-                    if c.kind == Kind::LoadPoint {
+                    if let Some(outline) = pending.bundle.column_outline(c) {
+                        draw_path(
+                            &painter,
+                            &outline,
+                            true,
+                            preview,
+                            rect,
+                            Stroke::new(2.5_f32, color),
+                        );
+                        painter.circle_filled(preview.screen(c.points[0], rect), 3., color);
+                    } else if c.kind == Kind::LoadPoint {
                         let p = preview.screen(c.points[0], rect);
                         if !rect.contains(p) {
                             continue;
@@ -967,26 +1353,75 @@ impl App {
         let blink = (ui.input(|i| i.time) * 4.).floor() as i64 % 2 == 0;
         if blink && !base {
             if let Ok(contours) = pending.bundle.moved(target) {
-                for c in contours {
+                let walls = contours
+                    .iter()
+                    .filter(|c| c.kind == Kind::Support)
+                    .map(|c| (c.id, c))
+                    .collect::<BTreeMap<_, _>>();
+                for c in &contours {
+                    if let Some(outline) = pending.bundle.column_outline(c) {
+                        for height in self.clipboard_wall_heights(c) {
+                            for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+                                ui.painter().line_segment(
+                                    [
+                                        project([a[0], a[1], height]).0,
+                                        project([b[0], b[1], height]).0,
+                                    ],
+                                    Stroke::new(2., ink),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        project([c.points[0][0], c.points[0][1], height]).0,
+                                        project([a[0], a[1], height]).0,
+                                    ],
+                                    Stroke::new(1., ink),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if c.kind == Kind::WallOpening {
+                        if let Some(face) = self.clipboard_wall_opening_face(
+                            c,
+                            c.parent.and_then(|id| walls.get(&id).copied()),
+                            pending.parent,
+                        ) {
+                            for edge in 0..4 {
+                                ui.painter().line_segment(
+                                    [project(face[edge]).0, project(face[(edge + 1) % 4]).0],
+                                    Stroke::new(2.0_f32, ink),
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     let support = c.kind == Kind::Support;
                     let closed = c.closed();
-                    let mut points = c.points;
-                    if closed && !points.is_empty() {
-                        points.push(points[0]);
-                    }
+                    let points = &c.points;
+                    let edges = || {
+                        points.windows(2).map(|e| [e[0], e[1]]).chain(
+                            (closed && !points.is_empty())
+                                .then(|| [*points.last().unwrap(), points[0]]),
+                        )
+                    };
+                    let [bottom, top] = if support {
+                        self.clipboard_wall_heights(c)
+                    } else if c.kind == Kind::Axis {
+                        [self.source_heights(c)[0]; 2]
+                    } else {
+                        [z, z]
+                    };
                     if support {
-                        let top = if self.building.enabled {
-                            self.building.extent(self.building.active)[1]
-                        } else {
-                            z + self.support_height.height_mm
-                        };
-                        for p in &points {
+                        for p in points {
                             ui.painter().line_segment(
-                                [project([p[0], p[1], z]).0, project([p[0], p[1], top]).0],
+                                [
+                                    project([p[0], p[1], bottom]).0,
+                                    project([p[0], p[1], top]).0,
+                                ],
                                 Stroke::new(2.0_f32, ink),
                             );
                         }
-                        for edge in points.windows(2) {
+                        for edge in edges() {
                             ui.painter().line_segment(
                                 [
                                     project([edge[0][0], edge[0][1], top]).0,
@@ -996,11 +1431,11 @@ impl App {
                             );
                         }
                     }
-                    for edge in points.windows(2) {
+                    for edge in edges() {
                         ui.painter().line_segment(
                             [
-                                project([edge[0][0], edge[0][1], z]).0,
-                                project([edge[1][0], edge[1][1], z]).0,
+                                project([edge[0][0], edge[0][1], bottom]).0,
+                                project([edge[1][0], edge[1][1], bottom]).0,
                             ],
                             Stroke::new(2.0_f32, ink),
                         );
@@ -1047,6 +1482,60 @@ impl App {
             }
         }
     }
+
+    fn clipboard_wall_heights(&self, wall: &Contour) -> [f64; 2] {
+        if self.building.enabled {
+            wall.placement
+                .wall(self.building.extent(self.building.active))
+        } else {
+            self.support_height.extent()
+        }
+    }
+
+    fn clipboard_wall_opening_face(
+        &self,
+        opening: &Contour,
+        preview_parent: Option<&Contour>,
+        target_parent: Option<u64>,
+    ) -> Option<[[f64; 3]; 4]> {
+        if let Some(parent) = preview_parent {
+            return crate::plan_trace::wall_openings::opening_face(
+                opening,
+                self.clipboard_wall_heights(parent),
+            )
+            .ok();
+        }
+        let target = target_parent.and_then(|id| {
+            self.contours.iter().find(|c| {
+                c.id == id
+                    && c.kind == Kind::Support
+                    && (!self.building.enabled || self.building.owner(c.id) == self.building.active)
+            })
+        });
+        for parent in target.into_iter().chain(self.contours.iter().filter(|c| {
+            c.kind == Kind::Support
+                && (!self.building.enabled || self.building.owner(c.id) == self.building.active)
+        })) {
+            let mut probe = opening.clone();
+            probe.parent = Some(parent.id);
+            if let Ok(r) = crate::plan_trace::wall_openings::resolve(
+                &probe,
+                parent,
+                self.clipboard_wall_heights(parent),
+            ) {
+                return Some(r.rectangle_xyz);
+            }
+        }
+        // Until the cursor reaches a valid host, still show the opening's full
+        // outline at the selected/source wall's target-storey height.
+        let parent = target.or_else(|| {
+            self.contours
+                .iter()
+                .find(|c| Some(c.id) == opening.parent && c.kind == Kind::Support)
+        })?;
+        crate::plan_trace::wall_openings::opening_face(opening, self.clipboard_wall_heights(parent))
+            .ok()
+    }
 }
 
 #[cfg(test)]
@@ -1072,6 +1561,217 @@ mod tests {
         a.sketch_click([6000., 500.], false);
         a.finish();
         a
+    }
+    #[test]
+    fn column_subdivision_survives_copy_distinguishes_duplicates_and_undoes() {
+        let mut app = sample();
+        app.begin(Kind::Column);
+        app.sketch_click([7000., 500.], false);
+        let source = app.selected.unwrap();
+        app.cancel();
+        app.select_only(Some(source));
+        app.contours
+            .iter_mut()
+            .find(|c| c.id == source)
+            .unwrap()
+            .placement
+            .column_subdivide = true;
+        let bundle = Bundle::read(&app.copy_bundle().unwrap().text().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(bundle.contours[0].placement.column_subdivide);
+        app.contours
+            .iter_mut()
+            .find(|c| c.id == source)
+            .unwrap()
+            .placement
+            .column_subdivide = false;
+        let before = app.contours.clone();
+        app.start_paste(bundle.clone(), None).unwrap();
+        app.commit_paste(bundle.base).unwrap();
+        assert_eq!(app.contours.len(), before.len() + 1);
+        assert!(app.contours.last().unwrap().placement.column_subdivide);
+        let history = app.history.len();
+        app.start_paste(bundle.clone(), None).unwrap();
+        app.commit_paste(bundle.base).unwrap();
+        assert_eq!(app.history.len(), history);
+        assert_eq!(app.contours.len(), before.len() + 1);
+        app.undo();
+        assert_eq!(app.contours, before);
+    }
+    #[test]
+    fn floor_replication_preserves_dependents_free_beam_z_and_is_one_undo() {
+        let mut app = sample();
+        app.building.enabled = true;
+        for (id, elevation_mm) in [(2, 3000.), (3, 6500.)] {
+            app.building.floors.push(building::Floor {
+                id,
+                name: format!("Этаж {id}"),
+                elevation_mm,
+                height_mm: 3000.,
+            });
+        }
+        app.set_kind_lock(Kind::Column, false);
+        app.set_kind_lock(Kind::RigidLink, false);
+        app.set_kind_lock(Kind::Beam, false);
+        let mut column = app.contours[3].clone();
+        column.id = 5;
+        column.kind = Kind::Column;
+        column.points = vec![[7000., 500.]];
+        app.contours.push(column);
+        app.next_id = 6;
+        app.sync_building_objects();
+        app.add_bound_rigid_links(4, &[5]).unwrap();
+        let mut beam = app.contours[3].clone();
+        beam.id = 7;
+        beam.kind = Kind::Beam;
+        beam.points = vec![[500., 3500.], [5500., 3500.]];
+        beam.placement.beam_z_mm = Some(vec![200., 1600.]);
+        beam.mesh_size_mm = 200.;
+        app.contours.push(beam);
+        app.next_id = 8;
+        app.load_cases
+            .push(super::super::super::loads::LoadCase::new(2));
+        app.active_load = 2;
+        app.begin(Kind::LoadPoint);
+        app.sketch_click([2500., 2500.], false);
+        app.cancel();
+        app.active_load = 1;
+        app.result_by_combinations = false;
+        // Tree selection makes case 2 visible even while case 1 is active.
+        app.tree_load_selection.insert(8);
+        app.contours[0].placement.movement_locked = true;
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        let design = app.stiffnesses.designs.keys().next_back().unwrap() + 1;
+        app.stiffnesses.designs.insert(
+            design,
+            Design {
+                name: "Индивидуальное конструирование стены".into(),
+                bar: false,
+                settings: crate::plan_trace::reinforcement::Settings {
+                    minimum_percent: 0.3,
+                    ..Default::default()
+                },
+            },
+        );
+        app.stiffnesses.contour_designs.insert(4, design);
+        assert_eq!(app.contours.len(), 8);
+        let originals = app.contours.clone();
+        let building = app.building.clone();
+        let assignments = app.stiffnesses.assignments.clone();
+        let material_assignments = app.stiffnesses.contour_materials.clone();
+        let design_assignments = app.stiffnesses.contour_designs.clone();
+        let history = app.history.len();
+        let ids = [1, 4, 5, 7, 8];
+        let floors = BTreeSet::from([1, 2, 3]);
+        app.select_ids(ids, egui::Modifiers::NONE);
+        assert_eq!(app.replicate_contours_to_floors(&ids, &floors).unwrap(), 16);
+        assert_eq!(app.history.len(), history + 1);
+        assert_eq!(app.selection_ids, BTreeSet::from(ids));
+        let mut linked_originals = originals.clone();
+        for c in &mut linked_originals {
+            c.placement.floor_group = Some(c.id);
+        }
+        assert_eq!(&app.contours[..8], linked_originals.as_slice());
+        assert_eq!(app.building.active, 1);
+        for floor in [2, 3] {
+            let copy = |kind| {
+                app.contours
+                    .iter()
+                    .find(|c| c.kind == kind && app.building.owner(c.id) == floor)
+                    .unwrap()
+            };
+            let slab = copy(Kind::Slab);
+            assert!(slab.placement.movement_locked);
+            assert_eq!(copy(Kind::Hole).parent, Some(slab.id));
+            assert_eq!(copy(Kind::MeshRegion).parent, Some(slab.id));
+            assert_eq!(
+                copy(Kind::RigidLink).placement.rigid_link_targets,
+                Some([copy(Kind::Column).id, copy(Kind::Support).id])
+            );
+            let delta = app.building.floor(floor).elevation_mm;
+            assert_eq!(
+                copy(Kind::Beam).placement.beam_z_mm,
+                Some(vec![200. + delta, 1600. + delta])
+            );
+            assert_eq!(copy(Kind::Beam).mesh_size_mm, 200.);
+            assert_eq!(copy(Kind::LoadPoint).load.as_ref().unwrap().case_id, 2);
+            for original in &originals {
+                let copied = copy(original.kind);
+                assert_eq!(copied.points, original.points);
+                if let Some(section) = assignments.get(&original.id) {
+                    assert_eq!(app.stiffnesses.assignments[&copied.id], *section);
+                    assert_eq!(
+                        app.stiffnesses.material_id(copied.id),
+                        app.stiffnesses.material_id(original.id)
+                    );
+                }
+            }
+            assert_eq!(
+                app.stiffnesses.design_id(copy(Kind::Support).id),
+                Some(design)
+            );
+        }
+        let after = app.contours.clone();
+        let next_id = app.next_id;
+        assert_eq!(app.replicate_contours_to_floors(&ids, &floors).unwrap(), 0);
+        assert_eq!(app.contours, after);
+        assert_eq!(app.next_id, next_id);
+        assert_eq!(app.history.len(), history + 1);
+        app.undo();
+        assert_eq!(app.contours, originals);
+        assert_eq!(app.building, building);
+        assert_eq!(app.stiffnesses.assignments, assignments);
+        assert_eq!(app.stiffnesses.contour_materials, material_assignments);
+        assert_eq!(app.stiffnesses.contour_designs, design_assignments);
+        assert_eq!(app.history.len(), history);
+    }
+
+    #[test]
+    fn floor_replication_validates_all_destinations_before_insertion_and_respects_locks() {
+        let mut app = sample();
+        app.cancel();
+        app.building.enabled = true;
+        for id in [2, 3] {
+            app.building.floors.push(building::Floor {
+                id,
+                name: format!("Этаж {id}"),
+                elevation_mm: (id - 1) as f64 * 3000.,
+                height_mm: 3000.,
+            });
+        }
+        let mut destination = app.contours[0].clone();
+        destination.id = 5;
+        app.contours.push(destination);
+        app.building.contour_floors.insert(5, 2);
+        app.next_id = 6;
+        app.sync_stiffness_sources();
+        let before = serde_json::to_vec(&app.project_snapshot()).unwrap();
+        let history = app.history.len();
+        // Floor 2 can receive the hole; floor 3 has no slab. Neither is changed.
+        assert!(app
+            .replicate_contours_to_floors(&[2], &BTreeSet::from([2, 3]))
+            .is_err());
+        assert_eq!(serde_json::to_vec(&app.project_snapshot()).unwrap(), before);
+        assert_eq!(app.history.len(), history);
+        assert_eq!(app.next_id, 6);
+        app.input_locked = true;
+        assert!(app
+            .replicate_contours_to_floors(&[1], &BTreeSet::from([2]))
+            .is_err());
+        app.input_locked = false;
+        app.selection_filter[0] = false;
+        assert!(app
+            .replicate_contours_to_floors(&[1], &BTreeSet::from([2]))
+            .is_err());
+        app.selection_filter[0] = true;
+        app.set_kind_lock(Kind::Slab, true);
+        assert!(app
+            .replicate_contours_to_floors(&[1], &BTreeSet::from([2]))
+            .is_err());
+        assert_eq!(app.contours.len(), 5);
+        assert_eq!(app.history.len(), history);
     }
     #[test]
     fn normal_paste_to_other_floor_keeps_exact_xy_and_same_floor_still_places() {

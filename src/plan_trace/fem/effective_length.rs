@@ -14,138 +14,27 @@ pub(crate) struct Length {
     pub diagnostic: Option<String>,
 }
 
-struct Probe {
-    id: u64,
-    axis: &'static str,
-    length: f64,
-    bottom: f64,
-    ei: f64,
-    rows: [BTreeMap<usize, f64>; 4],
-}
-
 pub(super) fn compute(
     scene: &Scene,
     all: &[Contour],
     building: bool,
-    settings: &Settings,
-    rotations: &[[Row; 3]],
+    beams: &[BeamCell],
+    direct_k: Option<&Mat<f64>>,
     projection: &[Row],
     map: &[usize],
     scale: &[f64],
     free: usize,
     solve: impl Fn(&Mat<f64>) -> Mat<f64>,
 ) -> Result<Vec<Length>, String> {
-    let mut probes = Vec::new();
-    let mut add = |id, axis, edges: [Vec<usize>; 2], direction: [f64; 3], ei| {
-        let bottom = scene.xyz[edges[0][0]][2] / 1000.;
-        let length = scene.xyz[edges[1][0]][2] / 1000. - bottom;
-        if length <= 0. {
-            return;
-        }
-        let turn = [-direction[1], direction[0], 0.];
-        let rows = std::array::from_fn(|j| {
-            let edge = &edges[j / 2];
-            let mut row = BTreeMap::new();
-            for &node in edge {
-                for a in 0..3 {
-                    let terms = if j % 2 == 0 {
-                        vec![(3 * node + a, direction[a])]
-                    } else {
-                        rotations[node][a]
-                            .iter()
-                            .map(|&(d, w)| (d, w * turn[a] * length))
-                            .collect()
-                    };
-                    for (d, w) in terms {
-                        for &(p, u) in &projection[d] {
-                            *row.entry(map[p]).or_insert(0.) +=
-                                w * u * scale[p] / edge.len() as f64;
-                        }
-                    }
-                }
-            }
-            row
-        });
-        probes.push(Probe {
-            id,
-            axis,
-            length,
-            bottom,
-            ei,
-            rows,
-        });
-    };
-    for beam in scene.beams.iter().filter(|b| {
-        settings.columns.contains_key(&b.id)
-            && all
-                .iter()
-                .any(|c| c.id == b.id && c.kind == Kind::Column && c.calculate_effective_length)
-    }) {
-        let mut nodes = beam.nodes;
-        nodes.sort_by(|&a, &b| scene.xyz[a][2].total_cmp(&scene.xyz[b][2]));
-        let kernel = super::super::beam::Element::spatial(
-            scene.xyz[beam.nodes[0]],
-            scene.xyz[beam.nodes[1]],
-            beam.section.clone(),
-        )?;
-        let [_, y, z] = kernel.basis;
-        let (sin, cos) = beam.roll_angle_rad.sin_cos();
-        let y_rot = std::array::from_fn(|i| cos * y[i] + sin * z[i]);
-        let z_rot = std::array::from_fn(|i| -sin * y[i] + cos * z[i]);
-        let b = beam.section.width_mm / 1000.;
-        let h = beam.section.material.thickness_mm / 1000.;
-        let e = beam.section.material.e_mpa * 1000.;
-        add(
-            beam.id,
-            "z",
-            nodes.map(|n| vec![n]),
-            y_rot,
-            e * h * b.powi(3) / 12.,
-        );
-        add(
-            beam.id,
-            "y",
-            nodes.map(|n| vec![n]),
-            z_rot,
-            e * b * h.powi(3) / 12.,
-        );
-    }
     let mut out = wall_lengths(
         scene, all, building, projection, map, scale, free, &solve, false,
     )?;
-    for batch in probes.chunks(8) {
-        super::super::progress::check_cancel()?;
-        let mut rhs = Mat::zeros(free, batch.len() * 4);
-        for (i, p) in batch.iter().enumerate() {
-            for (j, row) in p.rows.iter().enumerate() {
-                for (&d, &w) in row {
-                    rhs[(d, 4 * i + j)] = w;
-                }
-            }
-        }
-        let x = solve(&rhs);
-        for (i, p) in batch.iter().enumerate() {
-            let c = Mat::from_fn(4, 4, |a, b| {
-                p.rows[a]
-                    .iter()
-                    .map(|(&d, &w)| w * x[(d, 4 * i + b)])
-                    .sum::<f64>()
-                    * p.ei
-                    / p.length.powi(3)
-            });
-            let value = critical(&c);
-            out.push(Length {
-                id: p.id,
-                segment: None,
-                axis: p.axis.into(),
-                length_m: p.length,
-                bottom_m: p.bottom,
-                effective_m: value.map(|v| std::f64::consts::PI * p.length / v.sqrt()),
-                critical_kn: value.map(|v| v * p.ei / p.length.powi(2)),
-                diagnostic: None,
-            });
-        }
-    }
+    // Remove the complete source column from its condensed surroundings, then
+    // load one principal bending plane at a time. Other elastic components
+    // remain available through condensation; mesh stations are not supports.
+    out.extend(super::effective_length_columns::compute_planar(
+        scene, beams, all, projection, map, scale, free, direct_k, solve,
+    )?);
     Ok(out)
 }
 
@@ -804,6 +693,7 @@ fn spatial_wall_panel_resolves_pure_and_mixed_forms() {
     let a = [10_000., -20_000.];
     let b = [a[0] + 3000. * along[0], a[1] + 3000. * along[1]];
     let wall = Contour {
+        auxiliary_style: None,
         id: 1,
         kind: Kind::Support,
         points: vec![a, b],
@@ -908,9 +798,11 @@ fn spatial_wall_panel_resolves_pure_and_mixed_forms() {
     assert!(fixed.diagnostic.unwrap().contains("Нет свободных"));
 }
 
-// Boundary compliance includes the member. Hermite extension uses that elastic
-// energy once, then adds only fixed-end interior bending modes.
-fn critical(c: &Mat<f64>) -> Option<f64> {
+// Boundary compliance includes the member. Its exact static extension uses
+// that elastic energy once, then adds only fixed-end interior bending modes.
+// phi = 12 EI / (kappa GA L^2), or zero for Euler--Bernoulli kinematics.
+#[cfg(test)]
+fn critical(c: &Mat<f64>, phi: f64) -> Option<f64> {
     let eigen = c.self_adjoint_eigen(Side::Lower).ok()?;
     const N: usize = 12;
     let mut basis = Vec::new();
@@ -924,15 +816,15 @@ fn critical(c: &Mat<f64>) -> Option<f64> {
             (0..=N)
                 .flat_map(|i| {
                     let t = i as f64 / N as f64;
-                    let w = (1. - 3. * t * t + 2. * t * t * t) * q(0)
-                        + (t - 2. * t * t + t * t * t) * q(1)
-                        + (3. * t * t - 2. * t * t * t) * q(2)
-                        + (-t * t + t * t * t) * q(3);
-                    let slope = (-6. * t + 6. * t * t) * q(0)
-                        + (1. - 4. * t + 3. * t * t) * q(1)
-                        + (6. * t - 6. * t * t) * q(2)
-                        + (-2. * t + 3. * t * t) * q(3);
-                    [w, slope]
+                    let f = (3. * t * t - 2. * t * t * t + phi * t) / (1. + phi);
+                    let w = (1. - f) * q(0)
+                        + (t - 0.5 * t * t - 0.5 * f) * q(1)
+                        + f * q(2)
+                        + (0.5 * t * t - 0.5 * f) * q(3);
+                    let rotation = (1. - t) * q(1)
+                        + t * q(3)
+                        + 6. * t * (1. - t) / (1. + phi) * (q(2) - q(0) - 0.5 * (q(1) + q(3)));
+                    [w, rotation]
                 })
                 .collect::<Vec<_>>(),
         );
@@ -944,18 +836,35 @@ fn critical(c: &Mat<f64>) -> Option<f64> {
         basis.push(v);
     }
     let h = 1. / N as f64;
+    let local_phi = phi / (h * h);
     let k = [
         [12., 6. * h, -12., 6. * h],
-        [6. * h, 4. * h * h, -6. * h, 2. * h * h],
+        [
+            6. * h,
+            (4. + local_phi) * h * h,
+            -6. * h,
+            (2. - local_phi) * h * h,
+        ],
         [-12., -6. * h, 12., -6. * h],
-        [6. * h, 2. * h * h, -6. * h, 4. * h * h],
+        [
+            6. * h,
+            (2. - local_phi) * h * h,
+            -6. * h,
+            (4. + local_phi) * h * h,
+        ],
     ];
-    let g = [
-        [36., 3. * h, -36., 3. * h],
-        [3. * h, 4. * h * h, -3. * h, -h * h],
-        [-36., -3. * h, 36., -3. * h],
-        [3. * h, -h * h, -3. * h, 4. * h * h],
-    ];
+    let mut g = [[0.; 4]; 4];
+    let gauss = (3_f64 / 5.).sqrt();
+    for (xi, weight) in [(-gauss, 5. / 9.), (0., 8. / 9.), (gauss, 5. / 9.)] {
+        let t = (1. + xi) * 0.5;
+        let f = (6. * t * (1. - t) + local_phi) / (1. + local_phi);
+        let gradient = [-f / h, 1. - t - 0.5 * f, f / h, t - 0.5 * f];
+        for i in 0..4 {
+            for j in 0..4 {
+                g[i][j] += h * weight * 0.5 * gradient[i] * gradient[j];
+            }
+        }
+    }
     let energy = |a: usize, b: usize, m: [[f64; 4]; 4]| {
         let mut sum = 0.;
         for i in 0..N {
@@ -976,10 +885,10 @@ fn critical(c: &Mat<f64>) -> Option<f64> {
                 0.
             }
         } else {
-            energy(a, b, k) / h.powi(3)
+            energy(a, b, k) / (h.powi(3) * (1. + local_phi))
         }
     });
-    let g = Mat::from_fn(size, size, |a, b| energy(a, b, g) / (30. * h));
+    let g = Mat::from_fn(size, size, |a, b| energy(a, b, g));
     let factor = k.llt(Side::Lower).ok()?;
     let l = factor.L();
     let mut reduced = g;
@@ -1005,10 +914,41 @@ fn critical_load_matches_euler_for_fixed_and_hinged_ends() {
     for (restraints, compliance, expected) in
         [("fixed", fixed, 4. * euler), ("hinged", hinged, euler)]
     {
-        let load = critical(&compliance).unwrap();
+        let load = critical(&compliance, 0.).unwrap();
         assert!(
             (load / expected - 1.).abs() < 1e-3,
             "{restraints}: {load} vs {expected}"
         );
+    }
+}
+
+#[test]
+fn critical_load_matches_timoshenko_for_thick_hinged_member() {
+    use super::super::beam::{Element, Section, Theory};
+    let section = Section {
+        width_mm: 500.,
+        material: Material {
+            thickness_mm: 700.,
+            ..Material::default()
+        },
+    };
+    for theory in Theory::ALL {
+        let kernel =
+            Element::new_with_theory([0., 0.], [2000., 0.], section.clone(), theory).unwrap();
+        for axis in [1, 2] {
+            let phi = kernel.phi(axis);
+            let mut compliance = Mat::zeros(4, 4);
+            compliance[(1, 1)] = (4. + phi) / 12.;
+            compliance[(3, 3)] = (4. + phi) / 12.;
+            compliance[(1, 3)] = -(2. - phi) / 12.;
+            compliance[(3, 1)] = -(2. - phi) / 12.;
+            let euler = std::f64::consts::PI.powi(2);
+            let expected = euler / (1. + euler * phi / 12.);
+            let actual = critical(&compliance, phi).unwrap();
+            assert!(
+                (actual / expected - 1.).abs() < 0.002,
+                "{theory:?}, axis={axis}: {actual} vs {expected}",
+            );
+        }
     }
 }

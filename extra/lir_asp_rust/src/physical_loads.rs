@@ -77,6 +77,28 @@ pub fn nodal_record(bytes: &[u8], offset: usize) -> Result<(Record, usize)> {
 mod tests {
     use super::*;
     #[test]
+    fn binary_nodal_forces_and_xyz_couples_reach_the_physical_report() {
+        let mut report = Report::default();
+        for code in 101u16..=106 {
+            let mut bytes = vec![];
+            bytes.extend(code.to_le_bytes());
+            bytes.extend(9u16.to_le_bytes());
+            bytes.extend((-2.5f32).to_le_bytes());
+            bytes.extend(0u16.to_le_bytes());
+            let (record, end) = nodal_record(&bytes, 0).unwrap();
+            assert_eq!(end, 10);
+            record_into(&mut report, TargetKind::Node, 7, &record);
+        }
+        assert_eq!(report.records.len(), 6);
+        assert!(report.unsupported_counts.is_empty());
+        for (i, target) in report.records.iter().enumerate() {
+            assert_eq!(target.target_id, 7);
+            assert_eq!(target.record.code, 101 + i as u16);
+            assert_eq!(target.record.case_id, 9);
+            assert_eq!(target.record.payload, [-2.5]);
+        }
+    }
+    #[test]
     fn preserves_payload_and_does_not_apply_auxiliary_factor() {
         let mut b = vec![];
         for v in [2u16, 163, 1, 15001] {
@@ -204,8 +226,8 @@ fn record_into(report: &mut Report, target_kind: TargetKind, target_id: u32, rec
             name: format!("Загружение {}", record.case_id),
         });
     }
-    if (target_kind == TargetKind::Element && matches!(record.code, 63 | 163))
-        || (target_kind == TargetKind::Node && record.code == 103)
+    if (target_kind == TargetKind::Element && matches!(record.code, 61..=63 | 161..=163))
+        || (target_kind == TargetKind::Node && matches!(record.code, 101..=106))
     {
         report.records.push(TargetRecord {
             target_kind,

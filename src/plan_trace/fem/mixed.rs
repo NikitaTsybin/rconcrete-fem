@@ -1,17 +1,16 @@
-//! Mixed Reissner–Mindlin MITC3 triangles and twelve-DOF MITC4 quadrilaterals.
+//! Mixed triangular and twelve-DOF quadrilateral plates.
 //! Triangles belonging to a quadrilateral are display/search tessellation only:
 //! they NEVER contribute stiffness, load quadrature, or extra DOFs.
-use super::mitc4::Quad4;
 use super::*;
 
 enum Physical<'a> {
     Tri {
         cell: &'a Cell,
-        element: super::mitc3::Tri3,
+        element: Option<super::mitc3::Tri3>,
         display: usize,
     },
     Quad {
-        element: Quad4,
+        element: QuadKernel,
         material: Material,
         nodes: [usize; 4],
         display: [usize; 2],
@@ -89,6 +88,7 @@ mod tests {
         };
         let outline = vec![[0., 0.], [2000., 0.], [2000., 2000.], [0., 2000.]];
         let slab = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -108,6 +108,7 @@ mod tests {
             refinement: None,
         };
         let support = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -121,6 +122,7 @@ mod tests {
             ..slab.clone()
         };
         let load = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -151,6 +153,50 @@ mod tests {
             vec![slab, support, load],
             BTreeMap::from([(1, Material::default())]),
         )
+    }
+
+    #[test]
+    fn lira_point_force_at_a_mesh_vertex_uses_one_node() {
+        let (mut mesh, mut all, materials) = fixture(false);
+        mesh.nodes[4].xy = [930.5, 1046.25];
+        let node_xy = mesh.nodes[4].xy;
+        all[2].kind = Kind::LoadPoint;
+        all[2].load.as_mut().unwrap().closed = false;
+        all[2].load.as_mut().unwrap().mesh_constraint = true;
+        for with_quads in [true, false] {
+            if !with_quads {
+                mesh.quads.clear();
+            }
+            for offset_mm in [0., 1e-6, 10.] {
+                all[2].points = vec![[node_xy[0] + offset_mm, node_xy[1]]];
+                let (scene, forces) = super::lira_model(
+                    &mesh,
+                    &all,
+                    &materials,
+                    &[LoadCase::new(1)],
+                    10.,
+                    1000.,
+                    &Default::default(),
+                )
+                .unwrap();
+                let active: Vec<_> = forces[0]
+                    .nodal
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| **value != 0.)
+                    .collect();
+                if offset_mm <= 1e-6 {
+                    assert_eq!(active.len(), 1);
+                    assert_eq!(scene.xyz[active[0].0][..2], node_xy);
+                    assert_eq!(*active[0].1, 10.);
+                } else {
+                    assert!(active.len() > 1);
+                    assert!(
+                        (active.iter().map(|(_, value)| **value).sum::<f64>() - 10.).abs() < 1e-10
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -227,7 +273,7 @@ mod tests {
             &cases,
             10.,
             1000.,
-            ElementType::Dkt,
+            ElementType::Mindlin,
             &settings,
         )
         .unwrap();
@@ -285,6 +331,12 @@ mod tests {
     }
     #[test]
     fn genuine_quads_are_independent_of_display_diagonals_for_all_load_types() {
+        for kind in [ElementType::Mindlin, ElementType::Kirchhoff] {
+            check_quad_display_diagonals(kind);
+        }
+    }
+
+    fn check_quad_display_diagonals(element_type: ElementType) {
         let (a, mut all, materials) = fixture(false);
         let (b, _, _) = fixture(true);
         let cases = [LoadCase::new(1)];
@@ -296,10 +348,10 @@ mod tests {
                 _ => vec![[200., 100.], [200., 900.]],
             };
             all[2].load.as_mut().unwrap().closed = kind == Kind::LoadArea;
-            let x = solve_load_cases(&a, &all, &materials, &cases, 10., 1000., ElementType::Dkt)
-                .unwrap();
-            let y = solve_load_cases(&b, &all, &materials, &cases, 10., 1000., ElementType::Dkt)
-                .unwrap();
+            let x =
+                solve_load_cases(&a, &all, &materials, &cases, 10., 1000., element_type).unwrap();
+            let y =
+                solve_load_cases(&b, &all, &materials, &cases, 10., 1000., element_type).unwrap();
             let x = &x.cases[0];
             let y = &y.cases[0];
             let force = match kind {
@@ -359,7 +411,7 @@ mod tests {
                 materials: BTreeMap::from([(2, Material::default())]),
                 ..Default::default()
             };
-            for kind in [ElementType::Dkt] {
+            for kind in [ElementType::Mindlin, ElementType::Kirchhoff] {
                 let result = super::super::solve_with_support_height(
                     &mesh, &all, &materials, &cases, 10., 1000., kind, &settings,
                 )
@@ -423,7 +475,7 @@ mod tests {
                 &cases,
                 10.,
                 1000.,
-                ElementType::Dkt,
+                ElementType::Mindlin,
                 &settings,
             )
             .unwrap();
@@ -483,7 +535,11 @@ impl Physical<'_> {
     fn stiffness(&self) -> Vec<Vec<f64>> {
         match self {
             Self::Tri { cell, element, .. } => element
-                .stiffness(cell.material)
+                .as_ref()
+                .map_or_else(
+                    || cell.triangle.stiffness(cell.material),
+                    |e| e.stiffness(cell.material),
+                )
                 .into_iter()
                 .map(|r| r.to_vec())
                 .collect(),
@@ -494,6 +550,12 @@ impl Physical<'_> {
                 .into_iter()
                 .map(|r| r.to_vec())
                 .collect(),
+        }
+    }
+    fn vertices(&self) -> &[Point] {
+        match self {
+            Self::Tri { cell, .. } => &cell.triangle.xy,
+            Self::Quad { element, .. } => &element.xy,
         }
     }
     fn point_weights(&self, p: Point) -> Option<Vec<f64>> {
@@ -525,11 +587,19 @@ impl Physical<'_> {
         let d = self.dofs();
         let p = p.map(|v| v / 1000.);
         match self {
-            Self::Tri { cell, element, .. } => Some(element.recover_at(
-                cell.material,
-                std::array::from_fn(|i| q[d[i]]),
-                cell.triangle.barycentric(p),
-            )),
+            Self::Tri { cell, element, .. } => {
+                let nodal = std::array::from_fn(|i| q[d[i]]);
+                let l = cell.triangle.barycentric(p);
+                Some(element.as_ref().map_or_else(
+                    || {
+                        (
+                            cell.triangle.moments_at(cell.material, nodal, l),
+                            cell.triangle.shears(cell.material, nodal),
+                        )
+                    },
+                    |e| e.recover_at(cell.material, nodal, l),
+                ))
+            }
             Self::Quad {
                 element, material, ..
             } => Some(element.recover(
@@ -543,7 +613,16 @@ impl Physical<'_> {
         let d = self.dofs();
         match self {
             Self::Tri { cell, element, .. } => {
-                element.recover(cell.material, std::array::from_fn(|i| q[d[i]]))
+                let nodal = std::array::from_fn(|i| q[d[i]]);
+                element.as_ref().map_or_else(
+                    || {
+                        (
+                            cell.triangle.moments(cell.material, nodal),
+                            cell.triangle.shears(cell.material, nodal),
+                        )
+                    },
+                    |e| e.recover(cell.material, nodal),
+                )
             }
             Self::Quad {
                 element, material, ..
@@ -555,6 +634,7 @@ fn physical_cells<'a>(
     mesh: &Mesh,
     cells: &'a [Cell],
     g: f64,
+    kind: ElementType,
 ) -> Result<(Vec<Physical<'a>>, Vec<usize>), String> {
     let ids = mesh
         .elements
@@ -588,7 +668,7 @@ fn physical_cells<'a>(
             return Err(format!("MITC4 {} пересекает границу материалов", quad.id));
         }
         let xy = quad.nodes.map(|n| mesh.nodes[n].xy.map(|v| v / 1000.));
-        let element = Quad4::new(xy).map_err(|e| {
+        let element = QuadKernel::new(xy, kind).map_err(|e| {
             format!(
                 "{e}. КЭ {}, узлы {:?}",
                 quad.id,
@@ -616,7 +696,9 @@ fn physical_cells<'a>(
             owner[i] = physical.len();
             physical.push(Physical::Tri {
                 cell,
-                element: super::mitc3::Tri3::new(cell.triangle.xy)?,
+                element: (kind != ElementType::Kirchhoff)
+                    .then(|| super::mitc3::Tri3::new(cell.triangle.xy))
+                    .transpose()?,
                 display: i,
             });
         }
@@ -638,6 +720,30 @@ fn point(
     value: f64,
     f: &mut [f64],
 ) -> Result<(), String> {
+    let tolerance = crate::plan_trace::building_mesh::WELD_TOLERANCE_MM / 1000.;
+    let bounds = [
+        p[0] - tolerance,
+        p[1] - tolerance,
+        p[0] + tolerance,
+        p[1] + tolerance,
+    ];
+    let matched = candidates(index, owner, bounds)
+        .into_iter()
+        .flat_map(|i| {
+            let cell = &cells[i];
+            cell.vertices()
+                .iter()
+                .zip(cell.nodes())
+                .map(move |(q, &node)| (i, node, (p[0] - q[0]).hypot(p[1] - q[1])))
+        })
+        .filter(|&(_, _, distance)| distance <= tolerance)
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    if let Some((i, node, _)) = matched {
+        super::cut_forces::active(i);
+        f[3 * node] += value;
+        super::cut_forces::load(3 * node, value);
+        return Ok(());
+    }
     point_optional(cells, index, owner, p, value, f).ok_or_else(|| {
         format!(
             "Нагрузка вне плиты / в отверстии: X={:.1}, Y={:.1} мм",
@@ -678,7 +784,7 @@ fn loads(
     all: &[Contour],
     case: u64,
     g: f64,
-    step: f64,
+    _step: f64,
     n: usize,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let mut f = vec![0.; n];
@@ -744,26 +850,21 @@ fn loads(
                     },
                 );
                 for [a, b] in segments {
-                    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-                    let count = (length / step).ceil().max(1.) as usize;
-                    if count > 1_000_000 {
-                        return Err(format!("Линейная нагрузка {}: длина сегмента {:.3} м, шаг {:.6} м, требуется {count} точек (лимит 1000000). Проверьте координаты и единицы",load.id,length,step));
-                    }
-                    for k in 0..count {
-                        if k % 4096 == 0 {
-                            crate::plan_trace::fem::progress::check_cancel()?;
-                        }
-                        let t = (k as f64 + 0.5) / count as f64;
-                        let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-                        let _ = point_optional(
-                            cells,
-                            index,
-                            owner,
-                            p,
-                            value * length / count as f64,
-                            &mut f,
-                        );
-                    }
+                    let polygons = candidates(index, owner, super::line_quadrature::bounds(a, b))
+                        .into_iter()
+                        .map(|i| {
+                            cells[i]
+                                .polygon()
+                                .exterior()
+                                .0
+                                .iter()
+                                .map(|p| [p.x, p.y])
+                                .collect::<Vec<_>>()
+                        });
+                    super::line_quadrature::integrate(a, b, polygons, |p, ds| {
+                        let _ = point_optional(cells, index, owner, p, value * ds, &mut f);
+                        Ok(())
+                    })?;
                 }
             }
             _ => {}
@@ -779,8 +880,10 @@ pub(super) fn solve(
     self_weight: &BTreeSet<u64>,
     g: f64,
     size: f64,
+    kind: ElementType,
 ) -> Result<Results, String> {
-    let (cells, owner) = physical_cells(mesh, geometry, g)?;
+    let (cells, owner) = physical_cells(mesh, geometry, g, kind)?;
+    let kirchhoff = kind == ElementType::Kirchhoff;
     let ndof = mesh.nodes.len() * 3;
     let fixed = mesh
         .support_boundary
@@ -934,7 +1037,10 @@ pub(super) fn solve(
                 let (m, s) = cell.recover(&q);
                 if cuts.enabled() {
                     cuts.field(m, s);
-                    cuts.direct_fields(|p| cell.recover_at(&q, p), false);
+                    cuts.direct_fields(|p| cell.recover_at(&q, p), kirchhoff);
+                    if kirchhoff {
+                        cuts.kirchhoff();
+                    }
                 }
                 for &i in cell.display() {
                     moments[i] = m;
@@ -985,6 +1091,7 @@ pub(super) fn solve(
                 rotations_rad: q.chunks_exact(3).map(|v| [-v[2], v[1], 0.]).collect(),
                 moments,
                 shears,
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2,
                 foundation_pressure_kn_m2: foundation::pressures(&springs, &q, mesh.elements.len()),
                 applied_kn,
@@ -1017,7 +1124,7 @@ pub(super) fn source_area_projection_cases(
     size: f64,
     mut consume: impl FnMut(&super::super::loads::LoadCase, Vec<f64>),
 ) -> Result<(), String> {
-    let (cells, owner) = physical_cells(mesh, geometry, g)?;
+    let (cells, owner) = physical_cells(mesh, geometry, g, ElementType::Mindlin)?;
     let index = Index::new(geometry, size / 1000.);
     for case in cases {
         let mut pressure = vec![None; cells.len()];
@@ -1079,7 +1186,7 @@ pub(super) fn export_loads(
     size: f64,
     scene: &super::shell::Scene,
 ) -> Result<Vec<super::super::lira_export::CaseLoads>, String> {
-    let (cells, owner) = physical_cells(mesh, geometry, g)?;
+    let (cells, owner) = physical_cells(mesh, geometry, g, ElementType::Mindlin)?;
     let index = Index::new(geometry, size / 1000.);
     let step = super::line_load_step_m(all, size);
     let area_only = all
@@ -1123,6 +1230,8 @@ pub(super) fn export_loads(
             }
         }
         out.push(super::super::lira_export::CaseLoads {
+            nodal_moments: vec![],
+            components: vec![],
             nodal: (0..mesh.nodes.len()).map(|i| f[3 * i]).collect(),
             surface: pressure,
             beam: beam_loads

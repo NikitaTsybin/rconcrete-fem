@@ -25,8 +25,15 @@ pub(super) struct State {
     undo: BTreeMap<usize, Snapshot>,
     last_edit: Option<(egui::Id, usize)>,
     indices: BTreeMap<u64, usize>,
+    floor_copies: Option<FloorCopies>,
+}
+struct FloorCopies {
+    ids: Vec<u64>,
+    floors: std::collections::BTreeSet<u64>,
+    error: Option<String>,
 }
 struct Snapshot {
+    generator: Option<(generator::Data, crate::plan_trace::stiffness::Library)>,
     building: building::Building,
     assignments: BTreeMap<u64, u64>,
     materials: BTreeMap<u64, u64>,
@@ -35,6 +42,7 @@ struct Snapshot {
     contour_removal: bool,
     underlay_names: BTreeMap<u64, String>,
     underlay_transforms: BTreeMap<u64, Transform>,
+    underlay_transparency: BTreeMap<u64, f32>,
 }
 #[derive(Clone, Copy)]
 pub(super) enum UnderlayProperty {
@@ -59,6 +67,8 @@ impl UnderlayProperty {
     }
 }
 pub(super) enum Change {
+    AuxiliaryColor([u8; 3]),
+    AuxiliaryWidth(f32),
     LoadDirection(crate::plan_trace::loads::Direction),
     RestraintDof(u8, bool),
     Name(String),
@@ -67,6 +77,10 @@ pub(super) enum Change {
     Material(u64),
     Design(u64),
     MeshSize(f64),
+    ColumnSubdivide(bool),
+    WallRigidZones(bool),
+    WallOpeningBottom(f64),
+    WallOpeningHeight(f64),
     EffectiveLength(bool),
     Anchor(usize, LevelAnchor),
     BeamLevel(Option<LevelAnchor>),
@@ -81,6 +95,7 @@ pub(super) enum Change {
     CutOtherSlabs(bool),
     MovementLock(bool),
     UnderlayTransform(UnderlayProperty, f64),
+    UnderlayTransparency(f32),
 }
 fn common<T: PartialEq + Clone>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let value = values.next()?;
@@ -118,6 +133,7 @@ fn path_length(points: &[Point], closed: bool) -> f64 {
 impl App {
     fn property_snapshot(&self, keep_mesh: bool) -> Snapshot {
         Snapshot {
+            generator: None,
             building: self.building.clone(),
             assignments: self.stiffnesses.assignments.clone(),
             materials: self.stiffnesses.contour_materials.clone(),
@@ -130,10 +146,19 @@ impl App {
                 .map(|u| (u.id, u.name.clone()))
                 .collect(),
             underlay_transforms: BTreeMap::new(),
+            underlay_transparency: BTreeMap::new(),
         }
+    }
+    pub(super) fn push_contour_metadata_undo(&mut self) {
+        self.push_property_snapshot(self.property_snapshot(true));
     }
     pub(super) fn push_contour_property_undo(&mut self) {
         let snapshot = self.property_snapshot(false);
+        self.push_property_snapshot(snapshot);
+    }
+    pub(super) fn push_generator_undo(&mut self) {
+        let mut snapshot = self.property_snapshot(false);
+        snapshot.generator = Some((self.generator.data.clone(), self.stiffnesses.clone()));
         self.push_property_snapshot(snapshot);
     }
     pub(super) fn push_contour_removal_undo(&mut self, affects_mesh: bool) {
@@ -387,7 +412,7 @@ impl App {
         let Some(snapshot) = self.properties.undo.get(&index) else {
             return false;
         };
-        if !snapshot.underlay_transforms.is_empty() {
+        if !snapshot.underlay_transforms.is_empty() || !snapshot.underlay_transparency.is_empty() {
             return self.input_locked || self.underlays_locked;
         }
         self.input_locked
@@ -430,7 +455,10 @@ impl App {
     }
     fn property_floor(&self, item: Item) -> Option<u64> {
         match item {
-            Item::Contour(id) => Some(self.building.owner(id)),
+            Item::Contour(id) => self
+                .property_contour(id)
+                .filter(|c| c.kind != Kind::Axis)
+                .map(|_| self.building.owner(id)),
             Item::Underlay(id) => Some(
                 self.building
                     .underlay_floors
@@ -498,10 +526,28 @@ impl App {
         }
         if matches!(
             change,
+            Change::AuxiliaryColor(_) | Change::AuxiliaryWidth(_)
+        ) {
+            if items.iter().any(|item| {
+                !matches!(item, Item::Contour(id)
+                if self.property_contour(*id).is_some_and(|c| c.kind.is_annotation()))
+            }) {
+                return;
+            }
+            if let Change::AuxiliaryWidth(width) = change {
+                if !width.is_finite() || !(0.1..=20.).contains(&width) {
+                    return;
+                }
+            }
+        }
+        if matches!(
+            change,
             Change::Floor(_)
                 | Change::Anchor(..)
                 | Change::BeamLevel(_)
                 | Change::Offset(..)
+                | Change::WallOpeningBottom(_)
+                | Change::WallOpeningHeight(_)
                 | Change::SlabRigidZ(_)
                 | Change::RigidOffset(..)
         ) {
@@ -523,6 +569,83 @@ impl App {
             self.apply_underlay_property(items, property, value, widget);
             return;
         }
+        if let Change::UnderlayTransparency(value) = change {
+            if !value.is_finite() || !(0. ..=1.).contains(&value) {
+                return;
+            }
+            let mut changes = Vec::new();
+            for item in items {
+                let Item::Underlay(id) = *item else {
+                    return;
+                };
+                let Some(index) = self.underlays.iter().position(|u| {
+                    u.id == id && matches!(u.data, crate::plan_trace::underlay::Data::Pdf { .. })
+                }) else {
+                    return;
+                };
+                if self.underlays[index].transparency != value {
+                    changes.push((index, id, self.underlays[index].transparency));
+                }
+            }
+            if changes.is_empty() {
+                return;
+            }
+            let history = self.remember_property_edit(widget, true);
+            let snapshot = self.properties.undo.get_mut(&history).unwrap();
+            for (index, id, before) in changes {
+                snapshot.underlay_transparency.entry(id).or_insert(before);
+                self.underlays[index].transparency = value;
+            }
+            self.invalidate_scene_buffers();
+            return;
+        }
+        if let Change::WallOpeningBottom(value) | Change::WallOpeningHeight(value) = change {
+            if !value.is_finite()
+                || value.abs() > 1e6
+                || matches!(change, Change::WallOpeningHeight(_)) && value <= 0.
+            {
+                self.status = "Высота отверстия должна быть положительной; смещение и высота должны быть конечными.".into();
+                return;
+            }
+            let mut after = self.contours.clone();
+            for item in items {
+                let Item::Contour(id) = *item else {
+                    return;
+                };
+                let Some(opening) = after
+                    .iter_mut()
+                    .find(|c| c.id == id && c.kind == Kind::WallOpening)
+                else {
+                    return;
+                };
+                if matches!(change, Change::WallOpeningBottom(_)) {
+                    opening.placement.wall_opening_bottom_mm = value;
+                } else {
+                    opening.placement.wall_opening_height_mm = value;
+                }
+            }
+            for item in items {
+                let Item::Contour(id) = *item else {
+                    return;
+                };
+                if let Err(error) = self
+                    .validate_wall_opening_ui(after.iter().find(|c| c.id == id).unwrap(), &after)
+                {
+                    self.status = error;
+                    return;
+                }
+            }
+            if after != self.contours {
+                self.remember_property_edit(widget, false);
+                self.contours = after;
+                self.clear_mesh();
+                self.slab_cache = None;
+                self.spatial.cache_reset();
+                self.invalidate_scene_buffers();
+                self.status.clear();
+            }
+            return;
+        }
         if matches!(&change, Change::Name(name) if name.len() > 1024) {
             return;
         }
@@ -530,6 +653,21 @@ impl App {
             if !v.is_finite() || v != 0. && !(100. ..=1e6).contains(&v) {
                 return;
             }
+        }
+        if let Change::ColumnSubdivide(enabled) = change {
+            if items.iter().any(|item| !matches!(item, Item::Contour(id)
+                if self.property_contour(*id).is_some_and(|c| c.kind == Kind::Column)))
+                || !items.iter().any(|item| matches!(item, Item::Contour(id)
+                    if self.property_contour(*id).is_some_and(|c| c.placement.column_subdivide != enabled)))
+            {
+                return;
+            }
+        }
+        if let Change::WallRigidZones(enabled) = change {
+            if items.iter().any(|item|!matches!(item,Item::Contour(id)
+                if self.property_contour(*id).is_some_and(|c|c.kind==Kind::Support)))
+                || !items.iter().any(|item|matches!(item,Item::Contour(id)
+                    if self.property_contour(*id).is_some_and(|c|c.placement.wall_rigid_zones!=enabled))) {return;}
         }
         if let Change::Offset(slot, v) = change {
             if !v.is_finite()
@@ -564,6 +702,7 @@ impl App {
             }
         }
         if let Change::Floor(floor) = change {
+            if items.iter().any(|item|matches!(item,Item::Contour(id) if self.property_contour(*id).is_some_and(|c|c.kind==Kind::Axis))) { return; }
             if !self.building.floors.iter().any(|f| f.id == floor) {
                 return;
             }
@@ -647,11 +786,21 @@ impl App {
             self.push_property_snapshot(self.property_snapshot(true));
         } else if matches!(
             change,
-            Change::Anchor(_, _) | Change::BeamLevel(_) | Change::LoadMeshConstraint(_)
+            Change::Anchor(_, _)
+                | Change::BeamLevel(_)
+                | Change::LoadMeshConstraint(_)
+                | Change::ColumnSubdivide(_)
+                | Change::WallRigidZones(_)
         ) {
             self.push_contour_property_undo();
         } else {
-            self.remember_property_edit(widget, matches!(change, Change::Design(_)));
+            self.remember_property_edit(
+                widget,
+                matches!(
+                    change,
+                    Change::Design(_) | Change::AuxiliaryColor(_) | Change::AuxiliaryWidth(_)
+                ),
+            );
         }
         let mut ids = items
             .iter()
@@ -675,6 +824,27 @@ impl App {
         }
         for c in self.contours.iter_mut().filter(|c| ids.contains(&c.id)) {
             match &change {
+                Change::WallRigidZones(enabled) => {
+                    if c.kind == Kind::Support {
+                        c.placement.wall_rigid_zones = *enabled;
+                    }
+                }
+                Change::AuxiliaryColor(color) => {
+                    c.auxiliary_style.get_or_insert_with(Default::default).color = *color
+                }
+                Change::AuxiliaryWidth(width) => {
+                    let color = if c.kind == Kind::Axis {
+                        self.drawing_visibility.axes_color
+                    } else {
+                        model::LineStyle::default().color
+                    };
+                    c.auxiliary_style
+                        .get_or_insert_with(|| model::LineStyle {
+                            color,
+                            ..Default::default()
+                        })
+                        .width = *width
+                }
                 Change::RestraintDof(bit, enabled) => {
                     if c.kind.is_restraint() {
                         if *enabled {
@@ -728,6 +898,10 @@ impl App {
                     }
                 }
                 Change::MeshSize(value) => c.mesh_size_mm = *value,
+                Change::ColumnSubdivide(enabled) => c.placement.column_subdivide = *enabled,
+                Change::WallOpeningBottom(_) | Change::WallOpeningHeight(_) => {
+                    unreachable!("handled before mutation")
+                }
                 Change::CutOtherSlabs(v) => {
                     if c.kind == Kind::Slab {
                         c.placement.cut_other_slabs = *v;
@@ -776,7 +950,7 @@ impl App {
                     }
                 }
                 Change::Offset(slot, value) => level_ref(c, *slot).offset_mm = *value,
-                Change::UnderlayTransform(_, _) => {}
+                Change::UnderlayTransform(_, _) | Change::UnderlayTransparency(_) => {}
             }
         }
         for item in items {
@@ -816,6 +990,8 @@ impl App {
         } else if !matches!(
             change,
             Change::Name(_)
+                | Change::AuxiliaryColor(_)
+                | Change::AuxiliaryWidth(_)
                 | Change::EffectiveLength(_)
                 | Change::Design(_)
                 | Change::MovementLock(_)
@@ -835,6 +1011,15 @@ impl App {
             return false;
         };
         self.properties.last_edit = None;
+        if !snapshot.underlay_transparency.is_empty() {
+            for u in &mut self.underlays {
+                if let Some(&value) = snapshot.underlay_transparency.get(&u.id) {
+                    u.transparency = value;
+                }
+            }
+            self.invalidate_scene_buffers();
+            return false;
+        }
         if !snapshot.underlay_transforms.is_empty() {
             for underlay in &mut self.underlays {
                 if let Some(&transform) = snapshot.underlay_transforms.get(&underlay.id) {
@@ -849,6 +1034,10 @@ impl App {
         } else {
             self.building = snapshot.building;
         }
+        if let Some((data, library)) = snapshot.generator {
+            self.generator.data = data;
+            self.stiffnesses = library;
+        }
         self.stiffnesses.assignments = snapshot.assignments;
         self.stiffnesses.contour_materials = snapshot.materials;
         self.stiffnesses.contour_designs = snapshot.designs;
@@ -862,7 +1051,12 @@ impl App {
         !snapshot.keep_mesh
     }
     pub(super) fn object_properties_window(&mut self, ctx: &egui::Context) {
+        if self.properties.open && !self.fe_selection.items.is_empty() {
+            self.open_properties_window();
+            return;
+        }
         if !self.properties.open {
+            self.properties.floor_copies = None;
             return;
         }
         self.properties.indices = self
@@ -932,6 +1126,122 @@ impl App {
                 }
             });
         self.properties.open = open;
+        if open {
+            self.property_floor_copies_window(ctx);
+        } else {
+            self.properties.floor_copies = None;
+        }
+    }
+
+    fn begin_floor_copies(&mut self, items: &[Item]) {
+        if items.iter().any(|item| matches!(item, Item::Contour(id) if self.property_contour(*id).is_some_and(|c| c.kind == Kind::Axis))) { return; }
+        if !self.building.enabled || !self.property_editable(items) {
+            return;
+        }
+        let ids = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Contour(id) => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if ids.is_empty() || ids.len() != items.len() {
+            return;
+        }
+        self.properties.floor_copies = Some(FloorCopies {
+            floors: self.linked_instance_floors(&ids),
+            ids,
+            error: None,
+        });
+    }
+
+    fn property_floor_copies_window(&mut self, ctx: &egui::Context) {
+        let Some(draft) = &mut self.properties.floor_copies else {
+            return;
+        };
+        let floors = &self.building.floors;
+        let mut apply = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new("property_floor_copies")).show(ctx, |ui| {
+            ui.heading("Тиражирование по этажам");
+            ui.label("На отмеченных этажах создаются независимые копии.");
+            ui.set_min_width(280.);
+            egui::ScrollArea::vertical()
+                .max_height(320.)
+                .show(ui, |ui| {
+                    egui::Grid::new("property_floor_copies_table")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            let count = floors
+                                .iter()
+                                .filter(|floor| draft.floors.contains(&floor.id))
+                                .count();
+                            let mut all = !floors.is_empty() && count == floors.len();
+                            let mixed = count > 0 && !all;
+                            if ui
+                                .add(egui::Checkbox::new(&mut all, "").indeterminate(mixed))
+                                .on_hover_text("Отметить / снять все")
+                                .changed()
+                            {
+                                draft.floors.clear();
+                                if all {
+                                    draft.floors.extend(floors.iter().map(|floor| floor.id));
+                                }
+                            }
+                            ui.strong("Этаж");
+                            ui.strong("Z, мм");
+                            ui.end_row();
+                            for floor in floors {
+                                let mut selected = draft.floors.contains(&floor.id);
+                                if ui
+                                    .push_id(floor.id, |ui| ui.checkbox(&mut selected, ""))
+                                    .inner
+                                    .changed()
+                                {
+                                    if selected {
+                                        draft.floors.insert(floor.id);
+                                    } else {
+                                        draft.floors.remove(&floor.id);
+                                    }
+                                }
+                                ui.label(&floor.name);
+                                ui.label(format!("{:.0}", floor.elevation_mm));
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(error) = &draft.error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.horizontal(|ui| {
+                apply = ui
+                    .add_enabled(
+                        floors.iter().any(|floor| draft.floors.contains(&floor.id)),
+                        egui::Button::new("Применить"),
+                    )
+                    .clicked();
+                cancel = ui.button("Отмена").clicked();
+            });
+        });
+        if apply {
+            let mut draft = self.properties.floor_copies.take().unwrap();
+            match self.replicate_contours_to_floors(&draft.ids, &draft.floors) {
+                Ok(count) => {
+                    self.status = if count == 0 {
+                        "Список этажей связанных элементов обновлён.".into()
+                    } else {
+                        format!("Создано копий элементов: {count}. Ctrl+Z — отменить")
+                    };
+                }
+                Err(error) => {
+                    self.status = error.clone();
+                    draft.error = Some(error);
+                    self.properties.floor_copies = Some(draft);
+                }
+            }
+        } else if cancel || response.should_close() {
+            self.properties.floor_copies = None;
+        }
     }
     fn underlay_property_rows(
         &self,
@@ -991,6 +1301,15 @@ impl App {
             }
             ui.end_row();
         }
+        if items.iter().all(|item|matches!(item, Item::Underlay(id) if self.underlays.iter().any(|u|u.id==*id && matches!(u.data,crate::plan_trace::underlay::Data::Pdf{..})))) {
+            ui.label("Прозрачность, %");
+            let shared=common(items.iter().filter_map(|item|match item {Item::Underlay(id)=>self.underlays.iter().find(|u|u.id==*id).map(|u|u.transparency),_=>None}));
+            let mut value=shared.unwrap_or(0.) as f64*100.;
+            let response=ui.add(egui::DragValue::new(&mut value).range(0. ..=100.).speed(1.).update_while_editing(false)
+                .custom_formatter(move|v,_|shared.map_or_else(||"Различные".into(), |_|format!("{v:.0}"))));
+            if response.changed() {patches.push((Change::UnderlayTransparency((value/100.) as f32),response.id));}
+            ui.end_row();
+        }
     }
     fn property_rows(&mut self, ui: &mut egui::Ui, items: &[Item], general: bool, specific: bool) {
         let ids = items.iter().map(|item| item.id()).collect::<Vec<_>>();
@@ -1013,18 +1332,59 @@ impl App {
                         dirty|=response.changed();
                         if dirty&&(response.lost_focus()||response.has_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))) {patches.push((Change::Name(draft.clone()),response.id));dirty=false;}
                         ui.ctx().data_mut(|d|d.insert_temp(draft_id,(draft,dirty)));ui.end_row();
-                        ui.label("Этаж");
+                        if items.iter().all(|item| matches!(item, Item::Contour(id) if self.property_contour(*id).is_some_and(|c| c.kind.is_annotation()))) {
+                            let styles = ids.iter().map(|id| self.annotation_style(self.property_contour(*id).unwrap())).collect::<Vec<_>>();
+                            ui.label("Цвет");
+                            let shared = common(styles.iter().map(|style| style.color));
+                            let mut color = shared.unwrap_or(styles[0].color);
+                            ui.horizontal(|ui| {
+                                let response = ui.color_edit_button_srgb(&mut color);
+                                if response.changed() { patches.push((Change::AuxiliaryColor(color), response.id)); }
+                                if shared.is_none() { ui.label("Различные"); }
+                            });
+                            ui.end_row();
+                            ui.label("Толщина линии, пкс");
+                            let shared = common(styles.iter().map(|style| style.width));
+                            let mut width = shared.unwrap_or(styles[0].width);
+                            let response = ui.add(egui::DragValue::new(&mut width).range(0.1..=20.).speed(0.1)
+                                .update_while_editing(false).custom_formatter(move |value,_| shared.map_or_else(|| "Различные".into(), |_| format!("{value:.1}"))))
+                                .on_hover_text("Экранная толщина линии, не зависит от масштаба модели");
+                            if response.changed() { patches.push((Change::AuxiliaryWidth(width), response.id)); }
+                            ui.end_row();
+                        }
+                        ui.label(if items.iter().all(|i|matches!(i,Item::Contour(id) if self.property_contour(*id).is_some_and(|c|c.kind==Kind::Axis))) { "Размещение" } else { "Этаж" });
                         if items.iter().all(|&i|self.property_floor(i).is_some()) {
                             let common=common(items.iter().map(|&i|self.property_floor(i).unwrap()));let mut value=common.unwrap_or(0);
                             let allow=can_move&&items.iter().all(|item|match item {Item::Contour(id)=>{
                                 let contour = self.property_contour(*id).unwrap();
                                 contour.placement.rigid_link_targets.is_none() && contour.parent.is_none_or(|p|items.iter().any(|i|matches!(i,Item::Contour(id) if *id==p)))
                             },_=>true});
-                            let response=ui.add_enabled_ui(allow,|ui|egui::ComboBox::from_id_salt("floor").selected_text(self.building.floors.iter().find(|f|f.id==value).map_or("Различные",|f|f.name.as_str())).show_ui(ui,|ui|{
-                                for f in &self.building.floors {ui.selectable_value(&mut value,f.id,&f.name);}
+                            let allow_copies = self.building.enabled && items.iter().all(|item| {
+                                matches!(item, Item::Contour(id) if self.property_contour(*id).is_some_and(|c| self.selectable(c)))
+                            });
+                            let mut choose_multiple = false;
+                            let linked = items.iter().any(|item| matches!(item, Item::Contour(id) if self.property_contour(*id).is_some_and(|c| c.placement.floor_group.is_some())));
+                            let response=ui.horizontal(|ui| {
+                            let response=ui.add_enabled_ui(allow || allow_copies,|ui|egui::ComboBox::from_id_salt("floor").selected_text(if linked { "Несколько…" } else { self.building.floors.iter().find(|f|f.id==value).map_or("Различные",|f|f.name.as_str()) }).show_ui(ui,|ui|{
+                                if allow_copies {
+                                    choose_multiple = ui.selectable_label(false, "Несколько…").clicked();
+                                }
+                                ui.add_enabled_ui(allow, |ui| {
+                                    for f in &self.building.floors {ui.selectable_value(&mut value,f.id,&f.name);}
+                                });
                             })).inner.response;
-                            if value!=common.unwrap_or(0){patches.push((Change::Floor(value),response.id));}
-                        }else{ui.label("Не задан");}ui.end_row();
+                            if linked && ui.button("Разбить").on_hover_text("Сохранить элементы на этажах и удалить связь геометрии и свойств между экземплярами").clicked() {
+                                if let Err(error)=self.split_floor_instances(&ids) {self.status=error;}
+                            }
+                            response
+                            }).inner;
+                            if value!=common.unwrap_or(0){
+                                if linked {
+                                    if let Err(error) = self.replicate_contours_to_floors(&ids, &std::collections::BTreeSet::from([value])) { self.status = error; }
+                                } else { patches.push((Change::Floor(value),response.id)); }
+                            }
+                            if choose_multiple { self.begin_floor_copies(items); }
+                        }else{ui.label(if items.iter().all(|i| matches!(i,Item::Contour(id) if self.property_contour(*id).is_some_and(|c|c.kind==Kind::Axis))) { "Общие для проекта" } else { "Не задан" });}ui.end_row();
                         if items.iter().all(|item| matches!(item, Item::Contour(_))) {
                             let value = common(ids.iter().map(|id| self.property_contour(*id).unwrap().placement.movement_locked));
                             let mut movement_locked = value.unwrap_or(false);
@@ -1032,6 +1392,15 @@ impl App {
                             let response = ui.add(egui::Checkbox::new(&mut movement_locked, "").indeterminate(value.is_none()))
                                 .on_hover_text("Фиксирует положение объекта и его вершин при редактировании и округлении координат");
                             if response.changed() { patches.push((Change::MovementLock(movement_locked), response.id)); }
+                            ui.end_row();
+                        }
+                        if items.iter().all(|item| matches!(item, Item::Contour(id) if self.property_contour(*id).is_some_and(|c| c.kind==Kind::Support))) {
+                            ui.label("Генерация АЖТ");
+                            let shared=common(ids.iter().map(|id| self.property_contour(*id).unwrap().placement.wall_rigid_zones));
+                            let mut enabled=shared.unwrap_or(false);
+                            let response=ui.add(egui::Checkbox::new(&mut enabled,"").indeterminate(shared.is_none()))
+                                .on_hover_text("Расчётные жёсткие области по длине и толщине стены на отметках примыкающих плит. После изменения перестройте сетку.");
+                            if response.changed() {patches.push((Change::WallRigidZones(enabled),response.id));}
                             ui.end_row();
                         }
                     }
@@ -1091,6 +1460,29 @@ impl App {
                             let mut value = shared.unwrap_or(false);
                             let r = ui.add(egui::Checkbox::new(&mut value, "").indeterminate(shared.is_none()));
                             if r.changed() { patches.push((Change::IgnoreOpening(value), r.id)); }
+                            ui.end_row();
+                        }
+                        if contours.iter().all(|c| c.kind == Kind::WallOpening) {
+                            ui.label("Стена");
+                            let parent = common(contours.iter().map(|c| c.parent));
+                            ui.label(parent.flatten().and_then(|id| self.property_contour(id))
+                                .map_or_else(|| "Различные".into(), |c| c.display_name()));
+                            ui.end_row();
+                            for (bottom, label) in [(true,"От низа стены, мм"),(false,"Высота отверстия, мм")] {
+                                ui.label(label);
+                                let shared = common(contours.iter().map(|c| if bottom { c.placement.wall_opening_bottom_mm } else { c.placement.wall_opening_height_mm }));
+                                let mut value = shared.unwrap_or(if bottom { 0. } else { 2100. });
+                                let response = ui.add_enabled(can_move, egui::DragValue::new(&mut value)
+                                    .range(if bottom {-1e6..=1e6} else {0.001..=1e6})
+                                    .speed(10.).update_while_editing(false)
+                                    .custom_formatter(move|v,_|shared.map_or_else(||"Различные".into(), |_|format!("{v:.1}"))))
+                                    .on_hover_text("Отверстие обрезается по фактическим низу и верху родительской стены. Полностью вне стены — ошибка.");
+                                if response.changed() { patches.push((if bottom {Change::WallOpeningBottom(value)} else {Change::WallOpeningHeight(value)},response.id)); }
+                                ui.end_row();
+                            }
+                            ui.label("Ширина, мм");
+                            let width=common(contours.iter().map(|c|path_length(&c.points,false)));
+                            ui.label(width.map_or_else(||"Различные".into(),|v|format!("{v:.1}")));
                             ui.end_row();
                         }
                         if contours.iter().all(|c| c.kind == Kind::Slab) {
@@ -1156,10 +1548,20 @@ impl App {
                                 if response.changed(){patches.push((Change::RigidOffset(axis,value),response.id));}ui.end_row();
                             }
                         }
-                        if contours.iter().all(|c| matches!(c.kind,Kind::Slab|Kind::Support)) {
+                        if contours.iter().all(|c| c.kind==Kind::Column) {
+                            ui.label("Разбивать на КЭ");
+                            let shared=common(contours.iter().map(|c|c.placement.column_subdivide));
+                            let mut value=shared.unwrap_or(false);
+                            let response=ui.add(egui::Checkbox::without_text(&mut value).indeterminate(shared.is_none()))
+                                .on_hover_text("Равномерно делить колонну по размеру КЭ. Узлы сопряжений и приложения сил сохраняются независимо от этой галочки.");
+                            if response.changed(){patches.push((Change::ColumnSubdivide(value),response.id));}ui.end_row();
+                        }
+                        if contours.iter().all(|c| matches!(c.kind,Kind::Slab|Kind::Support|Kind::Beam|Kind::Column)) {
                             ui.label("Размер КЭ, мм");
                             let value=common(contours.iter().map(|c|c.mesh_size_mm));let mut size=value.unwrap_or(0.);
-                            let response=ui.add(egui::DragValue::new(&mut size).range(0. ..=1e6).speed(50.).custom_formatter(move|v,_|value.map_or_else(||"Различные".into(), |_|format!("{v:.0}")))).on_hover_text("0 — размер КЭ из проекта; индивидуальный размер не менее 100 мм");
+                            let enabled=contours.iter().any(|c| c.kind!=Kind::Column || c.placement.column_subdivide);
+                            let response=ui.add_enabled(enabled,egui::DragValue::new(&mut size).range(0. ..=1e6).speed(50.).custom_formatter(move|v,_|value.map_or_else(||"Различные".into(), |_|format!("{v:.0}")))).on_hover_text("0 — общий размер КЭ из проекта; индивидуальный размер не менее 100 мм")
+                                .on_disabled_hover_text("Включите «Разбивать на КЭ». Сохранённый размер применяется только при включённой галочке.");
                             if response.changed(){patches.push((Change::MeshSize(if size>0. {size.max(100.)} else {0.}),response.id));}ui.end_row();
                         }
                         if contours.iter().all(|c| c.kind.is_restraint()) {
@@ -1189,6 +1591,11 @@ impl App {
                                 let response = egui::ComboBox::from_id_salt("load_axis").selected_text(axis.map_or("Различные", |a| a.label(moment))).show_ui(ui, |ui| {
                                     for axis in [crate::plan_trace::loads::Direction::X, crate::plan_trace::loads::Direction::Y, crate::plan_trace::loads::Direction::Z] {
                                         ui.selectable_value(&mut selected, Some(axis), axis.label(moment));
+                                    }
+                                    if contours.iter().all(|c| c.kind == Kind::LoadLine) {
+                                        use crate::plan_trace::loads::Direction;
+                                        ui.selectable_value(&mut selected, Some(Direction::NormalXoy), Direction::NormalXoy.label(false))
+                                            .on_hover_text("Положительная нагрузка направлена влево по ходу линии");
                                     }
                                 }).response;
                                 if selected != axis {
@@ -1304,6 +1711,246 @@ fn level_ref_read(c: &Contour, slot: usize) -> &LevelRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wall_rigid_zone_property_is_individual_saved_and_undoable() {
+        let mut app = App::default();
+        app.contours = vec![c(1, Kind::Support), c(2, Kind::Support)];
+        let before = app.contours.clone();
+        app.mesh_input = before.clone();
+        app.property_apply(
+            &[Item::Contour(1)],
+            Change::WallRigidZones(true),
+            egui::Id::new("wall_rigid"),
+        );
+        assert!(app.contours[0].placement.wall_rigid_zones);
+        assert!(!app.contours[1].placement.wall_rigid_zones);
+        assert!(app.mesh_input.is_empty());
+        let json = serde_json::to_value(&app.contours[0]).unwrap();
+        assert_eq!(json["placement"]["wall_rigid_zones"], true);
+        let restored = serde_json::from_value::<Contour>(json).unwrap();
+        assert!(restored.placement.wall_rigid_zones);
+        app.press_undo_after_control_release();
+        assert_eq!(app.contours, before);
+        let mut old = serde_json::to_value(&before[0]).unwrap();
+        if let Some(p) = old.get_mut("placement").and_then(|p| p.as_object_mut()) {
+            p.remove("wall_rigid_zones");
+        }
+        assert!(
+            !serde_json::from_value::<Contour>(old)
+                .unwrap()
+                .placement
+                .wall_rigid_zones
+        );
+    }
+    #[test]
+    fn axis_color_uses_drawing_flags_and_preserves_individual_overrides() {
+        let mut app = App::default();
+        app.drawing_visibility.axes_color = [30, 150, 240];
+        app.begin(Kind::Axis);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([1000., 0.], false);
+        app.cancel();
+        let id = app.contours[0].id;
+        let items = [Item::Contour(id)];
+        assert_eq!(
+            app.object_ink(id, Kind::Axis),
+            Color32::from_rgb(30, 150, 240)
+        );
+        assert_eq!(app.annotation_style(&app.contours[0]).color, [30, 150, 240]);
+        app.property_apply(
+            &items,
+            Change::AuxiliaryWidth(5.),
+            egui::Id::new("axis_width"),
+        );
+        assert_eq!(app.contours[0].line_width(2.), 5.);
+        assert_eq!(
+            app.source_ink(&app.contours[0]),
+            Color32::from_rgb(30, 150, 240)
+        );
+        app.property_apply(
+            &items,
+            Change::AuxiliaryColor([220, 70, 40]),
+            egui::Id::new("axis_color"),
+        );
+        app.drawing_visibility.axes_color = [50, 210, 90];
+        assert_eq!(
+            app.source_ink(&app.contours[0]),
+            Color32::from_rgb(220, 70, 40)
+        );
+        assert_eq!(app.contours[0].line_width(2.), 5.);
+    }
+    #[test]
+    fn auxiliary_style_is_individual_saved_undoable_and_preserves_mesh() {
+        let mut app = App::default();
+        app.contours = vec![
+            c(1, Kind::Slab),
+            c(2, Kind::Auxiliary),
+            c(3, Kind::Auxiliary),
+        ];
+        app.fe_mesh = Some(crate::plan_trace::meshing::generate(&app.contours, 500.).unwrap());
+        let generation = app.mesh_generation;
+        let before = app.contours.clone();
+        let items = [Item::Contour(2), Item::Contour(3)];
+        app.property_apply(
+            &items,
+            Change::AuxiliaryColor([12, 130, 240]),
+            egui::Id::new("aux_color"),
+        );
+        app.property_apply(
+            &[items[0]],
+            Change::AuxiliaryWidth(5.),
+            egui::Id::new("aux_width"),
+        );
+        assert_eq!(
+            app.object_ink(2, Kind::Auxiliary),
+            Color32::from_rgb(12, 130, 240)
+        );
+        assert_eq!(app.contours[1].line_width(2.), 5.);
+        assert_eq!(app.contours[2].line_width(2.), 2.);
+        assert!(app.contours[0].auxiliary_style.is_none());
+        let ctx = egui::Context::default();
+        let render = |app: &mut App, spatial: bool| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if spatial {
+                            let (rect, response) =
+                                ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
+                            app.paint_spatial_source_lines(
+                                ui.painter(),
+                                &|[x, y, z]| {
+                                    (egui::pos2(200. + x as f32 * 0.1, 200. + y as f32 * 0.1), z)
+                                },
+                                rect,
+                                &[],
+                            );
+                            app.spatial_source_interaction(
+                                ui,
+                                &response,
+                                rect,
+                                &|[x, y, z]| {
+                                    (egui::pos2(200. + x as f32 * 0.1, 200. + y as f32 * 0.1), z)
+                                },
+                                0.,
+                                &[],
+                                None,
+                            );
+                        } else {
+                            app.canvas(ui);
+                        }
+                    });
+                },
+            )
+        };
+        let has_style = |out: egui::FullOutput| {
+            out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::LineSegment{stroke,..} if stroke.width==5. && stroke.color==Color32::from_rgb(12,130,240)))
+        };
+        render(&mut app, false);
+        assert!(
+            has_style(render(&mut app, false)),
+            "2D must use the individual style"
+        );
+        let enabled = app.building.enabled;
+        app.building.enabled = true;
+        assert!(
+            render(&mut app, true)
+                .shapes
+                .iter()
+                .any(|s| matches!(s.shape, egui::Shape::Callback(_))),
+            "3D lines must use the depth-tested GPU callback"
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let vertices = app.spatial_source_line_vertices(
+            &|[x, y, z]| (egui::pos2(200. + x as f32 * 0.1, 200. + y as f32 * 0.1), z),
+            rect,
+            &[],
+        );
+        assert!(!vertices.is_empty());
+        assert!(vertices
+            .iter()
+            .all(|v| v.color == Color32::from_rgb(12, 130, 240).to_normalized_gamma_f32()));
+        app.building.enabled = enabled;
+        let json = serde_json::to_value(&app.contours[1]).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Contour>(json.clone()).unwrap(),
+            app.contours[1]
+        );
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("auxiliary_style");
+        assert!(serde_json::from_value::<Contour>(old)
+            .unwrap()
+            .auxiliary_style
+            .is_none());
+        assert!(app.fe_mesh.is_some());
+        assert_eq!(app.mesh_generation, generation);
+        app.press_undo_after_control_release();
+        assert_eq!(app.contours[1].line_width(2.), 2.);
+        app.press_undo_after_control_release();
+        assert_eq!(app.contours, before);
+        assert!(app.fe_mesh.is_some());
+        app.property_apply(
+            &[items[0]],
+            Change::AuxiliaryWidth(f32::NAN),
+            egui::Id::new("invalid"),
+        );
+        assert_eq!(app.contours, before);
+    }
+
+    #[test]
+    fn column_subdivision_property_is_saved_defaults_off_and_invalidates_mesh_with_undo() {
+        let mut app = App::new_project();
+        let mut column = c(1, Kind::Column);
+        column.points.truncate(1);
+        app.contours = vec![column];
+        app.next_id = 2;
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        let before = app.contours.clone();
+        app.mesh_input = before.clone();
+        app.property_apply(
+            &[Item::Contour(1)],
+            Change::ColumnSubdivide(true),
+            egui::Id::new("subdivide"),
+        );
+        assert!(app.contours[0].placement.column_subdivide);
+        assert_eq!(app.contours[0].mesh_size_mm, 0.);
+        assert!(app.mesh_input.is_empty());
+        assert!(!model::same_mesh_input(&before, &app.contours));
+        let mut value = serde_json::to_value(app.project_snapshot()).unwrap();
+        assert_eq!(value["contours"][0]["placement"]["column_subdivide"], true);
+        let mut restored = App::new_project();
+        restored
+            .apply_project(
+                serde_json::from_value(value.clone()).unwrap(),
+                "subdivide.slab.zip".into(),
+            )
+            .unwrap();
+        assert!(restored.contours[0].placement.column_subdivide);
+        value["contours"][0]["placement"]
+            .as_object_mut()
+            .unwrap()
+            .remove("column_subdivide");
+        let legacy: Contour = serde_json::from_value(value["contours"][0].clone()).unwrap();
+        assert!(!legacy.placement.column_subdivide);
+        // Separate checkbox clicks are separate undo operations, even when the
+        // same widget is used without another edit in between.
+        app.property_apply(
+            &[Item::Contour(1)],
+            Change::ColumnSubdivide(false),
+            egui::Id::new("subdivide"),
+        );
+        assert!(!app.contours[0].placement.column_subdivide);
+        app.undo();
+        assert!(app.contours[0].placement.column_subdivide);
+        app.undo();
+        assert_eq!(app.contours, before);
+        assert!(model::same_mesh_input(&before, &app.contours));
+    }
 
     #[test]
     fn beam_level_can_be_detached_and_reattached_with_undo() {
@@ -1371,6 +2018,7 @@ mod tests {
 
     fn c(id: u64, kind: Kind) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -1393,6 +2041,50 @@ mod tests {
             },
             curves: vec![],
         }
+    }
+
+    #[test]
+    fn floor_replication_dialog_escape_discards_floor_choices_without_editing_project() {
+        let mut app = App::new_project();
+        app.contours = vec![c(1, Kind::Slab)];
+        app.next_id = 2;
+        app.building.floors.push(building::Floor {
+            id: 2,
+            name: "Этаж 2".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        app.sync_stiffness_sources();
+        app.select_only(Some(1));
+        app.properties.open = true;
+        let before = serde_json::to_vec(&app.project_snapshot()).unwrap();
+        let history = app.history.len();
+        app.begin_floor_copies(&[Item::Contour(1)]);
+        let draft = app.properties.floor_copies.as_mut().unwrap();
+        assert_eq!(draft.floors, std::collections::BTreeSet::from([1]));
+        draft.floors.insert(2);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.object_properties_window(ctx)
+        });
+        assert!(app.properties.floor_copies.is_some());
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: Some(egui::Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.object_properties_window(ctx),
+        );
+        assert!(app.properties.floor_copies.is_none());
+        assert_eq!(serde_json::to_vec(&app.project_snapshot()).unwrap(), before);
+        assert_eq!(app.history.len(), history);
+        assert_eq!(app.next_id, 2);
     }
 
     #[test]
@@ -1645,6 +2337,74 @@ mod tests {
         assert_eq!(app.contours, before);
     }
 
+    #[test]
+    fn pdf_transparency_is_grouped_saved_and_undoable_without_rebuilding_the_mesh() {
+        use crate::plan_trace::underlay::{Data, Underlay};
+        let mut app = App::default();
+        app.contours = vec![c(1, Kind::Slab)];
+        app.fe_mesh = Some(crate::plan_trace::meshing::generate(&app.contours, 500.).unwrap());
+        app.underlays = (1..=2)
+            .map(|id| Underlay {
+                id,
+                name: format!("{id}.pdf"),
+                visible: true,
+                transparency: 0.1 * id as f32,
+                origin: [0., 0.],
+                scale: 1.,
+                scale_y: None,
+                angle_rad: 0.,
+                data: Data::Pdf {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255; 4],
+                    size_mm: [210., 297.],
+                    page: 1,
+                    source: None,
+                },
+            })
+            .collect();
+        let items = [Item::Underlay(1), Item::Underlay(2)];
+        let generation = app.mesh_generation;
+        let pixels = if let Data::Pdf { rgba, .. } = &app.underlays[0].data {
+            rgba.as_ptr()
+        } else {
+            unreachable!()
+        };
+        for value in [0.4, 0.65] {
+            app.property_apply(
+                &items,
+                Change::UnderlayTransparency(value),
+                egui::Id::new("pdf_alpha"),
+            );
+        }
+        assert_eq!(app.history.len(), 1);
+        assert!(app.underlays.iter().all(|u| u.transparency == 0.65));
+        assert_eq!(app.mesh_generation, generation);
+        assert!(app.fe_mesh.is_some());
+        if let Data::Pdf { rgba, .. } = &app.underlays[0].data {
+            assert_eq!(rgba.as_ptr(), pixels);
+        }
+        let data = serde_json::to_vec(&app.project_snapshot()).unwrap();
+        let mut restored = App::default();
+        restored
+            .apply_project(
+                serde_json::from_slice(&data).unwrap(),
+                "pdf-alpha.slab.zip".into(),
+            )
+            .unwrap();
+        assert!(restored.underlays.iter().all(|u| u.transparency == 0.65));
+        app.property_apply(
+            &items,
+            Change::UnderlayTransparency(f32::NAN),
+            egui::Id::new("invalid_alpha"),
+        );
+        assert_eq!(app.history.len(), 1);
+        app.undo();
+        assert_eq!(app.underlays[0].transparency, 0.1);
+        assert_eq!(app.underlays[1].transparency, 0.2);
+        assert_eq!(app.mesh_generation, generation);
+        assert!(app.fe_mesh.is_some());
+    }
     #[test]
     fn mixed_underlay_properties_are_atomic_and_undo_preserves_mesh() {
         let mut app = App::default();

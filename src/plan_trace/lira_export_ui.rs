@@ -115,8 +115,11 @@ fn local_project_lira_wall_export() {
     )
     .unwrap();
     lira_export::append_foundation(&mut export, &scene, &c1, app.gravity).unwrap();
-    let (_, _, errors) = encoding_rs::WINDOWS_1251.encode(&export.text);
+    let (bytes, _, errors) = encoding_rs::WINDOWS_1251.encode(&export.text);
     assert!(!errors);
+    if let Some(path) = std::env::var_os("MINI_FEM_LIRA_EXPORT_OUTPUT") {
+        std::fs::write(path, bytes).unwrap();
+    }
     let library = app.stiffnesses.for_variant(app.stiffness_variant);
     let mut metadata =
         lira_export::material_metadata(&export, &library, &app.contours, "Проверка", app.gravity);
@@ -209,16 +212,14 @@ impl App {
                 crate::plan_trace::fem::progress::check_cancel()?;
                 crate::plan_trace::fem::progress::stage("Экспорт ЛИРА: подготовка АЖТ");
                 let rigid = crate::plan_trace::columns::rigid(&contours, &settings, &mesh, &scene);
-                let expected = if settings.rigid_columns {
-                    crate::plan_trace::columns::joints(
-                        &contours,
-                        &settings.columns,
-                        mesh.building.as_ref().map(|d| &d.layout),
-                    )
-                    .len()
-                } else {
-                    0
-                };
+                let expected = crate::plan_trace::columns::rigid_joints(
+                    &contours,
+                    &settings,
+                    mesh.building.as_ref().map(|d| &d.layout),
+                    Some(&scene),
+                    mesh.building.as_ref().map_or(500., |d| d.wall_mesh_step),
+                )
+                .len();
                 if rigid.len() != expected {
                     return Err("Не найдены ведущие узлы АЖТ. Перестройте сетку".into());
                 }

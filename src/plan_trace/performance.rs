@@ -366,7 +366,7 @@ impl App {
         } else if self.result_field == 6 {
             support_nodes
                 .iter()
-                .map(|&i| (mesh.nodes[i].xy, case.reaction_kn[i] * factor))
+                .map(|&i| (mesh.nodes[i].xy, self.reaction_node_value(case, i) * factor))
                 .collect()
         } else {
             mesh.elements
@@ -553,7 +553,12 @@ impl App {
             self.combination_variant as u64,
             self.result_field as u64,
             self.result_display_factor().to_bits(),
-            self.iso_efforts as u64
+            (if matches!(self.result_field, 7..=9) {
+                (self.load_result_direction.index() as u64) << 16
+                    | (self.load_result_moment as u64) << 18
+            } else {
+                0
+            }) | self.iso_efforts as u64
                 | ((self.sum_reactions as u64) << 1)
                 | ((self.iso_displacements as u64) << 2)
                 | ((self.spatial.enabled as u64) << 3)
@@ -640,7 +645,7 @@ impl App {
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| self.area_load_visible(*i))
-                        .map(move |(_, value)| value * factor),
+                        .map(move |(i, _)| self.result_element_value(case, i) * factor),
                 )
             } else if matches!(self.result_field, 8 | 9) {
                 Box::new(loads.iter().map(|s| s.value))
@@ -658,7 +663,7 @@ impl App {
                 Box::new(
                     self.support_node_indices()
                         .into_iter()
-                        .map(|i| case.reaction_kn[i] * self.result_display_factor()),
+                        .map(|i| self.result_node_value(case, i) * self.result_display_factor()),
                 )
             } else {
                 Box::new(
@@ -1109,6 +1114,7 @@ mod tests {
                 moments: vec![],
                 shears: vec![],
                 reaction_kn: vec![-20., 0.],
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2: vec![],
                 foundation_pressure_kn_m2: vec![],
                 applied_kn: 20.,

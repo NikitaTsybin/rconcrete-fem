@@ -120,7 +120,56 @@ fn ribbon(
 }
 
 pub(super) fn source_outline_kind(kind: Kind) -> bool {
-    matches!(kind, Kind::Slab | Kind::Hole | Kind::Support)
+    matches!(
+        kind,
+        Kind::Slab | Kind::Hole | Kind::Support | Kind::WallOpening
+    )
+}
+
+/// Source patches have artificial partition edges around an opening. Only the
+/// part overlapping the actual wall boundary gets a thickness cap.
+fn source_boundary_parts(
+    app: &App,
+    surface: &shell::Surface,
+    edge: [[f64; 3]; 2],
+) -> Vec<[[f64; 3]; 2]> {
+    if app.fe_mesh.is_some() {
+        return vec![edge];
+    }
+    let geometry = surface
+        .support
+        .and_then(|id| app.view_contour(id))
+        .and_then(|wall| app.wall_geometry(wall).ok());
+    let Some(geometry) = geometry else {
+        return vec![edge];
+    };
+    let direction = std::array::from_fn::<_, 3, _>(|i| edge[1][i] - edge[0][i]);
+    let length_squared = direction.iter().map(|v| v * v).sum::<f64>();
+    if length_squared < 1e-12 {
+        return vec![];
+    }
+    let parameter = |point: [f64; 3]| {
+        let t = (0..3)
+            .map(|i| (point[i] - edge[0][i]) * direction[i])
+            .sum::<f64>()
+            / length_squared;
+        let error = (0..3)
+            .map(|i| (point[i] - edge[0][i] - t * direction[i]).powi(2))
+            .sum::<f64>();
+        (error < 1e-8).then_some(t)
+    };
+    let mut result = Vec::new();
+    for &[a, b] in &geometry.edges {
+        let (Some(a), Some(b)) = (parameter(a), parameter(b)) else {
+            continue;
+        };
+        let lo = a.min(b).max(0.);
+        let hi = a.max(b).min(1.);
+        if hi - lo > 1e-10 {
+            result.push([lo, hi].map(|t| std::array::from_fn(|i| edge[0][i] + t * direction[i])));
+        }
+    }
+    result
 }
 
 fn append_source_ribbons(
@@ -135,22 +184,31 @@ fn append_source_ribbons(
     let style = app.drawing_visibility;
     for c in app.contours.iter().filter(|c| app.contour_visible(c)) {
         if source_outline_kind(c.kind) && style.border(c.kind) {
-            let heights = app.source_heights(c);
             let ink = app.object_ink(c.id, c.kind);
+            if c.kind == Kind::Support {
+                if let Ok(geometry) = app.wall_geometry(c) {
+                    for &edge in &geometry.edges {
+                        push(edge, 1.5, ink);
+                    }
+                }
+                continue;
+            }
+            if c.kind == Kind::WallOpening {
+                if let Ok(face) = app.wall_opening_face(c) {
+                    for edge in ring_edges(&face) {
+                        push(edge, 1.5, ink);
+                    }
+                }
+                continue;
+            }
+            let heights = app.source_heights(c);
             for &z in &heights {
                 let count = c.points.len().saturating_sub(usize::from(!c.closed()));
                 for ends in ring_edges(&c.points).take(count) {
                     push(ends.map(|[x, y]| [x, y, z]), 1.5, ink);
                 }
             }
-            if let (Kind::Support, &[lo, hi]) = (c.kind, heights.as_slice()) {
-                if (hi - lo).abs() > 1e-6 {
-                    for &[x, y] in &c.points {
-                        push([[x, y, lo], [x, y, hi]], 1.5, ink);
-                    }
-                }
-            }
-        } else if c.kind == Kind::Column && !style.support_extents {
+        } else if c.kind == Kind::Column && style.columns && !style.support_extents {
             let Some(&[x, y]) = c.points.first() else {
                 continue;
             };
@@ -167,7 +225,7 @@ fn append_source_ribbons(
         let axis = beam
             .nodes
             .map(|n| std::array::from_fn(|k| scene.xyz[n][k] + arm[k]));
-        if style.structure_edges {
+        if style.structure_edges && app.support_height.columns.contains_key(&beam.id) {
             push(axis, 6., STRUCTURE_EDGE_INK);
         }
         push(axis, 4., app.object_ink(beam.id, Kind::Beam));
@@ -421,15 +479,17 @@ pub(super) fn geometry(
             }
             let ink = wall_ink();
             for i in 0..xyz.len() {
-                let a = xyz[i];
-                let b = xyz[(i + 1) % xyz.len()];
-                let face = [(a, 1.), (b, 1.), (b, -1.), (a, 1.), (b, -1.), (a, -1.)];
-                for (p, sign) in face {
-                    let mut vertex = vertex(p, ink, center, extent);
-                    for i in 0..3 {
-                        vertex.position[i] += (d[i] * sign) as f32;
+                for [a, b] in
+                    source_boundary_parts(app, surface, [xyz[i], xyz[(i + 1) % xyz.len()]])
+                {
+                    let face = [(a, 1.), (b, 1.), (b, -1.), (a, 1.), (b, -1.), (a, -1.)];
+                    for (p, sign) in face {
+                        let mut vertex = vertex(p, ink, center, extent);
+                        for i in 0..3 {
+                            vertex.position[i] += (d[i] * sign) as f32;
+                        }
+                        out.push(vertex);
                     }
-                    out.push(vertex);
                 }
             }
         }
@@ -603,33 +663,23 @@ pub(super) fn paint_structure_edges(
     );
 }
 
-fn structure_edges(app: &App, scene: &shell::Scene, surfaces: &[usize]) -> Vec<[[f64; 3]; 2]> {
+fn structure_edges(app: &App, _scene: &shell::Scene, _surfaces: &[usize]) -> Vec<[[f64; 3]; 2]> {
     let mut lines = Vec::new();
     let planes = &app.sections;
     for c in app.contours.iter().filter(|_| !app.fe_isolated()) {
-        let parent_slab_visible = c.active_hole()
-            && c.parent
-                .and_then(|id| app.view_contour(id))
-                .is_some_and(|slab| app.contour_visible(slab))
-            && !app.object_hidden_without_sections(c);
         let visible = if c.kind == Kind::Support {
             !app.object_hidden_without_sections(c) && app.on_view_floor(c)
         } else {
-            parent_slab_visible || app.contour_visible(c)
+            app.contour_visible(c)
         };
-        if !visible
-            || !matches!(
-                c.kind,
-                Kind::Slab | Kind::Hole | Kind::Support | Kind::Column
-            )
-        {
+        if !visible || !matches!(c.kind, Kind::Support | Kind::Column | Kind::WallOpening) {
             continue;
         }
         let heights = app.source_heights(c);
-        let at = |[x, y]: [f64; 2], z: f64| [x, y, z];
-        if matches!(c.kind, Kind::Slab | Kind::Hole) {
-            lines
-                .extend(ring_edges(&c.points).map(|[a, b]| [at(a, heights[0]), at(b, heights[0])]));
+        if c.kind == Kind::WallOpening {
+            if let Ok(face) = app.wall_opening_face(c) {
+                lines.extend(ring_edges(&face));
+            }
             continue;
         }
         let (lo, hi) = (heights[0], *heights.last().unwrap());
@@ -648,40 +698,40 @@ fn structure_edges(app: &App, scene: &shell::Scene, surfaces: &[usize]) -> Vec<[
             .then(|| app.support_height.materials.get(&c.id))
             .flatten()
             .map_or(0., |m| m.thickness_mm);
-        let spans =
-            ring_edges(&c.points).take(c.points.len().saturating_sub(usize::from(!c.closed())));
-        for [a, b] in spans {
-            let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
-            let length = dx.hypot(dy);
-            if length <= 1e-9 {
-                continue;
+        if let Ok(geometry) = app.wall_geometry(c) {
+            let mut seen = std::collections::BTreeSet::new();
+            for &edge in &geometry.edges {
+                let middle = std::array::from_fn(|i| (edge[0][i] + edge[1][i]) * 0.5);
+                let patch = geometry.patches.iter().find(|p| p.contains(middle, 1e-4));
+                if thickness > 0. {
+                    let Some(patch) = patch else {
+                        continue;
+                    };
+                    let [a, b] = patch.ends;
+                    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    if length < 1e-9 {
+                        continue;
+                    }
+                    let offset = [
+                        -(b[1] - a[1]) / length * thickness * 0.5,
+                        (b[0] - a[0]) / length * thickness * 0.5,
+                        0.,
+                    ];
+                    let front = edge.map(|p| std::array::from_fn(|i| p[i] + offset[i]));
+                    let back = edge.map(|p| std::array::from_fn(|i| p[i] - offset[i]));
+                    lines.extend([front, back]);
+                    for (a, b) in front.into_iter().zip(back) {
+                        let key = [a, b].map(|p| p.map(|v| (v * 1e6).round() as i64));
+                        if seen.insert(key) {
+                            lines.push([a, b]);
+                        }
+                    }
+                } else {
+                    lines.push(edge);
+                }
             }
-            if thickness > 0. {
-                let [nx, ny] = [
-                    -dy / length * thickness * 0.5,
-                    dx / length * thickness * 0.5,
-                ];
-                let ring = [
-                    [a[0] + nx, a[1] + ny],
-                    [b[0] + nx, b[1] + ny],
-                    [b[0] - nx, b[1] - ny],
-                    [a[0] - nx, a[1] - ny],
-                ];
-                prism_edges(&ring, lo, hi, planes, &mut lines);
-            } else {
-                let face = [at(a, lo), at(b, lo), at(b, hi), at(a, hi)];
-                lines.extend(ring_edges(&face));
-                lines.extend(section_edges(&face, planes));
-            }
-        }
-    }
-    if planes.active() {
-        // Use the actual slab faces, so section lines respect holes and cutouts.
-        for &index in surfaces {
-            let face = &scene.surfaces[index];
-            if face.support.is_none() {
-                let xyz: Vec<_> = face.nodes.iter().map(|&n| scene.xyz[n]).collect();
-                lines.extend(section_edges(&xyz, planes));
+            for patch in &geometry.patches {
+                lines.extend(section_edges(&patch.corners(), planes));
             }
         }
     }
@@ -921,6 +971,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wall_opening_thickness_caps_use_only_real_boundary_parts() {
+        let mut app = App::new_project();
+        app.begin(Kind::Support);
+        app.choose_tool(Tool::Line);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 0.], false);
+        app.finish();
+        assert_eq!(app.contours.len(), 1, "{}", app.status);
+        let mut opening = app.contours[0].clone();
+        opening.id = 2;
+        opening.kind = Kind::WallOpening;
+        opening.parent = Some(app.contours[0].id);
+        opening.points = vec![[1000., 0.], [2000., 0.]];
+        opening.placement.wall_opening_bottom_mm = 500.;
+        opening.placement.wall_opening_height_mm = 1000.;
+        app.contours.push(opening);
+        let surface = shell::Surface {
+            rigid_z_mm: 0.,
+            nodes: vec![],
+            display: vec![],
+            support: Some(app.contours[0].id),
+            material: Default::default(),
+        };
+        // The right side of the left full-height patch is interior below the
+        // sill and above the lintel. Only its middle is a real opening jamb.
+        assert_eq!(
+            source_boundary_parts(&app, &surface, [[1000., 0., 0.], [1000., 0., 3000.]]),
+            vec![[[1000., 0., 500.], [1000., 0., 1500.]]]
+        );
+        assert!(
+            source_boundary_parts(&app, &surface, [[1000., 0., 0.], [1000., 0., 500.]]).is_empty()
+        );
+        let geometry = app.wall_geometry(&app.contours[0]).unwrap();
+        assert_eq!(geometry.edges.len(), 8);
+        assert!(geometry.edges.iter().any(|edge| {
+            edge.iter().all(|p| p[2] == 500.)
+                && edge.iter().all(|p| (1000. ..=2000.).contains(&p[0]))
+        }));
+    }
+
+    #[test]
     fn source_ribbons_keep_wall_verticals_and_follow_visibility_flags() {
         let mut app = App::new_project();
         app.spatial.enabled = true;
@@ -965,6 +1056,20 @@ mod tests {
             &geometry(&app, &scene, [0.; 3], 4000., None, vec![0])
         ));
 
+        app.drawing_visibility.structure_edges = true;
+        let with_edges = geometry(&app, &scene, [0.; 3], 4000., None, vec![99]);
+        let black = vertex([0.; 3], STRUCTURE_EDGE_INK, [0.; 3], 4000.).color;
+        assert_eq!(
+            with_edges
+                .edges
+                .iter()
+                .filter(|e| e[0].color == black)
+                .count(),
+            5,
+            "only four wall edges and the column axis, without plate/beam outlines"
+        );
+        app.drawing_visibility.structure_edges = false;
+
         app.drawing_visibility.contours[2] = false;
         app.drawing_visibility.beam = false;
         app.view_visibility.contours.insert(app.contours[3].id);
@@ -980,7 +1085,7 @@ mod tests {
                 .iter()
                 .filter(|e| e[0].color == black)
                 .count(),
-            8
+            4
         );
         assert!(outlined.edges.iter().all(|e| e[0].color != wall));
     }

@@ -396,19 +396,23 @@ impl App {
                 return unique.into_iter().collect();
             }
             let mut out = vec![];
-            for ((_, z, foundation), nodes) in &groups {
+            // Walls on opposite sides of a slab can describe the same contact.
+            // The plate transfer is a single result for that set of physical nodes.
+            let mut contacts = std::collections::BTreeSet::new();
+            let groups = groups
+                .iter()
+                .filter(|((_, _, foundation), nodes)| *foundation || contacts.insert(*nodes))
+                .collect::<Vec<_>>();
+            let mut membership = vec![0; scene.xyz.len()];
+            for (_, nodes) in &groups {
+                for &n in *nodes {
+                    membership[n] += 1;
+                }
+            }
+            for ((_, _, foundation), nodes) in groups {
                 let total = nodes
                     .iter()
-                    .map(|&n| {
-                        let count = groups
-                            .iter()
-                            .filter(|((_, level, base), ns)| {
-                                level == z && base == foundation && ns.contains(&n)
-                            })
-                            .count()
-                            .max(1);
-                        value(n, *foundation) / count as f64
-                    })
+                    .map(|&n| value(n, *foundation) / membership[n] as f64)
                     .sum::<f64>();
                 out.extend(nodes.iter().map(|&n| (n, total)));
             }
@@ -472,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn spatial_wall_reaction_does_not_split_with_its_explicit_restraint() {
+    fn spatial_wall_reaction_counts_a_shared_plate_contact_once() {
         use crate::plan_trace::{fem, loads, model::LevelAnchor};
 
         let mut app = App::default();
@@ -519,6 +523,18 @@ mod tests {
                 contour(5, "Support", vec![[2000., 0.], [4000., 0.]]),
                 contour(6, "Restraint", vec![[2000., 0.], [4000., 0.]]),
             ];
+            app.building.floors.push(building::Floor {
+                id: 2,
+                name: "Этаж 2".into(),
+                elevation_mm: 3000.,
+                height_mm: 3000.,
+            });
+            for (id, lower) in [(7, 2), (8, 5)] {
+                let mut upper = app.contours.iter().find(|c| c.id == lower).unwrap().clone();
+                upper.id = id;
+                app.contours.push(upper);
+                app.building.contour_floors.insert(id, 2);
+            }
         }
         app.sync_building_objects();
         app.sync_stiffness_sources();
@@ -570,19 +586,28 @@ mod tests {
             .filter(|c| c.kind == Kind::Support)
             .collect::<Vec<_>>();
         assert!(!walls.is_empty());
+        let mut bases = 0;
         for wall in walls {
-            let base = scene.support_nodes[&wall.id]
-                .iter()
+            let base = scene
+                .support_nodes
+                .get(&wall.id)
+                .into_iter()
+                .flatten()
                 .copied()
                 .filter(|&n| scene.fixed.contains(&(3 * n + 2)))
                 .collect::<std::collections::BTreeSet<_>>();
+            if base.is_empty() {
+                continue;
+            }
+            bases += 1;
             let expected = -factor
                 * base
                     .iter()
                     .map(|&n| shell.restrained_reactions_kn[n][2])
                     .sum::<f64>();
+            let contacts = &app.fe_mesh.as_ref().unwrap().support_boundary[&wall.id];
             let upper_transfer = factor
-                * app.fe_mesh.as_ref().unwrap().support_boundary[&wall.id]
+                * contacts
                     .iter()
                     .map(|&n| shell.plate_transfer_kn[n])
                     .sum::<f64>();
@@ -595,11 +620,19 @@ mod tests {
                 wall.id,
                 displayed.first(),
             );
-            assert!(!base.is_empty());
             assert!((upper_transfer - expected).abs() < 1e-6);
             assert_eq!(displayed.len(), base.len());
             assert!(displayed.iter().all(|v| (v - expected).abs() < 1e-8));
+            for &node in contacts {
+                let labels = values
+                    .iter()
+                    .filter_map(|(n, v)| (*n == node).then_some(*v))
+                    .collect::<Vec<_>>();
+                assert_eq!(labels.len(), 1, "wall {}, node {node}", wall.id);
+                assert!((labels[0] - upper_transfer).abs() < 1e-8);
+            }
         }
+        assert_eq!(bases, 2);
 
         // Give one restraint an additional node outside the wall base. Its
         // independent reaction remains available after the common nodes are omitted.

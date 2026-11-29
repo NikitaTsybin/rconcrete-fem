@@ -45,7 +45,7 @@ fn world(g: &Group, p: P) -> [f64; 3] {
     ]
 }
 fn planar(g: &Group, p: [f64; 3]) -> bool {
-    ((p[0] - g.origin[0]) * g.axis[1] - (p[1] - g.origin[1]) * g.axis[0]).abs() < 1e-5
+    ((p[0] - g.origin[0]) * g.axis[1] - (p[1] - g.origin[1]) * g.axis[0]).abs() < GRID_EPS
 }
 
 /// The strip grid needs a rectangular domain and all contacts on its boundary.
@@ -373,7 +373,7 @@ pub(super) fn triangulate(
         let b = xyz(w.bottom[1]);
         let d = [b[0] - a[0], b[1] - a[1]];
         let l = d[0].hypot(d[1]);
-        if l < 1e-5 {
+        if l < GRID_EPS {
             return Err(format!("Стена {}: нулевой участок контакта", w.id));
         }
         for p in [a, b] {
@@ -485,8 +485,8 @@ pub(super) fn triangulate(
         type Envelope = rstar::AABB<[f64; 3]>;
         fn envelope(&self) -> Self::Envelope {
             rstar::AABB::from_corners(
-                std::array::from_fn(|a| self.ends[0][a].min(self.ends[1][a]) - 1e-5),
-                std::array::from_fn(|a| self.ends[0][a].max(self.ends[1][a]) + 1e-5),
+                std::array::from_fn(|a| self.ends[0][a].min(self.ends[1][a]) - GRID_EPS),
+                std::array::from_fn(|a| self.ends[0][a].max(self.ends[1][a]) + GRID_EPS),
             )
         }
     }
@@ -511,14 +511,14 @@ pub(super) fn triangulate(
             .collect::<Vec<_>>();
         let bounds = rstar::AABB::from_corners(
             std::array::from_fn(|a| {
-                points.iter().map(|p| p[a]).fold(f64::INFINITY, f64::min) - 1e-5
+                points.iter().map(|p| p[a]).fold(f64::INFINITY, f64::min) - GRID_EPS
             }),
             std::array::from_fn(|a| {
                 points
                     .iter()
                     .map(|p| p[a])
                     .fold(f64::NEG_INFINITY, f64::max)
-                    + 1e-5
+                    + GRID_EPS
             }),
         );
         let mut domain = MultiPolygon(vec![]);
@@ -555,8 +555,8 @@ pub(super) fn triangulate(
                             .filter(|p| {
                                 neighbours.iter().any(|&(id, lo, hi)| {
                                     id != g.id
-                                        && (p[0][1] + p[1][1]) * 0.5 >= lo - 1e-5
-                                        && (p[0][1] + p[1][1]) * 0.5 <= hi + 1e-5
+                                        && (p[0][1] + p[1][1]) * 0.5 >= lo - GRID_EPS
+                                        && (p[0][1] + p[1][1]) * 0.5 <= hi + GRID_EPS
                                 })
                             })
                             .map(|w| [w[0], w[1]]),
@@ -676,7 +676,7 @@ pub(super) fn triangulate(
         for e in edge_index.locate_in_envelope_intersecting(&bounds) {
             let a = xyz(e.nodes[0]);
             let b = xyz(e.nodes[1]);
-            if !planar(&g, a) || !planar(&g, b) || (a[2] - b[2]).abs() > 1e-5 {
+            if !planar(&g, a) || !planar(&g, b) || (a[2] - b[2]).abs() > GRID_EPS {
                 continue;
             }
             let [a, b] = [local(&g, a), local(&g, b)];
@@ -686,12 +686,12 @@ pub(super) fn triangulate(
                 let w = &data.walls[i];
                 let p = local(&g, xyz(w.bottom[0]));
                 let q = local(&g, xyz(w.bottom[1]));
-                if a[1] < p[1] - 1e-5 || a[1] > data.z[w.top[0]] + 1e-5 {
+                if a[1] < p[1] - GRID_EPS || a[1] > data.z[w.top[0]] + GRID_EPS {
                     continue;
                 }
                 let lo = a[0].min(b[0]).max(p[0].min(q[0]));
                 let hi = a[0].max(b[0]).min(p[0].max(q[0]));
-                if hi - lo > 1e-5 {
+                if hi - lo > GRID_EPS {
                     contacts.push([[lo, a[1]], [hi, a[1]]]);
                 }
             }
@@ -714,7 +714,7 @@ pub(super) fn triangulate(
             let e = &contact.ends;
             if planar(&g, e[0]) && planar(&g, e[1]) {
                 let p = e.map(|p| local(&g, p));
-                if (p[0][0] - p[1][0]).hypot(p[0][1] - p[1][1]) < 1e-5 {
+                if (p[0][0] - p[1][0]).hypot(p[0][1] - p[1][1]) < GRID_EPS {
                     if domain.intersects(&mini_fem::geo::Point::new(p[0][0], p[0][1])) {
                         pins.push(p[0]);
                         isolated_pins.push(p[0]);
@@ -757,7 +757,7 @@ pub(super) fn triangulate(
                         .filter(|&p| meshing::on_segment(p, [a, b])),
                 );
                 chain.sort_by(|p, q| along(p).total_cmp(&along(q)));
-                chain.dedup_by(|p, q| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-5);
+                chain.dedup_by(|p, q| (p[0] - q[0]).hypot(p[1] - q[1]) < GRID_EPS);
                 for w in chain.windows(2) {
                     let count = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / step)
                         .ceil()
@@ -809,7 +809,10 @@ pub(super) fn triangulate(
         let mut insert = |cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
                           p: P|
          -> Result<spade::handles::FixedVertexHandle, String> {
-            let key = ((p[0] / 1e-5).floor() as i64, (p[1] / 1e-5).floor() as i64);
+            let key = (
+                (p[0] / GRID_EPS).floor() as i64,
+                (p[1] / GRID_EPS).floor() as i64,
+            );
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for &h in registered
@@ -818,7 +821,7 @@ pub(super) fn triangulate(
                         .flatten()
                     {
                         let q = cdt.vertex(h).position();
-                        if (q.x - p[0]).hypot(q.y - p[1]) < 1e-5 {
+                        if (q.x - p[0]).hypot(q.y - p[1]) < GRID_EPS {
                             return Ok(h);
                         }
                     }
@@ -841,7 +844,7 @@ pub(super) fn triangulate(
                 ((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1]))
                     .total_cmp(&((q[0] - a[0]) * (b[0] - a[0]) + (q[1] - a[1]) * (b[1] - a[1])))
             });
-            pts.dedup_by(|p, q| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6);
+            pts.dedup_by(|p, q| (p[0] - q[0]).hypot(p[1] - q[1]) < GRID_EPS);
             for pair in pts.windows(2) {
                 let a = insert(&mut cdt, pair[0])?;
                 let b = insert(&mut cdt, pair[1])?;

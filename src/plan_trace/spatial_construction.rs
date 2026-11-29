@@ -1,6 +1,151 @@
 //! Construction uses the existing XY tools with an affine camera for the active storey.
 use super::*;
+#[cfg(test)]
+mod base_origin_tests {
+    use super::*;
+    #[test]
+    fn grid_origin_picks_a_locked_visible_vertex_in_oblique_and_edge_on_views() {
+        for edge_on in [false, true] {
+            let mut app = App::default();
+            app.building.enabled = true;
+            app.spatial.enabled = true;
+            app.begin(Kind::Support);
+            app.sketch_click([0., 1000.], false);
+            app.sketch_click([3000., 1000.], false);
+            app.finish();
+            app.cancel();
+            app.select_only(None);
+            app.set_kind_lock(Kind::Support, true);
+            app.grid_pick_origin = true;
+            let original = app.contours.clone();
+            let camera = (app.camera.center, app.camera.zoom, app.camera.plane);
+            let project = |[x, y, z]: [f64; 3]| {
+                if edge_on {
+                    (egui::pos2(100. + x as f32 * 0.1, 400. - z as f32 * 0.1), y)
+                } else {
+                    (
+                        egui::pos2(
+                            (100. + x * 0.1 + y * 0.04) as f32,
+                            (400. - y * 0.03 - z * 0.08) as f32,
+                        ),
+                        z + y * 0.01,
+                    )
+                }
+            };
+            let node = project([0., 1000., 3000.]).0;
+            let pointer = node + egui::vec2(3., 2.);
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                let mut consumed = false;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600., 500.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let (rect, response) = ui.allocate_exact_size(
+                                ui.available_size(),
+                                egui::Sense::click_and_drag(),
+                            );
+                            consumed = app.spatial_construction(ui, &response, rect, &project, &[]);
+                        });
+                    },
+                );
+                (output, consumed)
+            };
+            frame(&mut app, vec![]);
+            let highlighted = |o: &egui::FullOutput| {
+                o.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c) if c.center==node && c.stroke.color==Color32::YELLOW))
+            };
+            let (out, consumed) = frame(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+            assert!(consumed && highlighted(&out));
+            for pressed in [true, false] {
+                let (_, consumed) = frame(
+                    &mut app,
+                    vec![egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+                assert!(consumed);
+            }
+            assert_eq!(app.construction_grid.center, [0., 1000.]);
+            assert!(!app.grid_pick_origin);
+            assert_eq!(app.contours, original);
+            assert!(app.drag.is_none() && app.selected.is_none());
+            assert_eq!(
+                (app.camera.center, app.camera.zoom, app.camera.plane),
+                camera
+            );
+            app.grid_pick_origin = true;
+            app.view_visibility.contours.insert(original[0].id);
+            let (out, _) = frame(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+            assert!(!highlighted(&out));
+        }
+    }
+}
 impl App {
+    fn spatial_base_origin_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        projected: &[(Pos2, f64)],
+    ) -> bool {
+        if !self.grid_pick_origin && self.section_pick_origin.is_none() {
+            return false;
+        }
+        let pointer = response
+            .hover_pos()
+            .filter(|p| !self.toolbar_rect.is_some_and(|r| r.contains(*p)));
+        let snapped =
+            pointer.and_then(|p| self.spatial_vertex_snap(p, project, projected, rect, None));
+        let z = self.spatial_construction_z();
+        let plane = spatial_edit::plane_camera(project, z);
+        if let Some((_, world)) = snapped {
+            let at = project(world).0;
+            ui.painter()
+                .circle_stroke(at, 6., Stroke::new(2_f32, Color32::YELLOW));
+            ui.painter().circle_filled(at, 2., Color32::WHITE);
+        }
+        if let Some(pointer) = pointer {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            let world = snapped.map(|s| s.1).or_else(|| {
+                plane.map(|c| {
+                    let p = c.world(pointer, rect);
+                    [p[0], p[1], z]
+                })
+            });
+            if response.clicked_by(egui::PointerButton::Primary) {
+                if let Some(world) = world {
+                    if let Some(i) = self.section_pick_origin.take() {
+                        if let Some(section) = self.sections.planes.get_mut(i) {
+                            section.set_origin(i, world);
+                        }
+                        self.section_geometry_changed();
+                    } else {
+                        self.construction_grid.center = [world[0], world[1]];
+                        self.grid_pick_origin = false;
+                    }
+                }
+            }
+            if world.is_none() {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Выберите видимую вершину или поверните вид к плоскости этажа",
+                    egui::FontId::proportional(14.),
+                    Color32::LIGHT_BLUE,
+                );
+            }
+        }
+        true
+    }
     pub(super) fn spatial_construction_z(&self) -> f64 {
         if self.building.enabled {
             self.building.floor(self.building.active).elevation_mm
@@ -80,6 +225,13 @@ impl App {
                 }
             }
         };
+        for (id, z, outline) in self.column_rigid_outlines() {
+            if Some(id) != exclude {
+                for p in outline {
+                    consider([p[0], p[1], z]);
+                }
+            }
+        }
         for c in self
             .contours
             .iter()
@@ -151,6 +303,13 @@ impl App {
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
         projected: &[(Pos2, f64)],
     ) -> bool {
+        // Vertex picking also works when the XY plane is seen edge-on.
+        if self.spatial_base_origin_input(ui, response, rect, project, projected) {
+            return true;
+        }
+        if self.mode == Some(Kind::WallOpening) {
+            return self.spatial_wall_opening(ui, response, rect, project, projected);
+        }
         let drawing = self.mode.is_some();
         let z = self.spatial_construction_z();
         let origin = project([0., 0., z]).0;
@@ -185,47 +344,6 @@ impl App {
         let hovered = response
             .hover_pos()
             .filter(|p| !self.toolbar_rect.is_some_and(|r| r.contains(*p)));
-        let base_snap = if self.section_pick_origin.is_some() || self.grid_pick_origin {
-            hovered.and_then(|p| self.spatial_vertex_snap(p, project, projected, rect, None))
-        } else {
-            None
-        };
-        if let Some((_, world)) = base_snap {
-            let p = project(world).0;
-            ui.painter()
-                .circle_stroke(p, 6., egui::Stroke::new(2., Color32::YELLOW));
-            ui.painter().circle_filled(p, 2., Color32::WHITE);
-        }
-        if let Some(i) = self.section_pick_origin {
-            if let Some(p) = hovered {
-                if response.clicked() {
-                    let xy = camera.world(p, rect);
-                    let world = self
-                        .spatial_vertex_snap(p, project, projected, rect, None)
-                        .map(|s| s.1)
-                        .unwrap_or([xy[0], xy[1], z]);
-                    if let Some(plane) = self.sections.planes.get_mut(i) {
-                        plane.set_origin(i, world);
-                    }
-                    self.section_pick_origin = None;
-                    self.section_geometry_changed();
-                }
-            }
-            self.camera = saved;
-            return true;
-        }
-        if self.grid_pick_origin {
-            if let Some(p) = hovered {
-                if response.clicked() {
-                    self.construction_grid.center = base_snap
-                        .map(|s| s.0.point)
-                        .unwrap_or_else(|| camera.world(p, rect));
-                    self.grid_pick_origin = false;
-                }
-            }
-            self.camera = saved;
-            return true;
-        }
         self.dynamic_rect = Some(rect);
         self.hover_pick.surface = Some((rect, ui.layer_id()));
         let mut builder = spatial_depth::Builder::new(rect, projected);

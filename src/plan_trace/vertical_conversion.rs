@@ -88,6 +88,19 @@ impl App {
             return Err("Преобразование сейчас недоступно".into());
         }
         let movement_locked = self.movement_locked_contours();
+        if from == Kind::Support {
+            if let Some(wall) = self.contours.iter().find(|wall| {
+                wall.kind == from
+                    && self.operation_target(wall.id)
+                    && !movement_locked.contains(&wall.id)
+                    && self
+                        .contours
+                        .iter()
+                        .any(|c| c.kind == Kind::WallOpening && c.parent == Some(wall.id))
+            }) {
+                return Err(format!("Стена {} содержит отверстия. Преобразование в колонну недоступно, пока отверстия не удалены или не перенесены",wall.id));
+            }
+        }
         self.sync_stiffness_sources();
         let mut stiffness = self.stiffnesses.clone();
         let mut contours = self.contours.clone();
@@ -174,6 +187,28 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wall_opening_prevents_wall_to_column_without_orphaning_child() {
+        let mut app = App::default();
+        app.building.enabled = true;
+        let wall:Contour=serde_json::from_value(serde_json::json!({"id":1,"kind":"Support",
+            "points":[[0.,0.],[3000.,4000.]],"parent":null,"support_open":true,"load":null,"refinement":null,"curves":[]})).unwrap();
+        let mut hole = wall.clone();
+        hole.id = 2;
+        hole.kind = Kind::WallOpening;
+        hole.parent = Some(1);
+        hole.points = vec![[600., 800.], [1200., 1600.]];
+        app.contours = vec![wall, hole];
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        let before = app.contours.clone();
+        let error = app
+            .convert_vertical(Kind::Support, Kind::Column)
+            .unwrap_err();
+        assert!(error.contains("отверстия"));
+        assert_eq!(app.contours, before);
+        assert!(app.history.is_empty());
+    }
     #[test]
     fn rotated_wall_column_roundtrip_and_undo_preserve_material_and_levels() {
         let mut app = App::default();

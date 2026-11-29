@@ -5,7 +5,7 @@ pub struct Page {
     pub rgba: Vec<u8>,
     pub size_mm: [f64; 2],
 }
-fn parse(bytes: Vec<u8>) -> Result<hayro::hayro_syntax::Pdf, String> {
+pub(super) fn parse(bytes: Vec<u8>) -> Result<hayro::hayro_syntax::Pdf, String> {
     if bytes.len() > 64 * 1024 * 1024 {
         return Err("PDF превышает 64 МБ".into());
     }
@@ -69,6 +69,65 @@ fn decode_selected(bytes: Vec<u8>, selected: Option<usize>) -> Result<Vec<Page>,
     Ok(pages)
 }
 
+/// A fixed-size viewport; enlarging a page never allocates a full high-resolution raster.
+pub const TILE: u32 = 512;
+pub struct TileDocument(hayro::hayro_syntax::Pdf);
+impl TileDocument {
+    pub fn open(bytes: Vec<u8>) -> Result<Self, String> {
+        parse(bytes).map(Self)
+    }
+    pub fn render(&self, page: u32, level: u8, x: u32, y: u32) -> Result<Vec<u8>, String> {
+        use hayro::{hayro_interpret::InterpreterSettings, RenderCache, RenderSettings};
+        if level > 10 {
+            return Err("PDF: слишком большой масштаб".into());
+        }
+        let page = self
+            .0
+            .pages()
+            .get(page.checked_sub(1).ok_or("PDF: номер страницы")? as usize)
+            .ok_or("PDF: страница не найдена")?;
+        let (w, h) = page.render_dimensions();
+        if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+            return Err("PDF: размер страницы".into());
+        }
+        let scale = (2048u32 << level) as f32 / w.max(h);
+        if x as f32 >= w * scale || y as f32 >= h * scale {
+            return Err("PDF: фрагмент вне страницы".into());
+        }
+        let pixmap = hayro::render_region(
+            page,
+            &RenderCache::new(),
+            &InterpreterSettings::default(),
+            &RenderSettings {
+                x_scale: scale,
+                y_scale: scale,
+                width: Some(TILE as u16),
+                height: Some(TILE as u16),
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+            [x as f64, y as f64],
+        );
+        Ok(pixmap.data_as_u8_slice().to_vec())
+    }
+}
+#[cfg(target_arch = "wasm32")]
+thread_local! { static TILE_DOCUMENT: std::cell::RefCell<Option<TileDocument>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(target_arch = "wasm32")]
+pub fn worker_open(bytes: Vec<u8>) -> Result<(), String> {
+    let doc = TileDocument::open(bytes)?;
+    TILE_DOCUMENT.with(|d| *d.borrow_mut() = Some(doc));
+    Ok(())
+}
+#[cfg(target_arch = "wasm32")]
+pub fn worker_render(page: u32, level: u8, x: u32, y: u32) -> Result<Vec<u8>, String> {
+    TILE_DOCUMENT.with(|d| {
+        d.borrow()
+            .as_ref()
+            .ok_or("PDF не открыт")?
+            .render(page, level, x, y)
+    })
+}
+
 #[cfg(test)]
 pub(super) fn test_pdf(count: usize) -> Vec<u8> {
     let kids = (0..count)
@@ -118,6 +177,51 @@ pub(super) fn test_pdf(count: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_viewport_crops_vectors_at_high_resolution_and_keeps_fixed_allocation() {
+        let content = "1 0 0 rg 0 0 100 100 re f 0 0 1 rg 100 0 100 100 re f";
+        let original = String::from_utf8(test_pdf(1)).unwrap();
+        let old = "1 0 0 rg 0 0 200 100 re f";
+        // Rebuild xref offsets instead of relying on parser recovery.
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        assert!(original.contains(old));
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0];
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).bytes());
+        for n in &offsets[1..] {
+            bytes.extend(format!("{n:010} 00000 n \n").bytes());
+        }
+        bytes.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF",
+                offsets.len()
+            )
+            .bytes(),
+        );
+        let doc = TileDocument::open(bytes).unwrap();
+        for (x, color) in [(0, [255, 0, 0, 255]), (3072, [0, 0, 255, 255])] {
+            let tile = doc.render(1, 1, x, 0).unwrap();
+            assert_eq!(tile.len(), (TILE * TILE * 4) as usize);
+            assert_eq!(&tile[1000..1004], &color);
+        }
+        assert!(doc.render(1, 1, 4096, 0).is_err());
+        assert!(doc.render(0, 1, 0, 0).is_err());
+        assert!(doc.render(1, 11, 0, 0).is_err());
+    }
     #[test]
     fn page_decoder_renders_first_page_and_rejects_invalid_inputs() {
         let bytes = test_pdf(20);

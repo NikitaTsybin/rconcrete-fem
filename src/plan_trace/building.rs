@@ -1,5 +1,33 @@
 //! Source-only building composition. Floor IDs never depend on scene/FE indices.
 use super::*;
+
+#[cfg(test)]
+mod common_axis_floor_tests {
+    use super::*;
+    #[test]
+    fn deleting_the_first_floor_keeps_common_axes() {
+        let mut app = App::default();
+        app.building.enabled = true;
+        app.building.floors.push(Floor {
+            id: 2,
+            name: "Этаж 2".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        app.begin(Kind::Axis);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 0.], false);
+        app.cancel();
+        app.sync_building_objects();
+        let axis = app.contours[0].clone();
+        app.delete_floor_confirmed(1);
+        assert_eq!(app.building.floors.len(), 1);
+        assert_eq!(app.contours, vec![axis.clone()]);
+        assert_eq!(app.source_heights(&axis), vec![3000.]);
+        assert!(!app.building.contour_floors.contains_key(&axis.id));
+        assert!(app.selectable(&axis));
+    }
+}
 use std::collections::BTreeSet;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Floor {
@@ -125,7 +153,11 @@ impl Building {
         underlays: &[crate::plan_trace::underlay::Underlay],
     ) -> Self {
         let mut out = self.clone();
-        let contour_ids = contours.iter().map(|c| c.id).collect::<BTreeSet<_>>();
+        let contour_ids = contours
+            .iter()
+            .filter(|c| c.kind != Kind::Axis)
+            .map(|c| c.id)
+            .collect::<BTreeSet<_>>();
         let underlay_ids = underlays.iter().map(|u| u.id).collect::<BTreeSet<_>>();
         out.contour_floors.retain(|id, _| contour_ids.contains(id));
         out.underlay_floors
@@ -136,6 +168,7 @@ impl Building {
 
 #[derive(Default)]
 pub(super) struct ObjectSync {
+    pub(super) floor_instances: BTreeMap<u64, super::linked_floors::Snapshot>,
     initialized: bool,
     pub(super) revision: u64,
     enabled: bool,
@@ -145,7 +178,11 @@ pub(super) struct ObjectSync {
     owners: BTreeMap<u64, u64>,
     underlay_owners: BTreeMap<u64, u64>,
     linked_geometry: Vec<(usize, Contour)>,
+    live: BTreeMap<u64, usize>,
+    dependent_links: BTreeMap<u64, Vec<usize>>,
     mesh_size: f64,
+    #[cfg(test)]
+    last_bound_updates: Vec<u64>,
 }
 
 fn floor_geometry(floor: &Floor) -> (u64, u64, u64) {
@@ -166,8 +203,11 @@ fn contour_ownership(contour: &Contour) -> (u64, Option<u64>, Option<[u64; 2]>) 
 
 impl App {
     pub(super) fn sync_building_objects(&mut self) {
+        self.sync_floor_instances();
+        #[cfg(test)]
+        self.building_sync.last_bound_updates.clear();
         let synced = &self.building_sync;
-        if synced.initialized
+        let ownership_unchanged = synced.initialized
             && synced.enabled == self.building.enabled
             && synced
                 .floors
@@ -190,15 +230,51 @@ impl App {
                 .copied()
                 .eq(self.underlays.iter().map(|u| u.id))
             && synced.owners == self.building.contour_floors
-            && synced.underlay_owners == self.building.underlay_floors
-            && (synced.linked_geometry.is_empty()
-                || (synced.mesh_size == self.mesh_size
-                    && synced
-                        .linked_geometry
-                        .iter()
-                        .all(|(i, contour)| self.contours.get(*i) == Some(contour))))
-        {
-            return;
+            && synced.underlay_owners == self.building.underlay_floors;
+        if ownership_unchanged {
+            if synced.linked_geometry.is_empty() {
+                return;
+            }
+            // XY/level edits of one target do not change the ownership or
+            // tessellation of unrelated storeys. Recompute only its links.
+            let bound = if synced.mesh_size != self.mesh_size {
+                synced
+                    .dependent_links
+                    .values()
+                    .flatten()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+            } else {
+                synced
+                    .linked_geometry
+                    .iter()
+                    .filter(|(i, contour)| self.contours.get(*i) != Some(contour))
+                    .filter_map(|(_, contour)| synced.dependent_links.get(&contour.id))
+                    .flatten()
+                    .copied()
+                    .collect()
+            };
+            if bound.is_empty() {
+                return;
+            }
+            #[cfg(test)]
+            self.building_sync
+                .last_bound_updates
+                .extend(bound.iter().map(|&i| self.contours[i].id));
+            let live = std::mem::take(&mut self.building_sync.live);
+            let structural_change = self.sync_bound_rigid_links(&live, bound.into_iter().collect());
+            self.building_sync.live = live;
+            if !structural_change {
+                for (i, previous) in &mut self.building_sync.linked_geometry {
+                    if &self.contours[*i] != previous {
+                        previous.clone_from(&self.contours[*i]);
+                    }
+                }
+                self.building_sync.mesh_size = self.mesh_size;
+                return;
+            }
+            // A target can have changed kind without changing its ID. Removing
+            // the now invalid link also requires rebuilding all cached indices.
         }
         let floor_ids = self
             .building
@@ -222,9 +298,10 @@ impl App {
             .iter()
             .map(|u| u.id)
             .collect::<std::collections::BTreeSet<_>>();
-        self.building
-            .contour_floors
-            .retain(|id, _| live.contains_key(id));
+        self.building.contour_floors.retain(|id, _| {
+            live.get(id)
+                .is_some_and(|&i| self.contours[i].kind != Kind::Axis)
+        });
         self.building
             .underlay_floors
             .retain(|id, _| underlays.contains(id));
@@ -241,6 +318,9 @@ impl App {
         let underlay_count = self.building.underlay_floors.len();
         let mut bound_links = Vec::new();
         for (i, c) in self.contours.iter().enumerate() {
+            if c.kind == Kind::Axis {
+                continue;
+            }
             if c.placement.rigid_link_targets.is_some() {
                 bound_links.push(i);
             }
@@ -254,6 +334,10 @@ impl App {
                 .or_insert(inherited);
         }
         if !bound_links.is_empty() {
+            #[cfg(test)]
+            self.building_sync
+                .last_bound_updates
+                .extend(bound_links.iter().map(|&i| self.contours[i].id));
             self.sync_bound_rigid_links(&live, bound_links);
         }
         for u in &self.underlays {
@@ -291,14 +375,20 @@ impl App {
             .underlay_owners
             .clone_from(&self.building.underlay_floors);
         synced.linked_geometry.clear();
+        synced.live.clear();
+        synced.dependent_links.clear();
         if !linked_ids.is_empty() {
-            synced.linked_geometry.extend(
-                self.contours
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| linked_ids.contains(&c.id))
-                    .map(|(i, c)| (i, c.clone())),
-            );
+            for (i, c) in self.contours.iter().enumerate() {
+                if linked_ids.contains(&c.id) {
+                    synced.live.insert(c.id, i);
+                    synced.linked_geometry.push((i, c.clone()));
+                }
+                if let Some([a, b]) = c.placement.rigid_link_targets {
+                    for id in BTreeSet::from([c.id, a, b]) {
+                        synced.dependent_links.entry(id).or_default().push(i);
+                    }
+                }
+            }
         }
         synced.mesh_size = self.mesh_size;
     }
@@ -355,6 +445,26 @@ impl App {
         }
     }
     fn source_heights_in(&self, c: &Contour, building: &Building) -> Vec<f64> {
+        if c.kind == Kind::Axis {
+            return vec![if building.enabled {
+                building.floor(building.active).elevation_mm
+            } else {
+                0.
+            }];
+        }
+        if c.kind == Kind::WallOpening {
+            if let Some(parent) = c.parent.and_then(|id| self.view_contour(id)) {
+                let z = self.source_heights_in(parent, building);
+                if let Ok(face) =
+                    crate::plan_trace::wall_openings::opening_face(c, [z[0], *z.last().unwrap()])
+                {
+                    return vec![face[0][2], face[2][2]];
+                }
+                let bottom = z[0] + c.placement.wall_opening_bottom_mm;
+                return vec![bottom, bottom + c.placement.wall_opening_height_mm];
+            }
+            return vec![0., c.placement.wall_opening_height_mm];
+        }
         let c = if matches!(
             c.kind,
             Kind::Hole | Kind::MeshRegion | Kind::LoadHole | Kind::Punching
@@ -380,7 +490,7 @@ impl App {
             [0., building.floors[0].height_mm]
         };
         if c.kind == Kind::Support {
-            if !building.enabled {
+            if !building.enabled && c.placement.levels_default() {
                 return self.support_height.extent().to_vec();
             }
             return c.placement.wall(extent).to_vec();
@@ -406,7 +516,8 @@ impl App {
     ) -> bool {
         let locked = self.movement_locked_contours();
         self.contours.iter().any(|c| {
-            locked.contains(&c.id)
+            c.kind != Kind::Axis
+                && locked.contains(&c.id)
                 && !removed.contains(&c.id)
                 && self.source_heights_in(c, before) != self.source_heights_in(c, after)
         })
@@ -429,6 +540,9 @@ impl App {
             .is_none_or(|id| self.floor_underlay_visible(id))
     }
     pub(super) fn on_view_floor(&self, c: &Contour) -> bool {
+        if c.kind == Kind::Axis {
+            return true;
+        }
         if !self.building.floor_visible(self.building.owner(c.id)) {
             return false;
         }
@@ -481,7 +595,9 @@ impl App {
         }
     }
     pub(super) fn on_active_floor(&self, c: &Contour) -> bool {
-        !self.building.enabled || self.building.owner(c.id) == self.building.active
+        c.kind == Kind::Axis
+            || !self.building.enabled
+            || self.building.owner(c.id) == self.building.active
     }
     pub(super) fn floor_contours(&self) -> Vec<Contour> {
         self.contours
@@ -491,6 +607,9 @@ impl App {
             .collect()
     }
     pub(super) fn on_list_floor(&self, c: &Contour) -> bool {
+        if c.kind == Kind::Axis {
+            return false;
+        }
         self.floor_list
             .is_none_or(|id| self.building.owner(c.id) == id)
     }
@@ -562,10 +681,20 @@ impl App {
         {
             return;
         }
+        self.delete_floor_confirmed(id);
+    }
+    fn delete_floor_confirmed(&mut self, id: u64) {
+        if self.input_locked
+            || self.building.floors.len() <= 1
+            || !self.building.floors.iter().any(|f| f.id == id)
+        {
+            return;
+        }
+        let name = self.building.floor(id).name.clone();
         let mut ids = self
             .contours
             .iter()
-            .filter(|c| self.building.owner(c.id) == id)
+            .filter(|c| c.kind != Kind::Axis && self.building.owner(c.id) == id)
             .map(|c| c.id)
             .collect::<BTreeSet<_>>();
         loop {
@@ -855,11 +984,12 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     };
     (p - (a + d * t)).length()
 }
-fn face_hit(points: &[Pos2], p: Pos2) -> bool {
+fn face_hit(points: &[Pos2], p: Pos2, include_interior: bool) -> bool {
     points
         .windows(2)
         .any(|w| segment_distance(p, w[0], w[1]) < 7.)
-        || (points.len() > 2
+        || (include_interior
+            && points.len() > 2
             && geometry::inside(
                 [p.x as f64, p.y as f64],
                 &points
@@ -917,6 +1047,77 @@ pub(super) fn face_frame(points: &[Pos2], r: Rect, window: bool) -> bool {
 }
 
 impl App {
+    /// Source geometry is drawn on every frame, independently of input picking.
+    pub(super) fn spatial_source_line_vertices(
+        &self,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        rect: Rect,
+        projected: &[(Pos2, f64)],
+    ) -> Vec<spatial_depth::Vertex> {
+        let mut builder = spatial_depth::Builder::new(rect, projected);
+        if self.building.enabled {
+            for c in self.contours.iter().filter(|c| {
+                self.contour_visible(c)
+                    && !punching::is_punching(c)
+                    && !c.kind.is_load()
+                    && c.kind != Kind::Triangulation
+                    && !matches!(
+                        c.kind,
+                        Kind::Slab
+                            | Kind::Hole
+                            | Kind::WallOpening
+                            | Kind::Support
+                            | Kind::Beam
+                            | Kind::Restraint
+                            | Kind::RigidLink
+                            | Kind::Foundation
+                    )
+            }) {
+                let z = self.source_heights(c)[0];
+                let ink = self.source_ink(c);
+                let mut path = c.points.clone();
+                if c.closed() && !path.is_empty() {
+                    path.push(path[0]);
+                }
+                for edge in path.windows(2) {
+                    if c.kind == Kind::Axis {
+                        for line in axes::segments(
+                            project([edge[0][0], edge[0][1], z]),
+                            project([edge[1][0], edge[1][1], z]),
+                            rect,
+                        ) {
+                            builder.line(line, c.line_width(1.5), ink);
+                        }
+                        continue;
+                    }
+                    builder.line(
+                        [
+                            project([edge[0][0], edge[0][1], z]),
+                            project([edge[1][0], edge[1][1], z]),
+                        ],
+                        c.line_width(1.5),
+                        ink,
+                    );
+                }
+            }
+        }
+        builder.vertices
+    }
+    pub(super) fn paint_spatial_source_lines(
+        &self,
+        painter: &egui::Painter,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        rect: Rect,
+        projected: &[(Pos2, f64)],
+    ) {
+        let vertices = self.spatial_source_line_vertices(project, rect, projected);
+        spatial_depth::paint_layer(
+            painter,
+            rect,
+            std::sync::Arc::new(vertices),
+            spatial_depth::Layer::Auxiliary,
+        );
+    }
     pub(super) fn spatial_source_interaction(
         &mut self,
         ui: &mut egui::Ui,
@@ -997,47 +1198,10 @@ impl App {
             }
             return;
         }
-        if self.building.enabled {
-            for c in self.contours.iter().filter(|c| {
-                self.contour_visible(c)
-                    && !punching::is_punching(c)
-                    && !c.kind.is_load()
-                    && c.kind != Kind::Triangulation
-                    && !matches!(
-                        c.kind,
-                        Kind::Slab
-                            | Kind::Hole
-                            | Kind::Support
-                            | Kind::Beam
-                            | Kind::Restraint
-                            | Kind::RigidLink
-                            | Kind::Foundation
-                    )
-            }) {
-                let z = self.source_heights(c)[0];
-                let ink = self.object_ink(c.id, c.kind);
-                let mut path = c.points.clone();
-                if c.closed() && !path.is_empty() {
-                    path.push(path[0]);
-                }
-                for edge in path.windows(2) {
-                    ui.painter().line_segment(
-                        [
-                            project([edge[0][0], edge[0][1], z]).0,
-                            project([edge[1][0], edge[1][1], z]).0,
-                        ],
-                        Stroke::new(1.5_f32, ink),
-                    );
-                }
-                if c.kind == Kind::LoadPoint {
-                    if let Some(p) = path.first() {
-                        ui.painter().circle_stroke(
-                            project([p[0], p[1], z]).0,
-                            5.,
-                            Stroke::new(1.5_f32, ink),
-                        );
-                    }
-                }
+        let mut rigid_outlines = BTreeMap::<u64, Vec<_>>::new();
+        if !self.drawing_visibility.columns && !self.drawing_visibility.support_extents {
+            for (id, z, outline) in self.column_rigid_outlines() {
+                rigid_outlines.entry(id).or_default().push((z, outline));
             }
         }
         let mut polygons = vec![];
@@ -1049,7 +1213,16 @@ impl App {
                     path.push(path[0]);
                 }
                 for e in path.windows(2) {
-                    let [dx, dy, dz] = spatial_loads::offset(self, c);
+                    let [dx, dy, dz] = if c.kind == Kind::LoadLine {
+                        spatial_loads::line_offset(
+                            self,
+                            c,
+                            [e[0][0], e[0][1], z],
+                            [e[1][0], e[1][1], z],
+                        )
+                    } else {
+                        spatial_loads::offset(self, c)
+                    };
                     polygons.push((
                         c.id,
                         [
@@ -1070,13 +1243,8 @@ impl App {
                     if let Some(load) = c.load.as_ref().filter(|l| l.moment) {
                         let axis = load.direction.index();
                         let tail = if axis == 2 { -delta[axis] } else { delta[axis] };
-                        spatial_loads::arrow(anchor, axis, tail, true, |triangle| {
-                            polygons.push((
-                                c.id,
-                                [triangle[0], triangle[1], triangle[2], triangle[0]]
-                                    .map(project)
-                                    .to_vec(),
-                            ));
+                        spatial_loads::moment_pick_faces(anchor, axis, tail, |face| {
+                            polygons.push((c.id, face.iter().copied().map(project).collect()));
                         });
                     } else {
                         let tail = std::array::from_fn(|axis| anchor[axis] + delta[axis]);
@@ -1089,6 +1257,19 @@ impl App {
                 path.push(path[0]);
             }
             if c.kind == Kind::Column {
+                if !self.drawing_visibility.columns && !self.drawing_visibility.support_extents {
+                    for (z, outline) in rigid_outlines.get(&c.id).into_iter().flatten() {
+                        polygons.push((
+                            c.id,
+                            outline
+                                .iter()
+                                .chain(outline.first())
+                                .map(|p| project([p[0], p[1], *z]))
+                                .collect(),
+                        ));
+                    }
+                    continue;
+                }
                 if let (Some(&p), Some(section)) =
                     (c.points.first(), self.support_height.columns.get(&c.id))
                 {
@@ -1130,7 +1311,24 @@ impl App {
                     path.windows(2)
                         .map(|e| (c.id, vec![project(e[0]), project(e[1])])),
                 );
-            } else if matches!(c.kind, Kind::Support | Kind::RigidLink) {
+            } else if c.kind == Kind::WallOpening {
+                if let Ok(face) = self.wall_opening_face(c) {
+                    polygons.push((
+                        c.id,
+                        face.into_iter().chain([face[0]]).map(project).collect(),
+                    ));
+                }
+            } else if c.kind == Kind::Support {
+                if let Ok(geometry) = self.wall_geometry(c) {
+                    for patch in &geometry.patches {
+                        let face = patch.corners();
+                        polygons.push((
+                            c.id,
+                            face.into_iter().chain([face[0]]).map(project).collect(),
+                        ));
+                    }
+                }
+            } else if c.kind == Kind::RigidLink {
                 let heights = self.source_heights(c);
                 let [lo, hi] = [heights[0], heights[1]];
                 for edge in path.windows(2) {
@@ -1165,11 +1363,15 @@ impl App {
                 .collect();
         }
         let mut selected_outline = spatial_depth::Builder::new(rect, projected);
+        let mut selected_wall_outlines = BTreeSet::new();
         let mut candidates = BTreeMap::<u64, f64>::new();
         for (id, face) in &polygons {
             let points = face.iter().map(|p| p.0).collect::<Vec<_>>();
             if let Some(at) = at {
-                if face_hit(&points, at)
+                let include_interior = self
+                    .view_contour(*id)
+                    .is_none_or(|c| c.kind != Kind::Slab || self.drawing_visibility.fill);
+                if face_hit(&points, at, include_interior)
                     && !self
                         .view_contour(*id)
                         .is_some_and(|c| c.kind.is_restraint())
@@ -1188,6 +1390,16 @@ impl App {
                         || matches!(c.kind, Kind::Triangulation | Kind::Restraint)
                 })
             {
+                if let Some(wall) = self.view_contour(*id).filter(|c| c.kind == Kind::Support) {
+                    if selected_wall_outlines.insert(*id) {
+                        if let Ok(geometry) = self.wall_geometry(wall) {
+                            for &edge in &geometry.edges {
+                                selected_outline.line(edge.map(project), 2., Color32::YELLOW);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for edge in face.windows(2) {
                     selected_outline.line([edge[0], edge[1]], 2., Color32::YELLOW);
                 }
@@ -1340,7 +1552,12 @@ impl App {
                     egui::Id::new(("source_3d_object", id)),
                     |ui| {
                         ui.label(format!("{} · {}", c.kind.label(), c.id));
-                        if self.building.enabled {
+                        if c.kind == Kind::Axis {
+                            ui.label(format!(
+                                "Общие оси проекта · Z={} мм",
+                                self.display_text.number(self.source_heights(c)[0])
+                            ));
+                        } else if self.building.enabled {
                             let floor = self.building.floor(self.building.owner(c.id));
                             ui.label(format!(
                                 "Этаж: {} · Z={} мм",
@@ -1509,6 +1726,92 @@ mod tests {
         b
     }
     #[test]
+    fn bound_link_sync_updates_only_changed_targets_and_preserves_structural_refresh() {
+        let contour = |id, kind, points: Vec<Point>| {
+            serde_json::from_value::<Contour>(serde_json::json!({
+                "id": id, "kind": kind, "points": points, "support_open": true, "curves": []
+            }))
+            .unwrap()
+        };
+        let mut app = App::new_project();
+        app.contours = vec![
+            contour(1, Kind::Support, vec![[0., 0.], [3000., 0.]]),
+            contour(2, Kind::Column, vec![[800., 500.]]),
+            contour(3, Kind::Column, vec![[2500., 400.]]),
+        ];
+        app.next_id = 4;
+        app.sync_building_objects();
+        app.add_bound_rigid_links(1, &[2, 3]).unwrap();
+        app.sync_building_objects();
+        let originals = app.contours.clone();
+        let revision = app.building_sync.revision;
+        let source_revision = app.spatial.source_revision;
+        app.spatial.cache = Some((
+            0,
+            app.support_height.clone(),
+            originals.clone(),
+            false,
+            crate::plan_trace::fem::shell::Scene::default(),
+        ));
+        app.spatial.world_cache.borrow_mut().replace((
+            vec![],
+            std::sync::Arc::new(spatial_world::Geometry {
+                faces: Default::default(),
+                edges: Default::default(),
+                direction_labels: vec![],
+            }),
+        ));
+        app.history.push(originals.clone());
+        app.contours[1].translate([100., 200.]).unwrap();
+        app.sync_building_objects();
+        assert_eq!(app.building_sync.last_bound_updates, [4]);
+        assert_eq!(app.contours[3].points, [[900., 700.], [900., 0.]]);
+        assert_eq!(app.contours[4], originals[4]);
+        assert_eq!(app.building_sync.revision, revision);
+        assert_eq!(app.spatial.source_revision, source_revision);
+        assert!(app.spatial.cache.is_some());
+        assert!(app.spatial.world_cache.borrow().is_none());
+        app.sync_building_objects();
+        assert!(app.building_sync.last_bound_updates.is_empty());
+        app.undo();
+        assert_eq!(app.contours, originals);
+        assert_eq!(app.building_sync.last_bound_updates, [4]);
+        assert_eq!(app.building_sync.revision, revision);
+
+        app.select_only(Some(2));
+        app.remove();
+        app.sync_building_objects();
+        assert!(!app.contours.iter().any(|c| [2, 4].contains(&c.id)));
+        assert!(app.contours.iter().any(|c| c.id == 5));
+        assert_ne!(app.building_sync.revision, revision);
+        app.undo();
+        assert_eq!(app.contours, originals);
+
+        // Rebinding replaces the reverse index. The old target must no longer
+        // trigger this link, while moving the new shared target updates both.
+        app.contours[3].placement.rigid_link_targets = Some([3, 1]);
+        let revision = app.building_sync.revision;
+        app.sync_building_objects();
+        assert_ne!(app.building_sync.revision, revision);
+        app.contours[1].translate([50., 0.]).unwrap();
+        app.sync_building_objects();
+        assert!(app.building_sync.last_bound_updates.is_empty());
+        app.contours[2].translate([50., 0.]).unwrap();
+        app.sync_building_objects();
+        assert_eq!(app.building_sync.last_bound_updates, [4, 5]);
+        assert_eq!(app.contours[3].points, app.contours[4].points);
+
+        // A converted target keeps its ID, but is no longer a column.
+        let revision = app.building_sync.revision;
+        app.contours[2].kind = Kind::Beam;
+        app.contours[2].points.push([3000., 400.]);
+        app.sync_building_objects();
+        assert_eq!(app.contours.len(), 3);
+        assert_ne!(app.building_sync.revision, revision);
+        app.sync_building_objects();
+        assert!(app.building_sync.last_bound_updates.is_empty());
+    }
+    #[test]
     fn floor_order_extents_validation_and_stable_ids() {
         let mut b = two_floors();
         b.floors.reverse();
@@ -1562,6 +1865,11 @@ mod tests {
         app.change_floor(1);
         app.select_only(None);
         let id = app.contours[0].id;
+        for fill in [false, true] {
+            app.drawing_visibility.fill = fill;
+            assert_eq!(app.hit_contour(&app.contours[0], [100., 100.], 1.), fill);
+            assert!(app.hit_contour(&app.contours[0], [50., 100.], 1.));
+        }
         let ctx = egui::Context::default();
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
             let _ = ctx.run(
@@ -1597,6 +1905,20 @@ mod tests {
         };
         frame(&mut app, vec![]);
         let at = Pos2::new(100., 100.);
+        app.drawing_visibility.fill = false;
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert!(!app.spatial.hover_ids.contains(&id));
+        frame(&mut app, vec![button(at, true)]);
+        frame(&mut app, vec![button(at, false)]);
+        assert!(!app.is_selected(id));
+        let edge = Pos2::new(50., 100.);
+        frame(&mut app, vec![egui::Event::PointerMoved(edge)]);
+        assert!(app.spatial.hover_ids.contains(&id));
+        frame(&mut app, vec![button(edge, true)]);
+        frame(&mut app, vec![button(edge, false)]);
+        assert!(app.is_selected(id));
+        app.select_only(None);
+        app.drawing_visibility.fill = true;
         frame(
             &mut app,
             vec![egui::Event::PointerMoved(at), button(at, true)],
@@ -1611,6 +1933,7 @@ mod tests {
         frame(&mut app, vec![button(empty, false)]);
         assert!(app.is_selected(id));
         app.select_only(None);
+        app.drawing_visibility.fill = false;
         let from = Pos2::new(20., 20.);
         let to = Pos2::new(240., 200.);
         frame(

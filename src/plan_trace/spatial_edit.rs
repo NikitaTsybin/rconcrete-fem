@@ -47,16 +47,203 @@ fn on_view_plane(
     }))
 }
 
+#[cfg(test)]
+mod wall_opening_parent_tests {
+    use super::*;
+    fn fixture() -> App {
+        let mut app = App::default();
+        app.building.enabled = true;
+        let wall: Contour = serde_json::from_value(serde_json::json!({
+            "id":1,"kind":"Support","points":[[10.,20.],[3010.,4020.]],
+            "parent":null,"support_open":true,"load":null,"refinement":null,"curves":[]
+        }))
+        .unwrap();
+        let mut hole = wall.clone();
+        hole.id = 2;
+        hole.kind = Kind::WallOpening;
+        hole.parent = Some(1);
+        hole.points = vec![[610., 820.], [1210., 1620.]];
+        hole.placement.wall_opening_bottom_mm = 500.;
+        hole.placement.wall_opening_height_mm = 1000.;
+        app.contours = vec![wall, hole];
+        app.next_id = 3;
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        app
+    }
+    #[test]
+    fn wall_opening_parent_drag_preserves_physical_stations_and_undo() {
+        let mut app = fixture();
+        let before = app.contours.clone();
+        app.drag = Some(VertexDrag {
+            id: 1,
+            vertex: Some(1),
+            edge: None,
+            anchor: before[0].points[1],
+            original: before[0].clone(),
+            before: before.clone(),
+        });
+        let mut wall = before[0].clone();
+        wall.points[1] = [4010., 3020.];
+        app.apply_spatial_drag(wall, Ok(()));
+        assert!(app.status.is_empty(), "{}", app.status);
+        assert_eq!(app.contours[1].points, vec![[810., 620.], [1610., 1220.]]);
+        let axis = crate::plan_trace::wall_openings::resolve(
+            &app.contours[1],
+            &app.contours[0],
+            [0., 3000.],
+        )
+        .unwrap();
+        assert!((axis.s[0] - 1000.).abs() < 1e-8 && (axis.s[1] - 2000.).abs() < 1e-8);
+        app.history.push(app.drag.take().unwrap().before);
+        app.undo();
+        assert_eq!(app.contours, before);
+    }
+    #[test]
+    fn wall_opening_parent_drag_rejects_shortening_locked_child_and_off_axis_edit() {
+        let mut app = fixture();
+        let before = app.contours.clone();
+        let mut short = before[0].clone();
+        short.points[1] = [910., 1220.];
+        app.apply_spatial_drag(short, Ok(()));
+        assert_eq!(app.contours, before);
+        assert!(!app.status.is_empty());
+        app.contours[1].placement.movement_locked = true;
+        let locked = app.contours.clone();
+        let mut moved = locked[0].clone();
+        moved.translate([100., 200.]).unwrap();
+        app.apply_spatial_drag(moved, Ok(()));
+        assert_eq!(app.contours, locked);
+        app.contours[1].placement.movement_locked = false;
+        let mut hole = app.contours[1].clone();
+        hole.translate([20., 0.]).unwrap();
+        let original = app.contours.clone();
+        app.apply_spatial_drag(hole, Ok(()));
+        assert_eq!(app.contours, original);
+        assert!(app.history.is_empty());
+    }
+}
+
 impl App {
+    /// Stage dependent openings before validation/commit. Callers own the
+    /// surrounding edit and undo; a failed remap never mutates the live model.
+    pub(super) fn remap_wall_opening_children(
+        &self,
+        before: &[Contour],
+        after: &mut [Contour],
+    ) -> Result<(), String> {
+        if !before.iter().any(|c| c.kind == Kind::WallOpening) {
+            return Ok(());
+        }
+        let old_walls = before
+            .iter()
+            .filter(|c| c.kind == Kind::Support)
+            .map(|c| (c.id, c))
+            .collect::<BTreeMap<_, _>>();
+        let new_walls = after
+            .iter()
+            .filter(|c| c.kind == Kind::Support)
+            .map(|c| (c.id, c.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let locked = self.movement_locked_contours();
+        for old in before.iter().filter(|c| c.kind == Kind::WallOpening) {
+            let Some(parent) = old.parent else { continue };
+            let Some(old_wall) = old_walls.get(&parent) else {
+                continue;
+            };
+            let Some(new_wall) = new_walls.get(&parent) else {
+                if after.iter().any(|c| c.id == old.id) {
+                    return Err(format!(
+                        "Стена {parent} содержит отверстие {}. Сначала удалите или перенесите его",
+                        old.id
+                    ));
+                }
+                continue;
+            };
+            if old_wall.points == new_wall.points && old_wall.curves == new_wall.curves {
+                continue;
+            }
+            let Some(child) = after
+                .iter_mut()
+                .find(|c| c.id == old.id && c.parent == Some(parent))
+            else {
+                continue;
+            };
+            let expected = crate::plan_trace::wall_openings::remap_axis(old, old_wall, new_wall)
+                .map_err(|e| format!("Отверстие {}: {e}", old.id))?
+                .to_vec();
+            if expected != old.points
+                && (locked.contains(&old.id) || self.is_kind_locked(Kind::WallOpening))
+            {
+                return Err(format!(
+                    "Отверстие {} заблокировано; перемещение его стены отменено",
+                    old.id
+                ));
+            }
+            child.points = expected;
+            child.curves.clear();
+        }
+        Ok(())
+    }
+
     fn apply_spatial_drag(&mut self, c: Contour, moved: Result<(), String>) {
-        match moved.and_then(|_| model::validate_candidate(&self.contours, &c)) {
+        let mut dependent = Vec::new();
+        let prepared = moved.and_then(|_| {
+            if c.kind == Kind::Support
+                && self
+                    .contours
+                    .iter()
+                    .any(|h| h.kind == Kind::WallOpening && h.parent == Some(c.id))
+            {
+                let before = self
+                    .drag
+                    .as_ref()
+                    .filter(|d| d.id == c.id)
+                    .map_or(self.contours.as_slice(), |d| d.before.as_slice());
+                let mut after = self.contours.clone();
+                let index = after
+                    .iter()
+                    .position(|old| old.id == c.id)
+                    .ok_or("Стена больше не существует")?;
+                after[index] = c.clone();
+                self.remap_wall_opening_children(before, &mut after)?;
+                model::validate_candidate(&after, &c)?;
+                for child in after
+                    .iter()
+                    .filter(|h| h.kind == Kind::WallOpening && h.parent == Some(c.id))
+                {
+                    model::validate_candidate(&after, child)?;
+                    dependent.push(child.clone());
+                }
+                Ok(())
+            } else {
+                model::validate_candidate(&self.contours, &c)
+            }
+        });
+        match prepared {
             Ok(()) => {
-                if self.contours.iter().find(|x| x.id == c.id) != Some(&c) {
-                    if c.kind.affects_calculation() {
+                if let Some(index) = self.contours.iter().position(|x| x.id == c.id && *x != c) {
+                    let first_update = self.drag.as_ref().is_none_or(|drag| {
+                        drag.id != c.id || self.contours[index] == drag.original
+                    });
+                    let has_derived = self.fe_mesh.is_some()
+                        || !self.mesh_input.is_empty()
+                        || self.mesh_job.is_some()
+                        || self.analysis.is_some()
+                        || self.analysis_input.is_some()
+                        || self.analysis_job.is_some()
+                        || self.alternative_job.is_some()
+                        || self.solver_cancel.is_some();
+                    if c.kind.affects_calculation() && (first_update || has_derived) {
                         self.clear_mesh();
                     }
-                    if let Some(old) = self.contours.iter_mut().find(|x| x.id == c.id) {
-                        *old = c;
+                    self.contours[index] = c;
+                    for child in dependent {
+                        if let Some(target) =
+                            self.contours.iter_mut().find(|old| old.id == child.id)
+                        {
+                            *target = child;
+                        }
                     }
                     self.slab_cache = None;
                     self.invalidate_scene_buffers();
@@ -68,6 +255,9 @@ impl App {
     }
 
     fn activate_edit_floor(&mut self, id: u64) {
+        if self.view_contour(id).is_some_and(|c| c.kind == Kind::Axis) {
+            return;
+        }
         if self.building.enabled {
             let floor = self.building.owner(id);
             if self.building.active != floor {
@@ -128,13 +318,17 @@ impl App {
         let mut builder = spatial_depth::Builder::new(rect, projected);
         // (distance, node-before-midpoint, depth, contour, handle/edge, XY, planeZ)
         let mut hit = None::<(f32, bool, f64, u64, usize, Point, f64)>;
+        let mut rigid_outlines = BTreeMap::<u64, Vec<_>>::new();
+        for (id, z, outline) in self.column_rigid_outlines() {
+            rigid_outlines.entry(id).or_default().push((z, outline));
+        }
         for c in self.contours.iter().filter(|c| {
             self.is_selected(c.id)
                 && self.selectable(c)
                 && self.contour_editable(c.id)
                 && !movement_locked.contains(&c.id)
         }) {
-            let handles = if c.is_free_beam() {
+            let mut handles = if c.is_free_beam() {
                 let path = self.source_beam_path(c);
                 path.iter()
                     .copied()
@@ -149,7 +343,12 @@ impl App {
                     }))
                     .collect::<Vec<_>>()
             } else {
-                let vertices = c.handles();
+                let mut vertices = c.handles();
+                if c.kind == Kind::Column && self.drawing_visibility.support_extents {
+                    if let Some(section) = self.support_height.columns.get(&c.id) {
+                        vertices.extend(crate::plan_trace::columns::section_corners(c, section));
+                    }
+                }
                 let edges = c.straight_edges();
                 self.source_heights(c)
                     .into_iter()
@@ -157,13 +356,20 @@ impl App {
                         vertices
                             .iter()
                             .enumerate()
-                            .map(move |(i, &[x, y])| (true, i, [x, y, z]))
+                            .map(move |(i, &[x, y])| {
+                                (true, if c.kind == Kind::Column { 0 } else { i }, [x, y, z])
+                            })
                             .chain(edges.iter().map(move |&(i, a, b)| {
                                 (false, i, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, z])
                             }))
                     })
                     .collect()
             };
+            if c.kind == Kind::Column {
+                for (z, outline) in rigid_outlines.get(&c.id).into_iter().flatten() {
+                    handles.extend(outline.iter().map(|p| (true, 0, [p[0], p[1], *z])));
+                }
+            }
             for (vertex, index, [x, y, z]) in handles {
                 let p = [x, y];
                 if !self.sections.contains([x, y, z]) {
@@ -220,12 +426,15 @@ impl App {
         {
             if let Some((_, vertex, _, id, index, anchor, z)) = hit {
                 if let Some(c) = self.contours.iter().find(|c| c.id == id).cloned() {
+                    if c.kind == Kind::Column {
+                        self.begin_column_drag_spiders(id);
+                    }
                     self.spatial.lock_edit_camera();
                     self.activate_edit_floor(id);
                     self.spatial.edit_plane_z = z;
                     self.drag = Some(VertexDrag {
                         id,
-                        vertex: vertex.then_some(index),
+                        vertex: vertex.then_some(index).filter(|_| c.kind != Kind::Column),
                         edge: (!vertex).then_some(index),
                         anchor,
                         original: c,
@@ -292,6 +501,9 @@ impl App {
                         })
                     };
                     if let Some([x, y, z]) = anchor {
+                        if c.kind == Kind::Column {
+                            self.begin_column_drag_spiders(id);
+                        }
                         self.spatial.lock_edit_camera();
                         self.activate_edit_floor(id);
                         self.spatial.edit_plane_z = z;
@@ -477,6 +689,10 @@ impl App {
                     data.remove::<egui::Vec2>(egui::Id::new("free_beam_drag_offset"));
                 });
                 let drag = self.drag.take().unwrap();
+                if drag.original.kind == Kind::Column {
+                    self.end_column_drag_spiders();
+                    ui.ctx().request_repaint();
+                }
                 if self.contours != drag.before {
                     self.history.push(drag.before);
                 }
@@ -495,6 +711,86 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spatial_column_corner_is_a_translation_anchor_not_an_axis_replacement() {
+        check_column_corner(false);
+        check_column_corner(true);
+    }
+    fn check_column_corner(rigid_only: bool) {
+        let mut app = App::default();
+        app.spatial.enabled = true;
+        app.begin(Kind::Column);
+        app.sketch_click([2000., 2000.], false);
+        app.cancel();
+        app.sync_stiffness_sources();
+        let id = app.contours[0].id;
+        app.select_only(Some(id));
+        app.drawing_visibility.support_extents = !rigid_only;
+        app.support_height.rigid_columns = rigid_only;
+        if rigid_only {
+            assert!(!app.column_rigid_outlines().is_empty());
+        }
+        app.snap_settings.geometry_nodes = false;
+        app.snap_settings.grid_nodes = false;
+        app.snap_settings.polar = false;
+        let original = app.contours.clone();
+        let corner = crate::plan_trace::columns::section_corners(
+            &app.contours[0],
+            &app.support_height.columns[&id],
+        )[0];
+        let project = |[x, y, z]: [f64; 3]| (egui::pos2(x as f32 * 0.1, y as f32 * 0.1), z);
+        let at = project([corner[0], corner[1], 0.]).0;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            ui.available_size(),
+                            egui::Sense::click_and_drag(),
+                        );
+                        app.spatial_edit(ui, &response, rect, &project, &[(at, 0.), (at, 3000.)]);
+                    });
+                },
+            )
+        };
+        frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let drag = app.drag.as_ref().expect("column corner must be draggable");
+        assert_eq!(drag.anchor, corner);
+        assert_eq!(drag.vertex, None);
+        let end = at + egui::vec2(20., 30.);
+        frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!((app.contours[0].points[0][0] - 2200.).abs() < 0.01);
+        assert!((app.contours[0].points[0][1] - 2300.).abs() < 0.01);
+        app.undo();
+        assert_eq!(app.contours, original);
+    }
     #[test]
     fn spatial_vertex_drag_uses_plane_coordinates_and_one_undo() {
         for kind in [Kind::Slab, Kind::Support, Kind::Beam] {

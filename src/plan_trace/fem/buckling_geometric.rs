@@ -218,19 +218,11 @@ fn beam_geometric(element: &super::super::beam::Element, compression: [f64; 2]) 
     let b = element.section.width_mm / 1000.;
     let h = material.thickness_mm / 1000.;
     let inertia = [b * h.powi(3) / 12., h * b.powi(3) / 12.];
-    let flexibility_scale = 2. * (1. + material.nu) / ((5. / 6.) * b * h * length * length);
     let gauss = (3_f64 / 5.).sqrt();
-    for (axis, ids, sign) in [(0, [2, 4, 8, 10], -1.), (1, [1, 5, 7, 11], 1.)] {
-        let flexibility = inertia[axis] * flexibility_scale;
+    for (axis, ids) in [(2, [2, 4, 8, 10]), (1, [1, 5, 7, 11])] {
         for (xi, weight) in [(-gauss, 5. / 9.), (0., 8. / 9.), (gauss, 5. / 9.)] {
             let t = (1. + xi) * 0.5;
-            let factor = 6. * (t * (1. - t) + 2. * flexibility) / (1. + 12. * flexibility);
-            let gradient = [
-                -factor / length,
-                sign * (1. - t - factor * 0.5),
-                factor / length,
-                sign * (t - factor * 0.5),
-            ];
+            let gradient = element.transverse_gradient(axis, t);
             let n = (1. - t) * compression[0] + t * compression[1];
             for i in 0..4 {
                 for j in i..4 {
@@ -376,6 +368,7 @@ mod tests {
 
     #[test]
     fn global_buckling_rod_has_signed_and_varying_axial_stress() {
+        use super::super::super::beam::{Element, Theory};
         let section = super::super::super::beam::Section {
             width_mm: 150.,
             material: Material {
@@ -383,20 +376,42 @@ mod tests {
                 ..Material::default()
             },
         };
-        let element =
-            super::super::super::beam::Element::new([0., 0.], [3000., 0.], section).unwrap();
-        let uniform = beam_geometric(&element, [12., 12.]);
-        let tension = beam_geometric(&element, [-12., -12.]);
-        assert!(uniform
-            .iter()
-            .flatten()
-            .zip(tension.iter().flatten())
-            .all(|(a, b)| a + b == 0.));
-        assert!(uniform[1][1] > 0. && uniform[2][2] > 0. && uniform[3][3] > 0.);
-        let varying = beam_geometric(&element, [24., 0.]);
-        assert!((varying[1][1] - uniform[1][1]).abs() < 1e-12);
-        assert!(varying[5][5] > varying[11][11]);
-        assert!((varying[3][3] - uniform[3][3]).abs() < 1e-12);
+        for theory in Theory::ALL {
+            let element =
+                Element::new_with_theory([0., 0.], [3000., 0.], section.clone(), theory).unwrap();
+            let uniform = beam_geometric(&element, [12., 12.]);
+            let tension = beam_geometric(&element, [-12., -12.]);
+            assert!(uniform
+                .iter()
+                .flatten()
+                .zip(tension.iter().flatten())
+                .all(|(a, b)| a + b == 0.));
+            assert!(uniform[1][1] > 0. && uniform[2][2] > 0. && uniform[3][3] > 0.);
+            let varying = beam_geometric(&element, [24., 0.]);
+            assert!((varying[1][1] - uniform[1][1]).abs() < 1e-12);
+            assert!(varying[5][5] > varying[11][11]);
+            assert!((varying[3][3] - uniform[3][3]).abs() < 1e-12);
+            if theory == Theory::EulerBernoulli {
+                let l = element.length;
+                let exact = [
+                    [36., 3. * l, -36., 3. * l],
+                    [3. * l, 4. * l * l, -3. * l, -l * l],
+                    [-36., -3. * l, 36., -3. * l],
+                    [3. * l, -l * l, -3. * l, 4. * l * l],
+                ];
+                for (ids, signs) in [
+                    ([1, 5, 7, 11], [1., 1., 1., 1.]),
+                    ([2, 4, 8, 10], [1., -1., 1., -1.]),
+                ] {
+                    for i in 0..4 {
+                        for j in i..4 {
+                            let expected = 12. * exact[i][j] * signs[i] * signs[j] / (30. * l);
+                            assert!((uniform[ids[i]][ids[j]] - expected).abs() < 1e-12);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -450,7 +465,7 @@ mod tests {
                 })
                 .collect(),
         };
-        let (cells, beams, ndof, _) = build(&scene, ElementType::Dkt).unwrap();
+        let (cells, beams, ndof, _) = build(&scene, ElementType::Mindlin).unwrap();
         let mut reference = vec![0.; ndof];
         reference[3] = -0.004;
         reference[6] = 0.001;

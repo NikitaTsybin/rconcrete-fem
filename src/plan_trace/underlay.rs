@@ -28,7 +28,58 @@ pub enum Data {
         rgba: Vec<u8>,
         size_mm: Point,
         page: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "pdf_source")]
+        source: Option<std::sync::Arc<Vec<u8>>>,
     },
+}
+// Binary data is base64, not millions of JSON numbers (especially costly in dirty-state snapshots).
+mod pdf_source {
+    use base64::Engine;
+    use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+    pub fn serialize<S: Serializer>(
+        source: &Option<Arc<Vec<u8>>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match source {
+            None => s.serialize_none(),
+            Some(bytes) => {
+                if bytes.len() > 64 * 1024 * 1024 {
+                    return Err(S::Error::custom("PDF превышает64МБ"));
+                }
+                s.serialize_some(
+                    &base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()),
+                )
+            }
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<Vec<u8>>>, D::Error> {
+        // Accept the development byte-array representation, but always write compact text.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Encoded {
+            Text(String),
+            Bytes(Vec<u8>),
+        }
+        let Some(value) = Option::<Encoded>::deserialize(d)? else {
+            return Ok(None);
+        };
+        let bytes = match value {
+            Encoded::Text(s) => {
+                if s.len() > ((64 * 1024 * 1024 + 2) / 3) * 4 {
+                    return Err(D::Error::custom("PDF превышает64МБ"));
+                }
+                base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .map_err(D::Error::custom)?
+            }
+            Encoded::Bytes(b) => b,
+        };
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err(D::Error::custom("PDF превышает64МБ"));
+        }
+        Ok(Some(Arc::new(bytes)))
+    }
 }
 fn zero_angle(angle: &f64) -> bool {
     *angle == 0.
@@ -147,11 +198,13 @@ impl Underlay {
             height,
             rgba,
             size_mm,
+            source,
             ..
         } = &self.data
         {
             let pixels = (*width as u64) * (*height as u64);
-            if *width == 0
+            if source.as_ref().is_some_and(|s| s.len() > 64 * 1024 * 1024)
+                || *width == 0
                 || *height == 0
                 || pixels > 16_777_216
                 || pixels * 4 != rgba.len() as u64
@@ -173,6 +226,17 @@ impl Underlay {
         let layer = |name: &str| format!("#{} · {name}", self.id);
         for path in &mut d.paths {
             path.layer = layer(&path.layer);
+            if self.scale != self.scale_y.unwrap_or(self.scale)
+                && path
+                    .curves
+                    .iter()
+                    .any(|c| matches!(c, super::model::Curve::Arc(_)))
+            {
+                path.curves.clear();
+            }
+            for curve in &mut path.curves {
+                curve.map(|p| *p = self.point(*p));
+            }
             for p in &mut path.points {
                 *p = self.point(*p);
             }
@@ -202,7 +266,8 @@ impl Underlay {
 }
 
 pub fn from_pdf_bytes(bytes: Vec<u8>, name: &str) -> Result<Vec<Underlay>, String> {
-    let pages = super::pdf_import::decode(bytes)?;
+    let source = std::sync::Arc::new(bytes);
+    let pages = super::pdf_import::decode(source.as_ref().clone())?;
     let mut offset = 0.;
     Ok(pages
         .into_iter()
@@ -225,6 +290,7 @@ pub fn from_pdf_bytes(bytes: Vec<u8>, name: &str) -> Result<Vec<Underlay>, Strin
                     rgba: p.rgba,
                     size_mm: p.size_mm,
                     page: i as u32 + 1,
+                    source: Some(source.clone()),
                 },
             }
         })
@@ -233,7 +299,8 @@ pub fn from_pdf_bytes(bytes: Vec<u8>, name: &str) -> Result<Vec<Underlay>, Strin
 
 /// Import exactly the selected page and retain its original one-based number.
 pub fn from_pdf_page(bytes: Vec<u8>, name: &str, index: usize) -> Result<Underlay, String> {
-    let p = super::pdf_import::decode_page(bytes, index)?;
+    let source = std::sync::Arc::new(bytes);
+    let p = super::pdf_import::decode_page(source.as_ref().clone(), index)?;
     Ok(Underlay {
         transparency: 0.,
         id: 0,
@@ -249,6 +316,7 @@ pub fn from_pdf_page(bytes: Vec<u8>, name: &str, index: usize) -> Result<Underla
             rgba: p.rgba,
             size_mm: p.size_mm,
             page: index as u32 + 1,
+            source: Some(source),
         },
     })
 }
@@ -256,6 +324,31 @@ pub fn from_pdf_page(bytes: Vec<u8>, name: &str, index: usize) -> Result<Underla
 #[cfg(test)]
 mod opacity_tests {
     use super::*;
+
+    #[test]
+    fn original_pdf_survives_project_serialization_legacy_rasters_remain_readable() {
+        let bytes = super::super::pdf_import::test_pdf(1);
+        let a = from_pdf_page(bytes.clone(), "plan", 0).unwrap();
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json["data"]["Pdf"]["source"].is_string());
+        let b: Underlay = serde_json::from_value(json.clone()).unwrap();
+        let Data::Pdf {
+            source: Some(source),
+            ..
+        } = b.data
+        else {
+            panic!("missing original")
+        };
+        assert_eq!(*source, bytes);
+        let mut legacy = json;
+        legacy["data"]["Pdf"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source");
+        let b: Underlay = serde_json::from_value(legacy).unwrap();
+        b.validate().unwrap();
+        assert!(matches!(b.data, Data::Pdf { source: None, .. }));
+    }
     #[test]
     fn opacity_is_independent_persistent_and_defaults_to_opaque_for_old_projects() {
         let mut a = Underlay {
@@ -273,6 +366,7 @@ mod opacity_tests {
                 rgba: vec![10, 20, 30, 255],
                 size_mm: [210., 297.],
                 page: 1,
+                source: None,
             },
         };
         let mut b = a.clone();

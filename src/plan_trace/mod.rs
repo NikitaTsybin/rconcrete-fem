@@ -21,6 +21,7 @@ mod meshing;
 mod model;
 mod quad_mesh;
 mod sketch;
+mod wall_openings;
 
 #[path = "../fem_shared/color_picker.rs"]
 mod color_picker;
@@ -45,7 +46,10 @@ mod isofields;
 
 mod underlay;
 
-mod pdf_import;
+pub(crate) mod pdf_import;
+mod pdf_tiles;
+pub(crate) mod pdf_vector;
+mod pdf_vector_cache;
 
 mod stiffness;
 

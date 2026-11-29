@@ -23,8 +23,8 @@ impl App {
                 self.selectable(c)
                     && !locked.contains(&c.id)
                     && self.contour_editable(c.id)
-                    && (c
-                        .handles()
+                    && (self
+                        .plan_edit_handles(c)
                         .iter()
                         .any(|&p| self.camera.screen(p, rect).distance(pointer) <= 9.)
                         || c.straight_edges().into_iter().any(|(_, a, b)| {
@@ -58,7 +58,7 @@ impl App {
             );
             self.paint_source_contour_outline(painter, c, rect, Stroke::new(3_f32, accent));
             if !locked.contains(&c.id) && self.contour_editable(c.id) {
-                for point in c.handles() {
+                for point in self.plan_edit_handles(c) {
                     let at = self.camera.screen(point, rect);
                     painter.rect_filled(
                         Rect::from_center_size(at, Vec2::splat(10.)),

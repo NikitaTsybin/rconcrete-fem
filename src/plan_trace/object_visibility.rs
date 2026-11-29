@@ -60,7 +60,7 @@ impl App {
                     .is_none_or(|items| items.contains(&item)))
     }
 
-    fn fragment_selected_fe(&mut self, isolate: bool) {
+    pub(super) fn fragment_selected_fe(&mut self, isolate: bool) {
         let Some(mesh) = &self.fe_mesh else { return };
         let mut items = self.fe_selection.items.clone();
         if items.iter().any(|&(kind, _)| kind == 0) && !mesh.quads.is_empty() {
@@ -241,6 +241,9 @@ impl App {
         {
             return true;
         }
+        if c.kind == Kind::Axis {
+            return false;
+        }
         let active_only = self.active_floor_only();
         if !self.building.enabled || (!active_only && self.building.hidden_floors.is_empty()) {
             return false;
@@ -415,6 +418,11 @@ impl App {
         for &dof in &scene.fixed {
             if list.node_mask[dof / 3] {
                 *fixed.entry(dof / 3).or_default() |= 1 << (dof % 3);
+            }
+        }
+        for &dof in &scene.fixed_rotations {
+            if list.node_mask[dof / 3] {
+                *fixed.entry(dof / 3).or_default() |= 1 << (3 + dof % 3);
             }
         }
         list.fixed_nodes = fixed.into_iter().collect();
@@ -687,6 +695,7 @@ mod beam_visibility_index_tests {
             height_mm: 3000.,
         });
         let c = |id| Contour {
+            auxiliary_style: None,
             id,
             kind: Kind::Slab,
             name: String::new(),
@@ -761,6 +770,7 @@ mod beam_visibility_index_tests {
     #[test]
     fn indexed_beams_respect_flags_and_stale_indices_after_reordering() {
         let c = |id, kind| Contour {
+            auxiliary_style: None,
             id,
             kind,
             name: String::new(),
@@ -837,6 +847,7 @@ mod source_hole_owner_tests {
     use super::*;
     fn c(id: u64, kind: Kind, parent: Option<u64>, x: f64, y: f64, w: f64, h: f64) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

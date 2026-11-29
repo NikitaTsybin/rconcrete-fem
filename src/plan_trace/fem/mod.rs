@@ -3,27 +3,73 @@ pub(super) mod cut_forces;
 mod edge_actions;
 mod face_trace;
 mod line_forces;
+mod line_quadrature;
 mod rigid;
 // Native plate analysis. Geometry input is mm, kernel units are m and kN.
 pub(super) mod beam;
+mod dkq;
 pub mod element;
 mod foundation;
 mod mindlin_cr;
 pub(super) mod mitc3;
 pub(super) mod mitc4;
 mod mixed;
+#[cfg(test)]
+mod reference_suite;
 pub(super) mod shell;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ElementType {
-    Dkt,
+    #[serde(alias = "Dkt")]
+    Mindlin,
     MindlinCr,
+    Kirchhoff,
 }
 impl ElementType {
-    pub const ALL: [Self; 2] = [Self::Dkt, Self::MindlinCr];
+    pub const ALL: [Self; 3] = [Self::Kirchhoff, Self::Mindlin, Self::MindlinCr];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dkt => "Стандартные · DKT / MITC3–4",
+            Self::Mindlin => "MIT · с учётом поперечного сдвига",
             Self::MindlinCr => "Без shear locking · Mindlin P2/CR",
+            Self::Kirchhoff => "DK · без поперечного сдвига",
+        }
+    }
+}
+
+enum QuadKernel {
+    Mindlin(mitc4::Quad4),
+    Kirchhoff(dkq::Quad4),
+}
+
+impl QuadKernel {
+    fn new(xy: [Point; 4], kind: ElementType) -> Result<Self, String> {
+        match kind {
+            ElementType::Kirchhoff => dkq::Quad4::new(xy).map(Self::Kirchhoff),
+            _ => mitc4::Quad4::new(xy).map(Self::Mindlin),
+        }
+    }
+
+    fn stiffness(&self, m: Material) -> [[f64; 12]; 12] {
+        match self {
+            Self::Mindlin(q) => q.stiffness(m),
+            Self::Kirchhoff(q) => q.stiffness(m),
+        }
+    }
+
+    fn recover(&self, m: Material, d: [f64; 12], p: Point) -> ([f64; 3], [f64; 2]) {
+        match self {
+            Self::Mindlin(q) => q.recover(m, d, p),
+            Self::Kirchhoff(q) => q.recover(m, d, p),
+        }
+    }
+}
+
+impl std::ops::Deref for QuadKernel {
+    type Target = mitc4::Quad4;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Mindlin(q) => q,
+            Self::Kirchhoff(q) => q.geometry(),
         }
     }
 }
@@ -56,6 +102,8 @@ pub struct CaseResult {
     pub shears: Vec<[f64; 2]>,
     pub reaction_kn: Vec<f64>,
     /// Applied AREA-load pressure per element, positive downward, kN/m².
+    #[serde(default)]
+    pub loads_xy_kn_m2: Vec<[f64; 2]>,
     pub loads_kn_m2: Vec<f64>,
     #[serde(default, deserialize_with = "read_foundation_pressures")]
     pub foundation_pressure_kn_m2: Vec<f64>,
@@ -400,7 +448,7 @@ fn load_vector(
     all: &[Contour],
     case: u64,
     g: f64,
-    step: f64,
+    _step: f64,
     n: usize,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let mut f = vec![0.; n];
@@ -468,20 +516,14 @@ fn load_vector(
                             None
                         });
                 for [a, b] in segments {
-                    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-                    let count = (length / step).ceil().max(1.) as usize;
-                    if count > 1_000_000 {
-                        return Err(format!("Линейная нагрузка {}: длина сегмента {:.3} м, шаг {:.6} м, требуется {count} точек (лимит 1000000). Проверьте координаты и единицы",c.id,length,step));
-                    }
-                    for k in 0..count {
-                        if k % 4096 == 0 {
-                            crate::plan_trace::fem::progress::check_cancel()?;
-                        }
-                        let t = (k as f64 + 0.5) / count as f64;
-                        let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                        let force = value * length / count as f64;
-                        let _ = point_force_optional(cells, index, p, force, &mut f);
-                    }
+                    let polygons = index
+                        .query(line_quadrature::bounds(a, b), cells.len())
+                        .into_iter()
+                        .map(|i| cells[i].triangle.xy);
+                    line_quadrature::integrate(a, b, polygons, |p, ds| {
+                        let _ = point_force_optional(cells, index, p, value * ds, &mut f);
+                        Ok(())
+                    })?;
                 }
             }
             _ => {}
@@ -718,7 +760,7 @@ pub fn solve(
         cases,
         gravity,
         mesh_step_mm,
-        ElementType::Dkt,
+        ElementType::Mindlin,
     )
 }
 pub fn solve_with_type(
@@ -826,7 +868,7 @@ pub(super) fn solve_with_buckling(
     buckling: Option<&BucklingRequest>,
 ) -> Result<Results, String> {
     if buckling.is_some() && kind == ElementType::MindlinCr {
-        return Err("Для расчёта устойчивости выберите стандартные КЭ DKT / MITC3–4".into());
+        return Err("Для расчёта устойчивости выберите DK или MIT".into());
     }
     if mesh.building.is_none()
         && !settings.enabled
@@ -886,11 +928,20 @@ fn solve_internal(
         );
     }
     let cells = prepare_cells(mesh, all, materials, mesh_step_mm, gravity)?;
-    if !mesh.quads.is_empty() {
+    if !mesh.quads.is_empty() || element_type == ElementType::Mindlin {
         if element_type == ElementType::MindlinCr {
-            return Err("P2/CR с промежуточными узлами пока не совместим с MITC4. Отключите четырёхугольники или выберите DKT / MITC4".into());
+            return Err("P2/CR требует треугольную сетку. Отключите объединение или выберите стандартные КЭ либо DKT / DKQ".into());
         }
-        return mixed::solve(mesh, &cells, all, cases, self_weight, gravity, mesh_step_mm);
+        return mixed::solve(
+            mesh,
+            &cells,
+            all,
+            cases,
+            self_weight,
+            gravity,
+            mesh_step_mm,
+            element_type,
+        );
     }
     if element_type == ElementType::MindlinCr {
         return mindlin_cr::solve(mesh, &cells, all, cases, self_weight, gravity, mesh_step_mm);
@@ -1109,6 +1160,7 @@ fn solve_internal(
                 rotations_rad: q.chunks_exact(3).map(|v| [-v[2], v[1], 0.]).collect(),
                 moments,
                 shears,
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2,
                 foundation_pressure_kn_m2: foundation::pressures(&springs, &q, mesh.elements.len()),
                 balance_kn: applied_kn + reaction_kn.iter().sum::<f64>(),
@@ -1271,6 +1323,7 @@ mod tests {
     }
     fn contour(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -1332,7 +1385,7 @@ mod tests {
             &cases,
             10.,
             1000.,
-            ElementType::Dkt,
+            ElementType::Mindlin,
             &settings,
         )
         .unwrap();
@@ -1347,7 +1400,7 @@ mod tests {
             &cases,
             10.,
             1000.,
-            ElementType::Dkt,
+            ElementType::Mindlin,
             &settings,
             None,
             false,
@@ -1468,7 +1521,7 @@ mod tests {
             [2000., 4000.],
         ];
         cut.refinement = Some(super::super::model::Refinement {
-            name: "Область суммирования нагрузок 30".into(),
+            name: "Область суммирования 30".into(),
             size: 500.,
             inactive_edges: vec![],
         });
@@ -1476,10 +1529,10 @@ mod tests {
         let raw = meshing::generate(&all, 1000.).unwrap();
         let materials = BTreeMap::from([(1, Material::default())]);
         for (kind, quads, height) in [
-            (ElementType::Dkt, false, false),
-            (ElementType::Dkt, true, false),
+            (ElementType::Mindlin, false, false),
+            (ElementType::Mindlin, true, false),
             (ElementType::MindlinCr, false, false),
-            (ElementType::Dkt, true, true),
+            (ElementType::Mindlin, true, true),
         ] {
             let mesh = super::super::quad_mesh::process(
                 raw.clone(),
@@ -1560,6 +1613,12 @@ mod tests {
     }
     #[test]
     fn dkt_mitc4_mesh_converges_to_navier_square_plate() {
+        for kind in [ElementType::Mindlin, ElementType::Kirchhoff] {
+            check_quad_plate_against_navier(kind);
+        }
+    }
+
+    fn check_quad_plate_against_navier(kind: ElementType) {
         let all = square();
         let material = Material::default();
         let navier = 0.00406235 * 6_f64.powi(4) / material.d()[0][0] * 1000.;
@@ -1576,19 +1635,23 @@ mod tests {
             )
             .unwrap();
             assert!(!mesh.quads.is_empty());
-            let result = solve(
+            let result = solve_with_type(
                 &mesh,
                 &all,
                 &BTreeMap::from([(1, material)]),
                 &[1],
                 10.,
                 step,
+                kind,
             )
             .unwrap();
             let c = &result.cases[0];
             let max = c.w_mm.iter().copied().fold(0., f64::max);
             let error = (max / navier - 1.).abs();
-            println!("DKT/MITC4 step {step}: W={max}, Navier={navier}, relative error={error}");
+            println!(
+                "{} step {step}: W={max}, Navier={navier}, relative error={error}",
+                kind.label()
+            );
             assert!(error < 0.15);
             assert!(c.balance_kn.abs() < 1e-7);
             assert!(c.balance_m_knm.iter().all(|v| v.abs() < 1e-6));
@@ -1797,8 +1860,8 @@ mod tests {
         extra.load.as_mut().unwrap().additive = false;
         let (_, pressures) = load_vector(&cells, &index, &[extra, base], 1, 10., 0.2, 9).unwrap();
         assert!((pressures[0] - 10.).abs() < 1e-12);
-        // Midpoint quadrature: three 0.5 m pieces lie in this triangle,
-        // the remaining samples are outside and must not be redistributed.
+        // Only the exact 1.5 m intersection with this triangle is loaded;
+        // the parts outside must not be redistributed onto the plate.
         let mut crossing = contour(3, Kind::LoadLine, vec![[-1000., 500.], [2000., 500.]]);
         crossing.load = Some(LoadData {
             direction: Default::default(),
@@ -1876,16 +1939,6 @@ pub(super) fn lira_model(
         step,
         all,
     )?;
-    if all.iter().any(|c| {
-        c.load.as_ref().is_some_and(|l| {
-            (l.moment || l.direction.index() != 2) && cases.iter().any(|case| case.id == l.case_id)
-        })
-    }) {
-        return Err(
-            "Экспорт ЛИРА пока поддерживает только нагрузки по Z без сосредоточенных моментов"
-                .into(),
-        );
-    }
     let loads = lira_loads_for_scene(mesh, all, materials, cases, g, step, &scene, &cells)?;
     Ok((scene, loads))
 }
@@ -1900,13 +1953,183 @@ pub(super) fn lira_loads_for_scene(
     scene: &shell::Scene,
     cells: &[Cell],
 ) -> Result<Vec<super::lira_export::CaseLoads>, String> {
+    use super::loads::{Direction, LoadType};
+    // Couples are true nodal loads, kept separate from scalar force projection.
+    // This also prevents a Z couple from being accidentally exported as a force.
+    if all.iter().any(|c| {
+        c.load
+            .as_ref()
+            .is_some_and(|l| l.moment && cases.iter().any(|case| case.id == l.case_id))
+    }) {
+        let forces = all
+            .iter()
+            .filter(|c| !c.load.as_ref().is_some_and(|l| l.moment))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut output =
+            lira_loads_for_scene(mesh, &forces, materials, cases, g, step, scene, cells)?;
+        let nodes = rstar::RTree::bulk_load(
+            scene
+                .xyz
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(id, p)| rstar::primitives::GeomWithData::new(p, id))
+                .collect(),
+        );
+        for c in all
+            .iter()
+            .filter(|c| c.load.as_ref().is_some_and(|l| l.moment))
+        {
+            let data = c.load.as_ref().unwrap();
+            let Some(case) = cases.iter().position(|case| case.id == data.case_id) else {
+                continue;
+            };
+            if c.kind != Kind::LoadPoint || data.direction == Direction::NormalXoy {
+                return Err(format!(
+                    "Момент {}: допустимы только сосредоточенные Mx/My/Mz",
+                    c.id
+                ));
+            }
+            let value = data.magnitude.in_units(ForceUnits::KiloNewton, g);
+            if !value.is_finite() {
+                return Err(format!("Момент {}: нечисловая величина", c.id));
+            }
+            if value == 0. {
+                continue;
+            }
+            let &[x, y] = c
+                .points
+                .first()
+                .ok_or("У момента отсутствует точка приложения")?;
+            let z = mesh
+                .building
+                .as_ref()
+                .map_or(0., |b| b.layout.source_z(c, all));
+            let p = [x, y, z];
+            let node=nodes.nearest_neighbor(&p).filter(|n|n.geom().iter().zip(p).all(|(a,b)|(*a-b).abs()<1e-5)).ok_or_else(||format!("Момент {}: в точке приложения нет узла КЭ. Включите учёт в триангуляции и перестройте сетку",c.id))?.data;
+            if output[case].nodal_moments.is_empty() {
+                output[case].nodal_moments = vec![[0.; 3]; scene.xyz.len()];
+            }
+            output[case].nodal_moments[node][data.direction.index()] += value;
+        }
+        return Ok(output);
+    }
+    // Reuse the same physical load projection for every global component.
+    // Decompose n(XOY) per source segment BEFORE projection, preserving its path.
+    let has_horizontal = all.iter().any(|c| {
+        c.kind.is_load()
+            && c.load
+                .as_ref()
+                .is_some_and(|l| !l.moment && l.direction != Direction::Z)
+    });
+    if has_horizontal {
+        let mut scalar_sources = [Vec::new(), Vec::new(), Vec::new()];
+        for c in all {
+            let Some(data) = c.load.as_ref().filter(|_| c.kind.is_load()) else {
+                for sources in &mut scalar_sources {
+                    sources.push(c.clone());
+                }
+                continue;
+            };
+            if data.direction == Direction::NormalXoy {
+                if c.kind != Kind::LoadLine {
+                    return Err("n(XOY) доступно только для линейной силы".into());
+                }
+                for segment in c
+                    .points
+                    .windows(2)
+                    .map(|p| [p[0], p[1]])
+                    .chain(c.closed().then(|| [*c.points.last().unwrap(), c.points[0]]))
+                {
+                    let force =
+                        data.direction
+                            .line_force(data.magnitude.value, segment[0], segment[1]);
+                    for axis in 0..2 {
+                        let mut source = c.clone();
+                        source.points = segment.to_vec();
+                        source.curves.clear();
+                        let d = source.load.as_mut().unwrap();
+                        d.direction = Direction::Z;
+                        d.closed = false;
+                        d.magnitude.value = -force[axis];
+                        scalar_sources[axis].push(source);
+                    }
+                }
+            } else {
+                let axis = data.direction.index();
+                let mut source = c.clone();
+                let d = source.load.as_mut().unwrap();
+                d.direction = Direction::Z;
+                if axis < 2 {
+                    d.magnitude.value = -d.magnitude.value;
+                }
+                scalar_sources[axis].push(source);
+            }
+        }
+        let mut output = lira_loads_for_scene(
+            mesh,
+            &scalar_sources[2],
+            materials,
+            cases,
+            g,
+            step,
+            scene,
+            cells,
+        )?;
+        let mut horizontal_cases = cases.to_vec();
+        for case in &mut horizontal_cases {
+            if case.kind == LoadType::SelfWeight {
+                case.kind = LoadType::Permanent;
+            }
+        }
+        for axis in 0..2 {
+            let projected = lira_loads_for_scene(
+                mesh,
+                &scalar_sources[axis],
+                materials,
+                &horizontal_cases,
+                g,
+                step,
+                scene,
+                cells,
+            )?;
+            for (target, component) in output.iter_mut().zip(projected) {
+                target.components.push(super::lira_export::ComponentLoads {
+                    axis,
+                    nodal: component.nodal,
+                    surface: component.surface,
+                    beam: component.beam,
+                });
+            }
+        }
+        return Ok(output);
+    }
+    // Forces applied at an existing joint remain true nodal forces, including
+    // joints on columns/beams which have no horizontal plate at that elevation.
+    let (point_nodes, _) = shell::element_actions::point_load_nodes(mesh, scene, all);
+    let projected_sources = all
+        .iter()
+        .filter(|c| !point_nodes.contains_key(&c.id))
+        .cloned()
+        .collect::<Vec<_>>();
     let mut loads = if mesh.building.is_some() {
-        building_lira_loads(mesh, all, materials, cases, g, step, scene)?
+        building_lira_loads(mesh, &projected_sources, materials, cases, g, step, scene)?
     } else {
-        mixed::export_loads(mesh, cells, all, cases, g, step, scene)?
+        mixed::export_loads(mesh, cells, &projected_sources, cases, g, step, scene)?
     };
     for (case, load) in cases.iter().zip(&mut loads) {
         load.nodal.resize(scene.xyz.len(), 0.);
+        for c in all.iter().filter(|c| point_nodes.contains_key(&c.id)) {
+            if let Some(data) = c
+                .load
+                .as_ref()
+                .filter(|l| l.case_id == case.id && !l.moment)
+            {
+                load.nodal[point_nodes[&c.id].0] +=
+                    data.magnitude.in_units(ForceUnits::KiloNewton, g);
+            }
+        }
         let floor_count = scene
             .surfaces
             .iter()
@@ -1937,7 +2160,7 @@ pub(super) fn lira_loads_for_scene(
     Ok(loads)
 }
 
-/// Assemble each storey's loads in its own XY domain, preserving global joint IDs.
+/// Assemble loads on each physical plate plane, preserving global joint IDs.
 fn building_lira_loads(
     mesh: &Mesh,
     all: &[Contour],
@@ -1956,6 +2179,8 @@ fn building_lira_loads(
     let mut output = cases
         .iter()
         .map(|_| super::lira_export::CaseLoads {
+            nodal_moments: vec![],
+            components: vec![],
             nodal: vec![0.; scene.xyz.len()],
             surface: vec![0.; slab_count],
             beam: vec![0.; scene.beams.len()],
@@ -1964,30 +2189,29 @@ fn building_lira_loads(
     let mut planes = mesh
         .elements
         .iter()
-        .enumerate()
-        .map(|(i, e)| (mesh.element_floor(i), mesh.node_z(e.nodes[0])))
+        .map(|e| mesh.node_z(e.nodes[0]))
         .collect::<Vec<_>>();
-    planes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    planes.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 0.05);
-    for (floor, z) in planes {
+    planes.extend(
+        scene
+            .beams
+            .iter()
+            .filter(|beam| (scene.xyz[beam.nodes[0]][2] - scene.xyz[beam.nodes[1]][2]).abs() < 0.05)
+            .map(|beam| scene.xyz[beam.nodes[0]][2]),
+    );
+    planes.sort_by(f64::total_cmp);
+    planes.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+    for z in planes {
         let sources = all
             .iter()
-            .filter(|c| data.layout.matches_source_plane(c, all, floor, z, 0.05))
+            .filter(|c| (data.layout.source_z(c, all) - z).abs() < 0.05)
             .cloned()
             .collect::<Vec<_>>();
         let elements = mesh
             .elements
             .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                mesh.element_floor(*i) == floor
-                    && (mesh.node_z(mesh.elements[*i].nodes[0]) - z).abs() < 0.05
-            })
-            .map(|(_, e)| e.clone())
+            .filter(|e| (mesh.node_z(e.nodes[0]) - z).abs() < 0.05)
+            .cloned()
             .collect::<Vec<_>>();
-        if elements.is_empty() {
-            continue;
-        }
         let element_ids = elements.iter().map(|e| e.id).collect::<BTreeSet<_>>();
         let local = Mesh {
             building: None,
@@ -2013,10 +2237,7 @@ fn building_lira_loads(
             .beams
             .iter()
             .enumerate()
-            .filter(|(_, b)| {
-                mesh.contour_floor(b.id) == floor
-                    && b.nodes.iter().all(|&n| (scene.xyz[n][2] - z).abs() < 0.05)
-            })
+            .filter(|(_, b)| b.nodes.iter().all(|&n| (scene.xyz[n][2] - z).abs() < 0.05))
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
         let local_scene = shell::Scene {
@@ -2040,10 +2261,9 @@ fn building_lira_loads(
             .enumerate()
             .take(slab_count)
             .filter(|(_, s)| {
-                s.display.first().is_some_and(|&i| {
-                    mesh.element_floor(i) == floor
-                        && (mesh.node_z(mesh.elements[i].nodes[0]) - z).abs() < 0.05
-                })
+                s.display
+                    .first()
+                    .is_some_and(|&i| element_ids.contains(&mesh.elements[i].id))
             })
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
@@ -2051,7 +2271,7 @@ fn building_lira_loads(
             if source.surface.len() != surface_indices.len()
                 || source.beam.len() != beam_indices.len()
             {
-                return Err("Несогласованный порядок КЭ этажа при экспорте".into());
+                return Err("Несогласованный порядок КЭ плоскости плит при экспорте".into());
             }
             for (to, from) in target.nodal.iter_mut().zip(source.nodal) {
                 *to += from;

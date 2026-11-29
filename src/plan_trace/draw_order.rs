@@ -1,7 +1,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
-pub(super) const DEFAULT: [u8; 21] = [
-    20, 19, 18, 13, 10, 9, 8, 7, 6, 5, 17, 16, 4, 3, 2, 11, 12, 1, 14, 15, 0,
+pub(super) const DEFAULT: [u8; 23] = [
+    20, 19, 18, 13, 10, 9, 8, 7, 6, 5, 22, 21, 17, 16, 4, 3, 2, 11, 12, 1, 14, 15, 0,
 ];
 pub(super) fn default_order() -> Vec<u8> {
     DEFAULT.to_vec()
@@ -9,9 +9,10 @@ pub(super) fn default_order() -> Vec<u8> {
 pub(super) fn category(kind: Kind) -> u8 {
     match kind {
         Kind::Slab => 2,
-        Kind::Hole => 3,
+        Kind::Hole | Kind::WallOpening => 3,
         Kind::Support => 4,
         Kind::Auxiliary => 5,
+        Kind::Axis => 22,
         Kind::Punching => 18,
         Kind::Foundation => 20,
         Kind::MeshRegion => 6,
@@ -21,7 +22,8 @@ pub(super) fn category(kind: Kind) -> u8 {
         Kind::LoadHole => 10,
         Kind::Column => 19,
         Kind::Beam => 16,
-        Kind::Triangulation | Kind::Restraint | Kind::PointRestraint | Kind::RigidLink => 17,
+        Kind::Restraint | Kind::PointRestraint => 21,
+        Kind::Triangulation | Kind::RigidLink => 17,
     }
 }
 fn label(kind: u8) -> &'static str {
@@ -44,8 +46,10 @@ fn label(kind: u8) -> &'static str {
         14 => "Вспомогательная сетка",
         15 => "Заливка плит",
         16 => "Балки",
-        18 => "Области суммирования нагрузок",
+        18 => "Области суммирования",
         20 => "Основания",
+        21 => "Опоры",
+        22 => "Оси",
         _ => "Ограничения триангуляции",
     }
 }
@@ -70,7 +74,7 @@ impl Order {
         let mut order = Self::default();
         let mut clean = vec![];
         for item in items.into_iter().chain(DEFAULT) {
-            if item < 21 && !clean.contains(&item) {
+            if usize::from(item) < DEFAULT.len() && !clean.contains(&item) {
                 clean.push(item);
             }
         }

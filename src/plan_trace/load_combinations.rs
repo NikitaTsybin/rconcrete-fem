@@ -125,9 +125,18 @@ pub(super) fn combine_area_loads(
 ) -> Result<CaseResult, String> {
     let base = results.cases.first().ok_or("Нет результатов загружений")?;
     let mut loads = vec![0.; base.loads_kn_m2.len()];
+    let mut loads_xy = vec![[0.; 2]; base.loads_xy_kn_m2.len()];
     for (case, weight) in components(results, weights)? {
         if loads.len() != case.loads_kn_m2.len() {
             return Err("Результаты относятся к разным сеткам".into());
+        }
+        if loads_xy.len() != case.loads_xy_kn_m2.len() {
+            return Err("Несовместимые горизонтальные нагрузки".into());
+        }
+        for (load, value) in loads_xy.iter_mut().zip(&case.loads_xy_kn_m2) {
+            for axis in 0..2 {
+                load[axis] += weight * value[axis];
+            }
         }
         for (load, value) in loads.iter_mut().zip(&case.loads_kn_m2) {
             *load += weight * value;
@@ -135,6 +144,7 @@ pub(super) fn combine_area_loads(
     }
     Ok(CaseResult {
         id,
+        loads_xy_kn_m2: loads_xy,
         loads_kn_m2: loads,
         shell: None,
         punching: Default::default(),
@@ -162,6 +172,7 @@ pub fn combine(results: &Results, id: u64, weights: &[(u64, f64)]) -> Result<Cas
         moments: vec![[0.; 3]; base.moments.len()],
         shears: vec![[0.; 2]; base.shears.len()],
         reaction_kn: vec![0.; base.reaction_kn.len()],
+        loads_xy_kn_m2: vec![[0.; 2]; base.loads_xy_kn_m2.len()],
         loads_kn_m2: vec![0.; base.loads_kn_m2.len()],
         foundation_pressure_kn_m2: base
             .foundation_pressure_kn_m2
@@ -176,6 +187,7 @@ pub fn combine(results: &Results, id: u64, weights: &[(u64, f64)]) -> Result<Cas
     if let Some(s) = &base.shell {
         out.shell = Some(super::fem::shell::Case {
             rotations_rad: vec![[0.; 3]; s.rotations_rad.len()],
+            restraint_groups: s.restraint_groups.clone(),
             restrained_reactions_kn: vec![[0.; 3]; s.restrained_reactions_kn.len()],
             plate_transfer_kn: vec![0.; s.plate_transfer_kn.len()],
             surface_forces: s
@@ -291,6 +303,14 @@ pub fn combine(results: &Results, id: u64, weights: &[(u64, f64)]) -> Result<Cas
                 .copied()
                 .unwrap_or(f64::NAN)
                 * w;
+        }
+        if out.loads_xy_kn_m2.len() != c.loads_xy_kn_m2.len() {
+            return Err("Несовместимые горизонтальные нагрузки".into());
+        }
+        for (a, b) in out.loads_xy_kn_m2.iter_mut().zip(&c.loads_xy_kn_m2) {
+            for axis in 0..2 {
+                a[axis] += w * b[axis];
+            }
         }
         for (a, b) in out.loads_kn_m2.iter_mut().zip(&c.loads_kn_m2) {
             *a += w * b;
@@ -453,6 +473,7 @@ mod tests {
             moments: vec![[v, 2. * v, 3. * v]],
             shears: vec![[4. * v, 5. * v]],
             reaction_kn: vec![-v],
+            loads_xy_kn_m2: vec![],
             loads_kn_m2: vec![6. * v],
             foundation_pressure_kn_m2: vec![],
             applied_kn: v,

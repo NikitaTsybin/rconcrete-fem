@@ -8,6 +8,8 @@ pub struct Path2 {
     pub points: Vec<Point>,
     pub color: Color,
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<super::model::Curve>,
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Label {
@@ -199,6 +201,7 @@ impl Reader {
         self.drawing.paths.push(Path2 {
             layer: self.current_layer.clone(),
             points: p,
+            curves: vec![],
             color,
             closed,
         });
@@ -210,6 +213,18 @@ impl Reader {
             .nodes
             .push([p.x * self.drawing.unit_mm, p.y * self.drawing.unit_mm]);
         self.drawing.node_layers.push(self.current_layer.clone());
+    }
+    fn curve_point(&self, p: DVec3, m: DMat4) -> Point {
+        let p = m.transform_point3(p);
+        [p.x * self.drawing.unit_mm, p.y * self.drawing.unit_mm]
+    }
+    fn circular_projection(m: DMat4, rx: f64, ry: f64) -> bool {
+        let u = m.transform_vector3(DVec3::X * rx).truncate();
+        let v = m.transform_vector3(DVec3::Y * ry).truncate();
+        let scale = u.length().max(v.length());
+        scale > 1e-10
+            && (u.length() - v.length()).abs() < scale * 1e-8
+            && u.dot(v).abs() < scale * scale * 1e-8
     }
     fn arc(
         &mut self,
@@ -250,8 +265,28 @@ impl Reader {
             color,
             closed,
             false,
-        )
+        )?;
+        use super::model::Curve;
+        let at = |a: f64| self.curve_point(center + DVec3::new(rx * a.cos(), ry * a.sin(), 0.), m);
+        let curves = if closed {
+            vec![Curve::Ellipse([
+                self.curve_point(center, m),
+                at(0.),
+                at(std::f64::consts::FRAC_PI_2),
+            ])]
+        } else if Self::circular_projection(m, rx, ry) {
+            vec![Curve::Arc([
+                at(start),
+                at(start + sweep * 0.5),
+                at(start + sweep),
+            ])]
+        } else {
+            vec![]
+        };
+        self.drawing.paths.last_mut().unwrap().curves = curves;
+        Ok(())
     }
+
     fn poly(
         &mut self,
         vertices: &[(DVec3, f64)],
@@ -262,6 +297,9 @@ impl Reader {
         for (p, _) in vertices {
             self.node(*p, m);
         }
+        let mut curves = vec![];
+        let mut exact = true;
+        use super::model::Curve;
         let mut points = Vec::new();
         let count = if closed {
             vertices.len()
@@ -280,6 +318,23 @@ impl Reader {
                     + DVec3::new(-dir.y, dir.x, 0.) * (chord * (1. - bulge * bulge) / (4. * bulge));
                 let radius = (a - center).truncate().length();
                 let start = (a.y - center.y).atan2(a.x - center.x);
+                let mid = start + theta * 0.5;
+                if Self::circular_projection(m, radius, radius) {
+                    curves.push(Curve::Arc([
+                        self.curve_point(a, m),
+                        self.curve_point(
+                            DVec3::new(
+                                center.x + radius * mid.cos(),
+                                center.y + radius * mid.sin(),
+                                (a.z + b.z) * 0.5,
+                            ),
+                            m,
+                        ),
+                        self.curve_point(b, m),
+                    ]));
+                } else {
+                    exact = false;
+                }
                 let n = (theta.abs() / 0.04).ceil().clamp(2., 2048.) as usize;
                 for j in 1..n {
                     let t = start + theta * j as f64 / n as f64;
@@ -289,6 +344,8 @@ impl Reader {
                         a.z + (b.z - a.z) * j as f64 / n as f64,
                     ));
                 }
+            } else {
+                curves.push(Curve::Line(self.curve_point(a, m), self.curve_point(b, m)));
             }
         }
         if !closed {
@@ -296,7 +353,11 @@ impl Reader {
                 points.push(v.0);
             }
         }
-        self.add(points, m, color, closed, false)
+        self.add(points, m, color, closed, false)?;
+        if exact {
+            self.drawing.paths.last_mut().unwrap().curves = curves;
+        }
+        Ok(())
     }
     fn expand(
         &mut self,

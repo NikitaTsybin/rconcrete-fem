@@ -171,6 +171,7 @@ impl App {
         }
         let movement_locked = self.movement_locked_contours();
         let mut all = self.contours.clone();
+        let mut building = self.building.clone();
         let mut count = 0;
         let mut by_floor = BTreeMap::<u64, Vec<usize>>::new();
         for (i, c) in all.iter().enumerate().filter(|(_, c)| {
@@ -225,12 +226,60 @@ impl App {
                 }
                 let new_top = *self.source_heights(&all[j]).last().unwrap();
                 let base = self.building.floor(self.building.owner(a.id)).elevation_mm;
+                let keep = a.id;
+                let remove = all[j].id;
+                let bottom = self.source_heights(a)[0];
+                let owner = self.building.owner(keep);
+                // Preserve the actually cut vertical interval, including an
+                // opening previously clipped by its old wall's top/bottom.
+                let openings = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        c.kind == Kind::WallOpening
+                            && c.parent.is_some_and(|id| id == keep || id == remove)
+                    })
+                    .map(|(index, c)| {
+                        let parent = if c.parent == Some(keep) {
+                            &all[i]
+                        } else {
+                            &all[j]
+                        };
+                        let z = self.source_heights(parent);
+                        crate::plan_trace::wall_openings::resolve(
+                            c,
+                            parent,
+                            [z[0], *z.last().unwrap()],
+                        )
+                        .map(|r| (index, r.z))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 all[i].placement.top = model::LevelRef {
                     anchor: model::LevelAnchor::Bottom,
                     offset_mm: new_top - base,
                 };
                 all[i].calculate_effective_length |= all[j].calculate_effective_length;
                 all[i].placement.validate()?;
+                for &(index, z) in &openings {
+                    let opening = &mut all[index];
+                    opening.parent = Some(keep);
+                    opening.placement.wall_opening_bottom_mm = z[0] - bottom;
+                    opening.placement.wall_opening_height_mm = z[1] - z[0];
+                    building.contour_floors.insert(opening.id, owner);
+                }
+                for (index, _) in openings {
+                    crate::plan_trace::wall_openings::resolve(
+                        &all[index],
+                        &all[i],
+                        [bottom, new_top],
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Объединение стен с отверстием {} отменено: {e}",
+                            all[index].id
+                        )
+                    })?;
+                }
                 removed.insert(j);
                 count += 1;
             }
@@ -242,8 +291,9 @@ impl App {
             .map(|(_, c)| c)
             .collect();
         if count > 0 {
-            self.history.push(self.contours.clone());
+            self.push_contour_property_undo();
             self.contours = all;
+            self.building = building;
             // Keep stable owner/property maps for removed IDs: undo restores the
             // original contours with their assignments. Project snapshots filter
             // property maps by live IDs, as for ordinary contour deletion.
@@ -295,6 +345,40 @@ mod tests {
             a.undo();
             assert_eq!(a.contours, old);
         }
+    }
+
+    #[test]
+    fn wall_opening_vertical_merge_preserves_actual_voids_and_undo_restores_parent_floors() {
+        let mut app = fixture("Support");
+        app.next_id = 5;
+        let mut upper = app.contours[1].clone();
+        upper.id = 3;
+        upper.kind = Kind::WallOpening;
+        upper.parent = Some(2);
+        upper.points = vec![[500., 1000.], [1000., 1000.]];
+        upper.placement.wall_opening_bottom_mm = 1000.;
+        upper.placement.wall_opening_height_mm = 1000.;
+        let mut lower = upper.clone();
+        lower.id = 4;
+        lower.parent = Some(1);
+        lower.placement.wall_opening_bottom_mm = 2500.;
+        lower.placement.wall_opening_height_mm = 2000.;
+        app.contours.extend([upper, lower]);
+        app.building.contour_floors.insert(3, 2);
+        app.building.contour_floors.insert(4, 1);
+        let before = app.contours.clone();
+        assert_eq!(app.merge_vertical_members().unwrap(), 1);
+        let wall = &app.contours[0];
+        for (id, expected_z) in [(3, [4000., 5000.]), (4, [2500., 3000.])] {
+            let hole = app.contours.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(hole.parent, Some(1));
+            assert_eq!(app.building.owner(id), 1);
+            let r = crate::plan_trace::wall_openings::resolve(hole, wall, [0., 6000.]).unwrap();
+            assert_eq!(r.z, expected_z);
+        }
+        app.undo();
+        assert_eq!(app.contours, before);
+        assert_eq!(app.building.owner(3), 2);
     }
     #[test]
     fn floor_plate_and_changed_stiffness_prevent_merging() {

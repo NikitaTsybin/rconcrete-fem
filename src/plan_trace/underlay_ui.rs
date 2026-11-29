@@ -247,6 +247,23 @@ impl App {
         let locked = self.underlays_locked || self.input_locked;
         let selected = self.selected_underlay;
         let selected_ids = self.underlay_selection.clone();
+        if self
+            .underlays
+            .iter()
+            .any(|u| matches!(u.data, Data::Pdf { .. }))
+        {
+            ui.checkbox(&mut self.vector_pdf,"Векторное отображение PDF").on_hover_text("Экспериментальный режим. Геометрия и текст готовятся один раз. Сложные страницы и страницы с изображениями автоматически отображаются растрово. Можно отключить для сравнения.");
+        }
+        let pdf_info = self
+            .underlays
+            .iter()
+            .map(|u| {
+                (
+                    u.id,
+                    self.pdf_vectors.borrow().description(u, self.vector_pdf),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let visible = self.show_dxf;
         let floor_list = self.floor_list;
         let building = self.building.clone();
@@ -372,6 +389,7 @@ impl App {
                                             },
                                         );
                                     });
+                                    if !is_dxf {if let Some(info)=pdf_info.get(&object.id) {ui.add(egui::Label::new(info).wrap());}}
                                     if is_dxf {
                                         egui::CollapsingHeader::new("Слои DXF")
                                             .default_open(false)
@@ -445,9 +463,50 @@ impl App {
         ink.gamma_multiply(opacity.clamp(0., 1.))
     }
     pub(super) fn draw_pdf(&mut self, painter: &egui::Painter, rect: Rect) {
+        super::spatial_underlays::cleanup(painter, rect, vec![]);
         if !self.show_dxf {
+            super::pdf_vector_gpu::cleanup(painter, rect, vec![]);
             return;
         }
+        self.pdf_vectors.borrow_mut().begin(
+            &self
+                .underlays
+                .iter()
+                .filter(|u| u.visible && u.transparency < 1. && !self.underlay_hidden(u.id))
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+        );
+        self.pdf_tiles.borrow_mut().retain(
+            &self
+                .underlays
+                .iter()
+                .filter(|u| {
+                    u.visible
+                        && u.transparency < 1.
+                        && !self.underlay_hidden(u.id)
+                        && matches!(
+                            u.data,
+                            Data::Pdf {
+                                source: Some(_),
+                                ..
+                            }
+                        )
+                        && u.corners().is_some_and(|p| {
+                            Rect::from_points(&p.map(|q| self.camera.screen(q, rect)))
+                                .intersects(rect)
+                        })
+                        && (!self.building.enabled
+                            || self
+                                .building
+                                .underlay_floors
+                                .get(&u.id)
+                                .copied()
+                                .unwrap_or(self.building.floors[0].id)
+                                == self.building.active)
+                })
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+        );
         let building = &self.building;
         let hidden = self
             .underlays
@@ -482,6 +541,33 @@ impl App {
             if !Rect::from_points(&corners).intersects(rect) {
                 continue;
             }
+            let display = if self.vector_pdf {
+                self.pdf_vectors.borrow_mut().get(u, painter.ctx())
+            } else {
+                super::super::pdf_vector_cache::Display::Raster
+            };
+            let tiles = match display {
+                super::super::pdf_vector_cache::Display::Vector(mesh) => {
+                    self.pdf_textures.remove(&u.id);
+                    self.pdf_tiles.borrow_mut().remove_owner(u.id);
+                    super::pdf_vector_gpu::paint(
+                        painter,
+                        rect,
+                        u.id,
+                        mesh,
+                        corners,
+                        [0.; 4],
+                        1. - u.transparency,
+                        true,
+                    );
+                    continue;
+                }
+                super::super::pdf_vector_cache::Display::Pending => vec![],
+                super::super::pdf_vector_cache::Display::Raster => self
+                    .pdf_tiles
+                    .borrow_mut()
+                    .draw(u, corners, rect, painter.ctx(), true),
+            };
             let texture = self.pdf_textures.entry(u.id).or_insert_with(|| {
                 painter.ctx().load_texture(
                     format!("pdf_{}", u.id),
@@ -492,21 +578,37 @@ impl App {
                     egui::TextureOptions::LINEAR,
                 )
             });
-            let mut mesh = egui::Mesh::with_texture(texture.id());
-            for (pos, uv) in corners
-                .into_iter()
-                .zip([[0., 1.], [1., 1.], [1., 0.], [0., 0.]])
-            {
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos,
-                    uv: egui::pos2(uv[0], uv[1]),
-                    color: Color32::WHITE.gamma_multiply(1. - u.transparency),
-                });
+            let paint = |texture, bounds, uv: [f32; 4]| {
+                let mut mesh = egui::Mesh::with_texture(texture);
+                let [x0, y0, x1, y1] = uv;
+                for (pos, uv) in super::super::pdf_tiles::quad(corners, bounds)
+                    .into_iter()
+                    .zip([[x0, y1], [x1, y1], [x1, y0], [x0, y0]])
+                {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos,
+                        uv: egui::pos2(uv[0], uv[1]),
+                        color: Color32::WHITE.gamma_multiply(1. - u.transparency),
+                    });
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(egui::Shape::mesh(mesh));
+            };
+            for bounds in super::super::pdf_tiles::base_regions(&tiles) {
+                paint(texture.id(), bounds, bounds);
             }
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            painter.add(egui::Shape::mesh(mesh));
+            for tile in tiles {
+                if let Some(texture) = tile.texture {
+                    paint(
+                        texture,
+                        tile.bounds,
+                        [0., 0., tile.uv_max[0], tile.uv_max[1]],
+                    );
+                }
+            }
         }
+        super::pdf_vector_gpu::cleanup(painter, rect, self.pdf_vectors.borrow().drawn.clone());
     }
 }
 

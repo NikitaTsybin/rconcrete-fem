@@ -120,41 +120,78 @@ impl App {
         };
         let mut all_shapes = vec![];
         for floor in floors {
-            let mut lines = vec![];
-            let mut points = BTreeMap::<(i64, i64), (Point, f64)>::new();
+            let mut lines = BTreeMap::<u64, Vec<([Point; 2], f64)>>::new();
+            let mut points = BTreeMap::<(i64, i64, i64), (Point, f64, f64)>::new();
             for c in self.contours.iter().filter(|c| {
                 !self.object_hidden(c)
                     && c.kind == kind
-                    && c.load
-                        .as_ref()
-                        .is_some_and(|l| !l.moment && l.direction.index() == 2)
+                    && c.load.as_ref().is_some_and(|l| {
+                        l.moment == (self.result_field == 9 && self.load_result_moment)
+                            && (l.direction == self.load_result_direction
+                                || l.direction == crate::plan_trace::loads::Direction::NormalXoy
+                                    && kind == Kind::LoadLine)
+                    })
                     && (!self.building.enabled || self.building.owner(c.id) == floor)
             }) {
                 let Some(value) = self.displayed_load_value(c) else {
                     continue;
                 };
+                let z = self.source_heights(c)[0];
                 if kind == Kind::LoadPoint {
                     if let Some(&p) = c.points.first() {
                         let e = points
-                            .entry(((p[0] / EPS).round() as i64, (p[1] / EPS).round() as i64))
-                            .or_insert((p, 0.));
-                        e.1 += value;
+                            .entry((
+                                (p[0] / EPS).round() as i64,
+                                (p[1] / EPS).round() as i64,
+                                (z / EPS).round() as i64,
+                            ))
+                            .or_insert((p, z, 0.));
+                        e.2 += value;
+                    }
+                } else if c.load.as_ref().unwrap().direction
+                    == crate::plan_trace::loads::Direction::NormalXoy
+                {
+                    let lines = lines.entry(z.to_bits()).or_default();
+                    let path = c
+                        .points
+                        .iter()
+                        .copied()
+                        .chain(c.closed().then(|| c.points[0]))
+                        .collect::<Vec<_>>();
+                    for edge in path.windows(2) {
+                        let component = c
+                            .load
+                            .as_ref()
+                            .unwrap()
+                            .direction
+                            .line_force(value, edge[0], edge[1])
+                            [self.load_result_direction.index().min(2)];
+                        lines.push(([edge[0], edge[1]], component));
                     }
                 } else {
+                    let lines = lines.entry(z.to_bits()).or_default();
                     lines.extend(c.points.windows(2).map(|p| ([p[0], p[1]], value)));
                     if c.closed() && c.points.len() > 1 {
                         lines.push(([*c.points.last().unwrap(), c.points[0]], value));
                     }
                 }
             }
-            let mut floor_shapes = if kind == Kind::LoadLine {
-                combine_lines(lines)
+            let mut floor_shapes: Vec<Shape> = if kind == Kind::LoadLine {
+                lines
+                    .into_iter()
+                    .flat_map(|(z, lines)| {
+                        combine_lines(lines).into_iter().map(move |mut s| {
+                            s.z = f64::from_bits(z);
+                            s
+                        })
+                    })
+                    .collect()
             } else {
                 points
                     .into_values()
-                    .filter(|(_, v)| *v != 0.)
-                    .map(|(p, value)| Shape {
-                        z: 0.,
+                    .filter(|(_, _, v)| *v != 0.)
+                    .map(|(p, z, value)| Shape {
+                        z,
                         end_z: None,
                         geometry: Geometry::Point(p),
                         value,
@@ -162,14 +199,9 @@ impl App {
                     .collect()
             };
 
-            for shape in &mut floor_shapes {
-                shape.z = if self.building.enabled {
-                    self.building.floor(floor).elevation_mm
-                } else {
-                    0.
-                };
-            }
-            if kind == Kind::LoadLine {
+            if kind == Kind::LoadLine
+                && self.load_result_direction == crate::plan_trace::loads::Direction::Z
+            {
                 let factor: f64 = self
                     .load_cases
                     .iter()
@@ -263,6 +295,18 @@ impl App {
                 continue;
             };
             match shape.geometry {
+                Geometry::Line([a, b])
+                    if self.load_result_direction == crate::plan_trace::loads::Direction::Z =>
+                {
+                    crate::plan_trace::loads::paint_plan_z_line(
+                        painter,
+                        self.camera.screen(a, rect),
+                        self.camera.screen(b, rect),
+                        shape.value,
+                        color,
+                        3.,
+                    );
+                }
                 Geometry::Line([a, b]) => draw_path(
                     painter,
                     &[a, b],
@@ -273,7 +317,31 @@ impl App {
                 ),
                 Geometry::Point(p) => {
                     let p = self.camera.screen(p, rect);
-                    if !rect.expand(8.).contains(p) {
+                    if !rect.expand(40.).contains(p) {
+                        continue;
+                    }
+                    if self.load_result_moment {
+                        crate::plan_trace::loads::paint_plan_moment(
+                            painter,
+                            p,
+                            self.load_result_direction.index(),
+                            shape.value,
+                            |q| self.camera.screen(q, rect),
+                            color,
+                            true,
+                        );
+                        continue;
+                    }
+                    if self.load_result_direction != crate::plan_trace::loads::Direction::Z {
+                        let [x, y, _] = self.load_result_direction.force(shape.value.signum());
+                        let direction = (self.camera.screen([x, y], rect)
+                            - self.camera.screen([0., 0.], rect))
+                        .normalized();
+                        painter.arrow(
+                            p - direction * 28.,
+                            direction * 28.,
+                            Stroke::new(2_f32, color),
+                        );
                         continue;
                     }
                     painter.circle_filled(p, 7., color);
@@ -282,15 +350,7 @@ impl App {
                     } else {
                         Color32::WHITE
                     };
-                    for sign in [-1., 1.] {
-                        painter.line_segment(
-                            [
-                                p + egui::vec2(-4., sign * 4.),
-                                p + egui::vec2(4., -sign * 4.),
-                            ],
-                            Stroke::new(1.2_f32, ink),
-                        );
-                    }
+                    crate::plan_trace::loads::paint_plan_z_force(painter, p, shape.value, ink);
                 }
             }
         }
@@ -412,6 +472,7 @@ mod tests {
             moments: vec![],
             shears: vec![],
             reaction_kn: vec![],
+            loads_xy_kn_m2: vec![],
             loads_kn_m2: vec![0., id as f64 + 1., id as f64 + 1.],
             foundation_pressure_kn_m2: vec![],
             applied_kn: 0.,

@@ -74,8 +74,7 @@ impl Layout {
         tolerance: f64,
     ) -> bool {
         let source = Self::level_source(c, all);
-        (self.owner(source.id) == floor
-            || source.kind.is_load() && source.placement.slab != Default::default())
+        (source.kind.is_load() || self.owner(source.id) == floor)
             && (self.extent(source)[0] - z).abs() < tolerance
     }
     pub fn owner(&self, id: u64) -> u64 {
@@ -202,7 +201,9 @@ impl Data {
     }
 }
 /// Numerical coincidence only, not an engineering snapping tolerance.
-pub(super) const WELD_TOLERANCE_MM: f64 = 1e-5;
+/// Boolean intersections of independently sampled boundaries can differ by
+/// several 1e-5 mm. Use one scale for the planar CDT, walls and spatial weld.
+pub(super) const WELD_TOLERANCE_MM: f64 = 1e-4;
 
 fn beam_breakpoints(a: Point, b: Point, pins: &[Point]) -> Vec<f64> {
     let d = [b[0] - a[0], b[1] - a[1]];
@@ -307,7 +308,7 @@ fn node(mesh: &mut Mesh, data: &mut Data, weld: &mut Weld, p: Point, z: f64) -> 
             data.layout
                 .levels
                 .iter()
-                .find(|l| (l.z - z).abs() < 1e-5)
+                .find(|l| (l.z - z).abs() < WELD_TOLERANCE_MM)
                 .map_or(0, |l| l.id),
         );
     }
@@ -429,13 +430,13 @@ pub(super) fn outside_contacts(edge: [Point; 2], contacts: &[[Point; 2]]) -> Vec
     let mut covered = Vec::new();
     for e in contacts {
         if e.iter()
-            .all(|p| ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() / l < 1e-5)
+            .all(|p| ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() / l < WELD_TOLERANCE_MM)
         {
             let mut t = e.map(|p| ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (l * l));
             t.sort_by(f64::total_cmp);
             let lo = t[0].max(0.);
             let hi = t[1].min(1.);
-            if hi - lo > 1e-5 / l {
+            if hi - lo > WELD_TOLERANCE_MM / l {
                 covered.push([lo, hi]);
             }
         }
@@ -445,12 +446,12 @@ pub(super) fn outside_contacts(edge: [Point; 2], contacts: &[[Point; 2]]) -> Vec
     let mut out = Vec::new();
     let mut end = 0.;
     for [lo, hi] in covered {
-        if lo - end > 1e-5 / l {
+        if lo - end > WELD_TOLERANCE_MM / l {
             out.push([at(end), at(lo)]);
         }
         end = end.max(hi);
     }
-    if 1. - end > 1e-5 / l {
+    if 1. - end > WELD_TOLERANCE_MM / l {
         out.push([at(end), b]);
     }
     out
@@ -503,14 +504,17 @@ fn check_coplanar_slab_overlap(domains: &[SlabDomain]) -> Result<(), String> {
         let bounds = entry.envelope();
         let [x0, y0, _] = bounds.lower();
         let [x1, y1, _] = bounds.upper();
-        let search = AABB::from_corners([x0, y0, z - 1e-5], [x1, y1, z + 1e-5]);
+        let search = AABB::from_corners(
+            [x0, y0, z - WELD_TOLERANCE_MM],
+            [x1, y1, z + WELD_TOLERANCE_MM],
+        );
         for other in index.locate_in_envelope_intersecting(&search) {
             if other.data <= entry.data {
                 continue;
             }
             let (other_floor, other_slab, other_z, other_domain, _) = &domains[other.data];
             if floor == other_floor
-                || (z - other_z).abs() >= 1e-5
+                || (z - other_z).abs() >= WELD_TOLERANCE_MM
                 || domain
                     .relate(other_domain)
                     .get(CoordPos::Inside, CoordPos::Inside)
@@ -558,6 +562,23 @@ pub fn generate_with_intersections(
     if all.iter().any(|c| layout.owner(c.id) == 0) {
         return Err("Не назначен этаж исходного объекта".into());
     }
+    let wall_sources = all
+        .iter()
+        .filter(|c| c.kind == Kind::Support)
+        .map(|c| (c.id, c))
+        .collect::<BTreeMap<_, _>>();
+    let mut wall_openings = BTreeMap::<u64, Vec<Contour>>::new();
+    for opening in all.iter().filter(|c| c.kind == Kind::WallOpening) {
+        let parent = opening
+            .parent
+            .and_then(|id| wall_sources.get(&id))
+            .ok_or("Сначала выберите стену для отверстия")?;
+        super::wall_openings::validate_parent(opening, parent)?;
+        wall_openings
+            .entry(opening.parent.unwrap())
+            .or_default()
+            .push(opening.clone());
+    }
     for beam in all.iter().filter(|c| c.is_free_beam()) {
         model::validate_candidate(all, beam).map_err(|e| format!("Балка {}: {e}", beam.id))?;
     }
@@ -588,6 +609,15 @@ pub fn generate_with_intersections(
                         .is_some_and(|l| l.mesh_constraint || l.moment))
         })
         .filter_map(|c| c.points.first().map(|p| [p[0], p[1], layout.extent(c)[0]]))
+        .collect::<Vec<_>>();
+    let point_load_pins = all
+        .iter()
+        .filter(|c| c.kind == Kind::LoadPoint)
+        .filter_map(|c| {
+            c.points
+                .first()
+                .map(|&[x, y]| [x, y, layout.source_z(c, all)])
+        })
         .collect::<Vec<_>>();
     let mut wall_contacts = physical_contacts.to_vec();
     wall_contacts.extend(spatial_pins.iter().map(|p| [*p, *p]));
@@ -666,7 +696,7 @@ pub fn generate_with_intersections(
     // Build finite XY contact networks per physical height range. A contour
     // on an unrelated storey must not cut every wall sharing its XY projection.
     let source_lines = model::mesh_sources(all)
-        .filter(|c| !c.is_free_beam())
+        .filter(|c| !c.is_free_beam() && c.kind != Kind::WallOpening)
         .map(|c| {
             let mut p = c.mesh_boundary(c.mesh_step(size))?;
             if c.closed() && !p.is_empty() {
@@ -688,13 +718,20 @@ pub fn generate_with_intersections(
             .or_default()
             .push(i);
     }
-    let overlaps = |a: [f64; 2], b: [f64; 2]| a[0] <= b[1] + 1e-5 && b[0] <= a[1] + 1e-5;
+    let overlaps = |a: [f64; 2], b: [f64; 2]| {
+        a[0] <= b[1] + WELD_TOLERANCE_MM && b[0] <= a[1] + WELD_TOLERANCE_MM
+    };
     let mut contacts = Vec::<([Point; 2], Vec<[f64; 2]>)>::new();
     for members in groups.values() {
         let extent = layout.extent(paths[members[0]].0);
         let mut lines = Vec::new();
         let mut unique = BTreeSet::new();
-        let mut point_anchors = Vec::new();
+        let mut point_anchors = spatial_pins
+            .iter()
+            .chain(&point_load_pins)
+            .filter(|p| overlaps([p[2], p[2]], extent))
+            .map(|p| [p[0], p[1]])
+            .collect::<Vec<_>>();
         for e in physical_contacts
             .iter()
             .filter(|e| overlaps([e[0][2].min(e[1][2]), e[0][2].max(e[1][2])], extent))
@@ -731,7 +768,7 @@ pub fn generate_with_intersections(
             let requested = covering
                 .iter()
                 .map(|&i| paths[i].0.mesh_step(size))
-                .fold(size, f64::min);
+                .fold(f64::INFINITY, f64::min);
             if !requested.is_finite() || requested < 100. {
                 return Err("Размер КЭ должен быть не менее 100 мм".into());
             }
@@ -801,7 +838,7 @@ pub fn generate_with_intersections(
             .map(|d| d.2)
             .collect::<Vec<_>>();
         planes.sort_by(f64::total_cmp);
-        planes.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        planes.dedup_by(|a, b| (*a - *b).abs() < WELD_TOLERANCE_MM);
         for z in planes {
             progress::check_cancel()?;
             if options.backend == meshing::Backend::Gmsh {
@@ -812,29 +849,37 @@ pub fn generate_with_intersections(
                 .filter(|c| {
                     if matches!(
                         c.kind,
-                        Kind::Column | Kind::RigidLink | Kind::PointRestraint
+                        Kind::Column | Kind::RigidLink | Kind::PointRestraint | Kind::WallOpening
                     ) || c.is_free_beam()
                     {
                         return false;
                     }
                     if matches!(c.kind, Kind::Support | Kind::Beam) {
                         let extent = data.layout.extent(c);
-                        z >= extent[0] - 1e-5 && z <= extent[1] + 1e-5
+                        z >= extent[0] - WELD_TOLERANCE_MM && z <= extent[1] + WELD_TOLERANCE_MM
                     } else {
-                        data.layout.matches_source_plane(c, all, level.id, z, 1e-5)
+                        data.layout
+                            .matches_source_plane(c, all, level.id, z, WELD_TOLERANCE_MM)
                     }
                 })
                 .cloned()
                 .collect::<Vec<_>>();
             let canonical = physical_contacts
                 .iter()
-                .filter(|e| (e[0][2] - z).abs() < 1e-5 && (e[1][2] - z).abs() < 1e-5)
+                .filter(|e| {
+                    (e[0][2] - z).abs() < WELD_TOLERANCE_MM
+                        && (e[1][2] - z).abs() < WELD_TOLERANCE_MM
+                })
                 .map(|e| e.map(|p| [p[0], p[1]]))
-                .filter(|e| (e[0][0] - e[1][0]).hypot(e[0][1] - e[1][1]) > 1e-5)
+                .filter(|e| (e[0][0] - e[1][0]).hypot(e[0][1] - e[1][1]) > WELD_TOLERANCE_MM)
                 .collect::<Vec<_>>();
             let mut fixed = contacts
                 .iter()
-                .filter(|(_, spans)| spans.iter().any(|e| z >= e[0] - 1e-5 && z <= e[1] + 1e-5))
+                .filter(|(_, spans)| {
+                    spans
+                        .iter()
+                        .any(|e| z >= e[0] - WELD_TOLERANCE_MM && z <= e[1] + WELD_TOLERANCE_MM)
+                })
                 .flat_map(|(e, _)| outside_contacts(*e, &canonical))
                 .collect::<Vec<_>>();
             fixed.extend(canonical);
@@ -882,7 +927,9 @@ pub fn generate_with_intersections(
                 let Some((_, slab, _, _, _)) = domains
                     .iter()
                     .filter(|(floor, _, plane, area, _)| {
-                        *floor == level.id && (*plane - z).abs() < 1e-5 && area.contains(&center)
+                        *floor == level.id
+                            && (*plane - z).abs() < WELD_TOLERANCE_MM
+                            && area.contains(&center)
                     })
                     .min_by(|a, b| a.4.total_cmp(&b.4).then_with(|| b.1.cmp(&a.1)))
                 else {
@@ -895,10 +942,9 @@ pub fn generate_with_intersections(
                 for (i, [x, y]) in points.into_iter().enumerate() {
                     if let Some(n) = weld.find([x, y, z]) {
                         welded[i] = mesh.nodes[n].xy;
-                    } else if let Some(&prior) = welded[..i]
-                        .iter()
-                        .find(|p| (p[0] - x).abs() < 1e-5 && (p[1] - y).abs() < 1e-5)
-                    {
+                    } else if let Some(&prior) = welded[..i].iter().find(|p| {
+                        (p[0] - x).abs() < WELD_TOLERANCE_MM && (p[1] - y).abs() < WELD_TOLERANCE_MM
+                    }) {
                         welded[i] = prior;
                     }
                 }
@@ -911,7 +957,7 @@ pub fn generate_with_intersections(
                     .fold(0_f64, f64::max);
                 let u = [welded[1][0] - welded[0][0], welded[1][1] - welded[0][1]];
                 let v = [welded[2][0] - welded[0][0], welded[2][1] - welded[0][1]];
-                if (u[0] * v[1] - u[1] * v[0]).abs() <= (longest * 1e-5).max(1e-8) {
+                if (u[0] * v[1] - u[1] * v[0]).abs() <= (longest * WELD_TOLERANCE_MM).max(1e-8) {
                     continue;
                 }
                 let ns = triangle.nodes.map(|n| {
@@ -979,13 +1025,6 @@ pub fn generate_with_intersections(
         .collect::<Vec<_>>();
     for (c, path) in paths {
         progress::check_cancel()?;
-        let level = data
-            .layout
-            .levels
-            .iter()
-            .find(|l| l.id == data.layout.owner(c.id))
-            .unwrap()
-            .clone();
         let extent = data.layout.extent(c);
         let pins = contacts
             .iter()
@@ -994,7 +1033,9 @@ pub fn generate_with_intersections(
             .chain(
                 plate_pins
                     .iter()
-                    .filter(|(_, z)| *z >= extent[0] - 1e-5 && *z <= extent[1] + 1e-5)
+                    .filter(|(_, z)| {
+                        *z >= extent[0] - WELD_TOLERANCE_MM && *z <= extent[1] + WELD_TOLERANCE_MM
+                    })
                     .map(|(p, _)| *p),
             )
             .chain(
@@ -1009,7 +1050,8 @@ pub fn generate_with_intersections(
                     .chain(
                         spatial_pins
                             .iter()
-                            .filter(|p| (p[2] - extent[0]).abs() < 1e-5),
+                            .chain(&point_load_pins)
+                            .filter(|p| (p[2] - extent[0]).abs() < WELD_TOLERANCE_MM),
                     )
                     .filter(|_| c.kind == Kind::Beam)
                     .map(|p| [p[0], p[1]]),
@@ -1018,20 +1060,60 @@ pub fn generate_with_intersections(
         if c.kind == Kind::Support && extent[1] - extent[0] < 100. {
             return Err(format!("Стена {}: высота менее 100 мм", c.id));
         }
-        let mut used = BTreeSet::new();
+        if c.kind == Kind::Support {
+            let patches = super::wall_openings::patches(
+                c,
+                wall_openings.get(&c.id).map_or(&[][..], Vec::as_slice),
+                extent,
+                size,
+            )?;
+            let mut used = BTreeSet::new();
+            for patch in &patches {
+                let bottom = patch
+                    .ends
+                    .map(|p| node(&mut mesh, &mut data, &mut weld, p, patch.z[0]));
+                let top = patch
+                    .ends
+                    .map(|p| node(&mut mesh, &mut data, &mut weld, p, patch.z[1]));
+                if bottom[0] == bottom[1] {
+                    continue;
+                }
+                for ns in [bottom, top] {
+                    mesh.constrained_edges.insert(edge(ns[0], ns[1]));
+                    mesh.constrained_nodes.extend(ns);
+                    used.extend(ns);
+                }
+                data.walls.push(Wall {
+                    id: c.id,
+                    mesh_size_mm: c.mesh_size_mm,
+                    bottom,
+                    top,
+                });
+            }
+            // Only actual remaining wall material may own a shared slab node.
+            // Original skeleton nodes inside a door are never allocated above.
+            used.extend(
+                plate_pins
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (p, z))| {
+                        patches
+                            .iter()
+                            .any(|patch| patch.contains([p[0], p[1], *z], WELD_TOLERANCE_MM))
+                    })
+                    .map(|(n, _)| n),
+            );
+            mesh.support_boundary
+                .insert(c.id, used.into_iter().collect());
+            continue;
+        }
         for segment in path.windows(2) {
             let [a, b] = [segment[0], segment[1]];
             let d = [b[0] - a[0], b[1] - a[1]];
-            let len = d[0].hypot(d[1]);
-            if len < 1e-6 {
+            if d[0].hypot(d[1]) < 1e-6 {
                 continue;
             }
-            let sampled = if c.kind == Kind::Support {
-                vec![0., 1.]
-            } else {
-                beam_breakpoints(a, b, &pins)
-            };
-            for w in sampled.windows(2) {
+            for w in beam_breakpoints(a, b, &pins).windows(2) {
                 let xy = [w[0], w[1]].map(|t| {
                     if t == 0. {
                         a
@@ -1041,60 +1123,29 @@ pub fn generate_with_intersections(
                         [a[0] + d[0] * t, a[1] + d[1] * t]
                     }
                 });
-                let low = xy.map(|p| node(&mut mesh, &mut data, &mut weld, p, extent[0]));
-                if low[0] == low[1] {
+                let nodes = xy.map(|p| node(&mut mesh, &mut data, &mut weld, p, extent[0]));
+                if nodes[0] == nodes[1] {
                     continue;
                 }
-                mesh.constrained_edges.insert(edge(low[0], low[1]));
-                mesh.constrained_nodes.extend(low);
-                used.extend(low);
-                if c.kind == Kind::Support {
-                    let top = xy.map(|p| node(&mut mesh, &mut data, &mut weld, p, extent[1]));
-                    mesh.constrained_edges.insert(edge(top[0], top[1]));
-                    mesh.constrained_nodes.extend(top);
-                    used.extend(top);
-                    data.walls.push(Wall {
-                        id: c.id,
-                        mesh_size_mm: c.mesh_size_mm,
-                        bottom: low,
-                        top,
-                    });
-                } else {
-                    data.beams.push(Beam {
-                        roll_angle_rad: c.column_angle,
-                        id: c.id,
-                        nodes: low,
-                    });
-                }
+                mesh.constrained_edges.insert(edge(nodes[0], nodes[1]));
+                mesh.constrained_nodes.extend(nodes);
+                data.beams.push(Beam {
+                    roll_angle_rad: c.column_angle,
+                    id: c.id,
+                    nodes,
+                });
             }
-        }
-        if c.kind == Kind::Support {
-            // Shared plate nodes remain part of the source wall's node group,
-            // but must not be extruded into artificial full-height strip edges.
-            used.extend(
-                plate_pins
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (p, z))| {
-                        *z >= extent[0] - 1e-5
-                            && *z <= extent[1] + 1e-5
-                            && path
-                                .windows(2)
-                                .any(|e| meshing::on_segment(*p, [e[0], e[1]]))
-                    })
-                    .map(|(n, _)| n),
-            );
-        }
-        if c.kind == Kind::Support {
-            mesh.support_boundary
-                .insert(c.id, used.into_iter().collect());
         }
     }
     mesh_free_beams(
         all,
         size,
         physical_contacts,
-        &spatial_pins,
+        &spatial_pins
+            .iter()
+            .chain(&point_load_pins)
+            .copied()
+            .collect::<Vec<_>>(),
         &mut mesh,
         &mut data,
         &mut weld,
@@ -1134,6 +1185,7 @@ mod tests {
     };
     fn contour(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -1160,9 +1212,11 @@ mod tests {
         let pin = [3000.000022, 0.];
         assert!(meshing::on_segment(pin, [[0., 0.], joint]));
         assert_eq!(beam_breakpoints([0., 0.], joint, &[pin]), vec![0., 1.]);
-        let next = beam_breakpoints(joint, [6000., 0.], &[pin]);
+        assert_eq!(beam_breakpoints(joint, [6000., 0.], &[pin]), vec![0., 1.]);
+        let separate_pin = [3000. + 2.2 * WELD_TOLERANCE_MM, 0.];
+        let next = beam_breakpoints(joint, [6000., 0.], &[separate_pin]);
         assert_eq!(next.len(), 3);
-        assert!((next[1] * 3000. - 0.000022).abs() < 1e-9);
+        assert!((next[1] * 3000. - 2.2 * WELD_TOLERANCE_MM).abs() < 1e-9);
         assert_eq!(
             beam_breakpoints([0., 0.], joint, &[[2999.999995, 0.]]),
             vec![0., 1.]
@@ -1423,7 +1477,7 @@ mod tests {
                     &[case],
                     10.,
                     500.,
-                    fem::ElementType::Dkt,
+                    fem::ElementType::Mindlin,
                     &settings,
                 )
                 .unwrap();
@@ -1940,7 +1994,7 @@ mod tests {
             &[LoadCase::new(1), LoadCase::new(2), own],
             10.,
             1000.,
-            fem::ElementType::Dkt,
+            fem::ElementType::Mindlin,
             &settings,
         )
         .unwrap();
@@ -1992,13 +2046,89 @@ mod tests {
             &[LoadCase::new(1)],
             10.,
             500.,
-            fem::ElementType::Dkt,
+            fem::ElementType::Mindlin,
             &settings,
         )
         .unwrap();
         assert!((result.cases[0].applied_kn - 11.).abs() < 1e-7);
         assert!(result.cases[0].balance_kn.abs() < 1e-6);
     }
+    #[test]
+    fn point_loads_at_storey_boundary_use_the_actual_plate_plane() {
+        let (mut all, mut layout, materials, settings) = fixture(2);
+        all.retain(|c| c.kind == Kind::Slab);
+        all[0].placement.slab.anchor = model::LevelAnchor::Top;
+        for p in &mut all[1].points {
+            p[0] += 3000.;
+        }
+        for (id, floor, x) in [(90, 2, 0.), (91, 2, 3000.)] {
+            let mut restraint = contour(id, Kind::Restraint, vec![[x, 0.], [x, 2000.]]);
+            restraint.support_open = true;
+            restraint.restraint_mask = 31;
+            all.push(restraint);
+            layout.owners.insert(id, floor);
+        }
+        // Neither force has a mandatory mesh node. The second is on the slab edge.
+        load(
+            &mut all,
+            &mut layout,
+            100,
+            2,
+            Kind::LoadPoint,
+            vec![[1343., 1321.]],
+            1,
+            7.,
+        );
+        load(
+            &mut all,
+            &mut layout,
+            101,
+            2,
+            Kind::LoadPoint,
+            vec![[731., 0.]],
+            1,
+            5.,
+        );
+        let cases = [LoadCase::new(1)];
+        let mesh = generate(&all, 500., layout, quad_mesh::Options::default()).unwrap();
+        assert!(mesh
+            .elements
+            .iter()
+            .enumerate()
+            .any(|(i, _)| mesh.element_floor(i) == 1));
+        assert!(mesh
+            .elements
+            .iter()
+            .enumerate()
+            .any(|(i, _)| mesh.element_floor(i) == 2));
+        assert!(mesh
+            .nodes
+            .iter()
+            .all(|n| n.xy != [1343., 1321.] && n.xy != [731., 0.]));
+        let solve = |all: &[Contour]| {
+            fem::solve_with_support_height(
+                &mesh,
+                all,
+                &materials,
+                &cases,
+                10.,
+                500.,
+                fem::ElementType::Mindlin,
+                &settings,
+            )
+        };
+        let result = solve(&all).unwrap();
+        assert!((result.cases[0].applied_kn - 12.).abs() < 1e-7);
+        assert!(result.cases[0].balance_kn.abs() < 1e-7);
+        let (scene, exported) =
+            fem::lira_model(&mesh, &all, &materials, &cases, 10., 500., &settings).unwrap();
+        assert!((exported[0].resultant(&scene)[0] + 12.).abs() < 1e-7);
+
+        all.last_mut().unwrap().placement.slab.offset_mm = 500.;
+        let error = solve(&all).err().unwrap();
+        assert!(error.contains("Нагрузка 101") && error.contains("Z=3500.0"));
+    }
+
     #[test]
     fn building_lira_export_places_loads_on_their_effective_elevations() {
         let (mut all, mut layout, materials, settings) = fixture(2);
@@ -2093,6 +2223,7 @@ mod placement_tests {
     #[test]
     fn shifted_slab_and_wall_share_actual_nodes_and_restraints_use_actual_ends() {
         let mut slab = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

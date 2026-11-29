@@ -308,7 +308,7 @@ fn project(anchor: Point, p: Point, step: f64, zoom: f64) -> Option<Point> {
 fn icon_button(ui: &mut egui::Ui, selected: bool, icon: usize) -> egui::Response {
     let r = ui.add(
         egui::Button::new("")
-            .min_size(egui::vec2(28., 25.))
+            .min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE))
             .selected(selected),
     );
     let p = ui.painter();

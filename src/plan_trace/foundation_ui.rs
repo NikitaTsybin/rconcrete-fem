@@ -601,12 +601,11 @@ impl App {
         let r = ui.add_enabled(
             enabled,
             egui::Button::new("")
-                .min_size(egui::vec2(42., 34.))
+                .min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE))
                 .selected(self.mode == Some(Kind::Foundation)),
         );
         let p = ui.painter().with_clip_rect(r.rect);
-        let origin = r.rect.center() - egui::vec2(17., 14.);
-        let at = |x: f32, y: f32| origin + egui::vec2(x, y);
+        let at = |x: f32, y: f32| r.rect.center() + egui::vec2(x - 17., y - 14.) * 0.78;
         let color = if enabled {
             Color32::LIGHT_GREEN
         } else {

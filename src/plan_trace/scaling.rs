@@ -67,6 +67,7 @@ mod move_tests {
                 rgba: vec![255; 4],
                 size_mm: [210., 297.],
                 page: 1,
+                source: None,
             },
         });
         a.select_all_scene([1], [1], [1], egui::Modifiers::default());
@@ -319,7 +320,20 @@ impl App {
         }
         for c in self.contours.iter().filter(|c| op.ids.contains(&c.id)) {
             let ink = self.object_ink(c.id, c.kind).gamma_multiply(alpha);
-            if c.kind == Kind::LoadPoint {
+            if c.kind == Kind::Column {
+                if let Some(section) = self.support_height.columns.get(&c.id) {
+                    let outline = crate::plan_trace::columns::section_corners(c, section);
+                    draw_path(
+                        painter,
+                        &outline,
+                        true,
+                        camera,
+                        rect,
+                        Stroke::new(2.5_f32, ink),
+                    );
+                    painter.circle_filled(camera.screen(c.points[0], rect), 3., ink);
+                }
+            } else if c.kind == Kind::LoadPoint {
                 let p = camera.screen(c.points[0], rect);
                 if rect.contains(p) {
                     painter.circle_stroke(p, 7., Stroke::new(2_f32, ink));
@@ -1307,6 +1321,7 @@ mod rotation_regression {
                     rgba: vec![255; 4],
                     size_mm: [210., 297.],
                     page: 1,
+                    source: None,
                 },
             },
             Underlay {

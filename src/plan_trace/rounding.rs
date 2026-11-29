@@ -1,4 +1,54 @@
 use super::*;
+#[cfg(test)]
+mod wall_opening_round_tests {
+    use super::*;
+    fn fixture() -> App {
+        let mut app = App::default();
+        app.building.enabled = true;
+        app.rounding_step = 10.;
+        let wall:Contour=serde_json::from_value(serde_json::json!({"id":1,"kind":"Support",
+            "points":[[10.2,20.2],[3011.2,4023.4]],"parent":null,"support_open":true,"load":null,"refinement":null,"curves":[]})).unwrap();
+        let [a, b] = [wall.points[0], wall.points[1]];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let length = d[0].hypot(d[1]);
+        let mut hole = wall.clone();
+        hole.id = 2;
+        hole.kind = Kind::WallOpening;
+        hole.parent = Some(1);
+        hole.points = [850., 1860.]
+            .map(|s| [a[0] + s * d[0] / length, a[1] + s * d[1] / length])
+            .to_vec();
+        hole.placement.wall_opening_bottom_mm = 500.;
+        hole.placement.wall_opening_height_mm = 1000.;
+        app.contours = vec![wall, hole];
+        app.next_id = 3;
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        app
+    }
+    #[test]
+    fn wall_opening_rounding_follows_diagonal_wall_without_rounding_its_own_xy() {
+        let mut app = fixture();
+        let before = app.contours.clone();
+        assert_eq!(app.round_coordinates().unwrap(), 2);
+        assert_eq!(app.contours[0].points, vec![[10., 20.], [3010., 4020.]]);
+        let r = crate::plan_trace::wall_openings::resolve(
+            &app.contours[1],
+            &app.contours[0],
+            [0., 3000.],
+        )
+        .unwrap();
+        assert!((r.s[0] - 850.).abs() < 1e-8 && (r.s[1] - 1860.).abs() < 1e-8);
+        assert_ne!(app.contours[1].points[1][0] % 10., 0.);
+        app.undo();
+        assert_eq!(app.contours, before);
+        app.contours[1].placement.movement_locked = true;
+        let before = app.contours.clone();
+        let result = app.round_coordinates();
+        assert!(result.is_err() || result == Ok(0));
+        assert_eq!(app.contours, before);
+    }
+}
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Options {
@@ -236,11 +286,12 @@ impl App {
             egui::ComboBox::from_id_salt("round_scope").selected_text(if self.rounding_options.by_floor{"По этажам"}else{"По всей модели"}).show_ui(ui,|ui|{ui.selectable_value(&mut self.rounding_options.by_floor,true,"По этажам");ui.selectable_value(&mut self.rounding_options.by_floor,false,"По всей модели");});
         }).response.on_hover_text("Близкие вершины объединяются вокруг опорной точки без цепного слияния удалённых точек. Центр группы округляется один раз. По всей модели выравнивает XY также между разными этажами. Учитывается выделение.");
         self.wall_connection_controls(ui);
+        self.boundary_alignment_controls(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label("Отклонение, мм").on_hover_text("Максимальное расстояние исходных вершин до нового прямого отрезка. 0 — только строго прямолинейные участки");
             ui.add(egui::DragValue::new(&mut self.simplify_tolerance).speed(0.1).range(0. ..=1000.));
             let enabled = self.rounding_ready();
-            let button = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::vec2(28., 22.)));
+            let button = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE)));
             button.widget_info(|| egui::WidgetInfo::labeled(
                 egui::WidgetType::Button, enabled, "Удалить промежуточные вершины",
             ));
@@ -288,17 +339,21 @@ impl App {
         let scopes = contours
             .iter()
             .map(|c| {
-                (self.operation_target(c.id) && !movement_locked.contains(&c.id)).then(|| {
-                    if self.building.enabled {
-                        self.building.owner(c.id)
-                    } else {
-                        0
-                    }
-                })
+                (self.operation_target(c.id)
+                    && !movement_locked.contains(&c.id)
+                    && c.kind != Kind::WallOpening)
+                    .then(|| {
+                        if self.building.enabled {
+                            self.building.owner(c.id)
+                        } else {
+                            0
+                        }
+                    })
             })
             .collect::<Vec<_>>();
         let changed = straighten_axes(&mut contours, &scopes, self.rectify_angle_deg);
         if changed > 0 {
+            self.remap_wall_opening_children(&self.contours, &mut contours)?;
             let changed_ids = self
                 .contours
                 .iter()
@@ -433,6 +488,7 @@ impl App {
             c.rebuild()
                 .map_err(|e| format!("Удаление не применено: объект {}: {e}", c.id))?;
         }
+        self.remap_wall_opening_children(&self.contours, &mut contours)?;
         for c in &contours {
             model::validate_candidate(&contours, c).map_err(|e| {
                 format!(
@@ -469,7 +525,17 @@ impl App {
             return Err("Введите положительный радиус группировки".into());
         }
         let movement_locked = self.movement_locked_contours();
-        let movable = |id| self.operation_target(id) && !movement_locked.contains(&id);
+        let movable_ids = self
+            .contours
+            .iter()
+            .filter(|c| {
+                self.operation_target(c.id)
+                    && !movement_locked.contains(&c.id)
+                    && c.kind != Kind::WallOpening
+            })
+            .map(|c| c.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let movable = |id| movable_ids.contains(&id);
         if !self.contours.iter().any(|c| movable(c.id)) {
             self.status = "Нет объектов с разрешённым перемещением".into();
             return Ok(0);
@@ -575,6 +641,7 @@ impl App {
                 return Err("Округление не применено: слишком большие координаты".into());
             }
         }
+        self.remap_wall_opening_children(&self.contours, &mut rounded)?;
         for c in &rounded {
             model::validate_candidate(&rounded, c).map_err(|e| {
                 format!(

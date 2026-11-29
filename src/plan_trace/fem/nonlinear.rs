@@ -1,12 +1,13 @@
 //! Conservative second-order shell/frame formulation with fixed reference axes.
-//! Membrane and axial stretching use Green--Lagrange strains. Bending/torsion
+//! Shell membranes use von Kármán strains; beam axial stretching uses
+//! Green--Lagrange strain. Bending/torsion
 //! use the existing small-rotation kernels. Loads have fixed world directions.
 use super::*;
 type Factor = faer::sparse::linalg::solvers::Llt<usize, f64>;
 
-struct ElementState {
-    force: Vec<f64>,
-    tangent: Vec<Vec<f64>>,
+pub(super) struct ElementState {
+    pub(super) force: Vec<f64>,
+    pub(super) tangent: Vec<Vec<f64>>,
 }
 
 impl Cell3 {
@@ -32,7 +33,7 @@ impl Cell3 {
                 .collect(),
         }
     }
-    fn nonlinear_state(&self, q: &[f64]) -> ElementState {
+    pub(super) fn nonlinear_state(&self, q: &[f64]) -> ElementState {
         let local = self.local_translations(q);
         let zero = vec![[0.; 3]; local.len()];
         let rows = self
@@ -89,9 +90,9 @@ impl BeamCell {
             return;
         };
         let current = result.ends.map(|v| [v[0], v[4], v[5]]);
-        let a = super::super::beam::geometric_moments(self.kernel.length, local, forces);
-        let b = super::super::beam::geometric_moments(self.kernel.length, base, &current);
-        let c = super::super::beam::geometric_moments(self.kernel.length, base, forces);
+        let a = super::super::beam::geometric_moments(&self.kernel, local, forces);
+        let b = super::super::beam::geometric_moments(&self.kernel, base, &current);
+        let c = super::super::beam::geometric_moments(&self.kernel, base, forces);
         result.geometric_moments = Some(std::array::from_fn(|i| {
             std::array::from_fn(|j| a[i][j] + b[i][j] - c[i][j])
         }));
@@ -121,8 +122,8 @@ impl BeamCell {
     }
 }
 
-// Consistent beam-column stretching energy integrated with cubic transverse
-// displacement and constant axial gradient. This supplies P-delta terms and
+// Consistent beam-column stretching energy uses the selected transverse
+// interpolation and constant axial gradient. This supplies P-delta terms and
 // the matching internal force, including rotational nodal components.
 fn beam_state(e: &super::beam::Element, q: &[f64; 12]) -> ElementState {
     let l = e.length;
@@ -147,16 +148,11 @@ fn beam_state(e: &super::beam::Element, q: &[f64; 12]) -> ElementState {
         (0.5, 4. / 9.),
         (0.5 + 0.5 * (3_f64 / 5.).sqrt(), 5. / 18.),
     ] {
-        let h = [
-            (-6. * t + 6. * t * t) / l,
-            1. - 4. * t + 3. * t * t,
-            (6. * t - 6. * t * t) / l,
-            -2. * t + 3. * t * t,
-        ];
         let mut gradients = [axial, [0.; 12], [0.; 12]];
-        for (ids, sign, axis) in [([1, 5, 7, 11], 1., 1), ([2, 4, 8, 10], -1., 2)] {
+        for (ids, axis) in [([1, 5, 7, 11], 1), ([2, 4, 8, 10], 2)] {
+            let gradient = e.transverse_gradient(axis, t);
             for i in 0..4 {
-                gradients[axis][ids[i]] = h[i] * if i % 2 == 1 { sign } else { 1. };
+                gradients[axis][ids[i]] = gradient[i];
             }
         }
         let g: V3 = gradients.map(|r| r.iter().zip(q).map(|(a, b)| a * b).sum());
@@ -305,14 +301,23 @@ impl System<'_> {
         &self,
         start: &[f64],
         load: &[f64],
+        from: f64,
         fraction: f64,
     ) -> Result<(Vec<f64>, usize), String> {
         let target = load.iter().map(|v| v * fraction).collect::<Vec<_>>();
         let target_norm = norm(&self.reduced(&target)).max(1e-12);
         let mut q = start.to_vec();
-        for iteration in 0..30 {
+        let mut state = self.state(&q);
+        let initial_factor = self.factor(&state)?;
+        let mut increment = self.reduced(load);
+        for value in increment.col_mut(0).iter_mut() {
+            *value *= fraction - from;
+        }
+        let predictor = self.expand(&initial_factor.solve(increment.as_ref()));
+        let predictor_size = predictor.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut factor = Some(initial_factor);
+        for iteration in 0..100 {
             super::super::progress::check_cancel()?;
-            let state = self.state(&q);
             let residual = target
                 .iter()
                 .zip(&state.force)
@@ -327,33 +332,80 @@ impl System<'_> {
                 error / target_norm
             ));
             if error <= 1e-7 * target_norm + 1e-10 {
+                // Check locality against the tangent predictor at the last
+                // accepted equilibrium before accepting a converged root.
+                let correction = q
+                    .iter()
+                    .zip(start)
+                    .zip(&predictor)
+                    .map(|((end, start), predicted)| (end - start - predicted).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if correction > predictor_size.max(1e-12) {
+                    return Err(format!("Ньютон: решение вышло за пределы продолжения ветви (поправка {:.2} от прогноза)", correction / predictor_size.max(1e-12)));
+                }
+                super::super::progress::stage(&format!(
+                    "Принят шаг {:.2}% · поправка к прогнозу {:.2}",
+                    100. * fraction,
+                    correction / predictor_size.max(1e-12)
+                ));
                 return Ok((q, iteration));
             }
-            let factor = self.factor(&state)?;
-            let delta = self.expand(&factor.solve(rhs.as_ref()));
-            let mut accepted = None;
-            let mut alpha = 1.;
-            for _ in 0..10 {
-                let trial = q
+            let current_factor = match factor.take() {
+                Some(factor) => factor,
+                None => self.factor(&state)?,
+            };
+            let delta = self.expand(&current_factor.solve(rhs.as_ref()));
+            let directional_residual = |force: &[f64]| {
+                target
                     .iter()
+                    .zip(force)
+                    .zip(&delta)
+                    .map(|((external, internal), increment)| (external - internal) * increment)
+                    .sum::<f64>()
+            };
+            let initial_work = directional_residual(&state.force);
+            if !initial_work.is_finite() || initial_work <= 0. {
+                return Err("Ньютон: направление не уменьшает потенциальную энергию".into());
+            }
+            let at = |alpha: f64| {
+                q.iter()
                     .zip(&delta)
                     .map(|(u, d)| u + alpha * d)
-                    .collect::<Vec<_>>();
+                    .collect::<Vec<_>>()
+            };
+            let mut accepted = None;
+            let mut alpha = 1.;
+            let mut rejected_tangent = None;
+            for _ in 0..10 {
+                super::super::progress::check_cancel()?;
+                let trial = at(alpha);
                 if trial.iter().all(|v| v.is_finite()) {
                     let trial_state = self.state(&trial);
-                    let r = target
-                        .iter()
-                        .zip(&trial_state.force)
-                        .map(|(a, b)| a - b)
-                        .collect::<Vec<_>>();
-                    if norm(&self.reduced(&r)) < error * (1. - 1e-4 * alpha) {
-                        accepted = Some(trial);
-                        break;
+                    let trial_work = directional_residual(&trial_state.force);
+                    let midpoint_work = directional_residual(&self.state(&at(0.5 * alpha)).force);
+                    // With the quadratic strain used here, force is cubic along
+                    // the step. Simpson integrates the potential change exactly.
+                    let mean_work = (initial_work + 4. * midpoint_work + trial_work) / 6.;
+                    if mean_work >= 1e-4 * initial_work {
+                        match self.factor(&trial_state) {
+                            Ok(trial_factor) => {
+                                accepted = Some((trial, trial_state, trial_factor));
+                                break;
+                            }
+                            Err(error) => rejected_tangent = Some(error),
+                        }
                     }
                 }
                 alpha *= 0.5;
             }
-            q = accepted.ok_or("Ньютон: не удалось уменьшить невязку")?;
+            let (trial, trial_state, trial_factor) = accepted.ok_or_else(|| {
+                rejected_tangent
+                    .unwrap_or_else(|| "Ньютон: не удалось уменьшить потенциальную энергию".into())
+            })?;
+            q = trial;
+            state = trial_state;
+            factor = Some(trial_factor);
         }
         Err("Ньютон: превышено число итераций шага".into())
     }
@@ -402,7 +454,7 @@ pub(super) fn solve(
     while fraction < 1. - 1e-12 {
         super::super::progress::check_cancel()?;
         let next = (fraction + step).min(1.);
-        match system.step(&q, load, next) {
+        match system.step(&q, load, fraction, next) {
             Ok((next_q, count)) => {
                 q = next_q;
                 fraction = next;
@@ -415,7 +467,7 @@ pub(super) fn solve(
             Err(error) => {
                 super::super::progress::check_cancel()?;
                 step *= 0.5;
-                if step < 1. / 256. {
+                if step < 1. / 1024. {
                     return Err(format!(
                         "Нелинейный расчёт не сошёлся на {:.1}% нагрузки: {error}",
                         next * 100.
@@ -494,26 +546,36 @@ mod tests {
     }
     #[test]
     fn beam_tangent_is_derivative_of_internal_force() {
-        let e = kernel(3.);
-        let q = [
-            0., 0., 0., 0., 0., 0., -0.002, 0.03, -0.02, 0.001, 0.004, 0.008,
-        ];
-        let s = beam_state(&e, &q);
-        for j in 0..12 {
-            let mut plus = q;
-            let mut minus = q;
-            let h = 1e-6;
-            plus[j] += h;
-            minus[j] -= h;
-            let a = beam_state(&e, &plus);
-            let b = beam_state(&e, &minus);
+        use super::super::super::beam::{Element, Theory};
+        for theory in Theory::ALL {
+            let e = Element::new_with_theory([0., 0.], [3000., 0.], kernel(3.).section, theory)
+                .unwrap();
+            let zero = beam_state(&e, &[0.; 12]);
             for i in 0..12 {
-                let fd = (a.force[i] - b.force[i]) / (2. * h);
-                assert!(
-                    (fd - s.tangent[i][j]).abs() < 1e-4 + 1e-7 * s.tangent[i][j].abs(),
-                    "{i} {j}: {fd} != {}",
-                    s.tangent[i][j]
-                );
+                for j in 0..12 {
+                    assert!((zero.tangent[i][j] - e.k[i][j]).abs() < 1e-9);
+                }
+            }
+            let q = [
+                0., 0., 0., 0., 0., 0., -0.002, 0.03, -0.02, 0.001, 0.004, 0.008,
+            ];
+            let s = beam_state(&e, &q);
+            for j in 0..12 {
+                let mut plus = q;
+                let mut minus = q;
+                let h = 1e-6;
+                plus[j] += h;
+                minus[j] -= h;
+                let a = beam_state(&e, &plus);
+                let b = beam_state(&e, &minus);
+                for i in 0..12 {
+                    let fd = (a.force[i] - b.force[i]) / (2. * h);
+                    assert!(
+                        (fd - s.tangent[i][j]).abs() < 1e-4 + 1e-7 * s.tangent[i][j].abs(),
+                        "{i} {j}: {fd} != {}",
+                        s.tangent[i][j]
+                    );
+                }
             }
         }
     }
@@ -662,7 +724,7 @@ mod tests {
                 support_nodes: Default::default(),
                 beams: vec![],
             };
-            let (cells, _, dofs, _) = build(&scene, ElementType::Dkt).unwrap();
+            let (cells, _, dofs, _) = build(&scene, ElementType::Mindlin).unwrap();
             let cell = &cells[0];
             let mut q = vec![0.; dofs];
             q[3] = -0.002;

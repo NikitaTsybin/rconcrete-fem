@@ -57,7 +57,7 @@ impl App {
                     .size()
                     + egui::vec2(6., 3.);
                 let hit = c.load_label_positions().into_iter().any(|p| {
-                    let mut center = self.camera.screen(p, rect);
+                    let mut center = self.camera.screen(p, rect) + c.load_caption_offset_2d();
                     if c.kind == Kind::LoadPoint {
                         center += egui::vec2(45., -15.);
                     }

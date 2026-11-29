@@ -4,6 +4,12 @@ use super::*;
 use eframe::egui_wgpu::{self, wgpu};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
+#[cfg(test)]
+thread_local! { static TEST_AUXILIARY: std::cell::RefCell<Option<Arc<Vec<Vertex>>>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
+pub(super) fn take_auxiliary_vertices() -> Option<Arc<Vec<Vertex>>> {
+    TEST_AUXILIARY.with(|v| v.borrow_mut().take())
+}
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct Vertex {
@@ -32,6 +38,7 @@ pub(super) enum Layer {
     Summation,
     Axes,
     Columns,
+    ColumnsStatic,
     EffectiveLengths,
     Foundation,
     Intersections,
@@ -41,15 +48,17 @@ pub(super) enum Layer {
     StructureEdges,
     SelectedElements,
     Measurements,
+    Auxiliary,
 }
 impl Layer {
-    const OVERLAYS: [Self; 15] = [
+    const OVERLAYS: [Self; 17] = [
         Self::Underlay,
         Self::Construction,
         Self::Editing,
         Self::Summation,
         Self::Axes,
         Self::Columns,
+        Self::ColumnsStatic,
         Self::EffectiveLengths,
         Self::Foundation,
         Self::Intersections,
@@ -59,6 +68,7 @@ impl Layer {
         Self::StructureEdges,
         Self::SelectedElements,
         Self::Measurements,
+        Self::Auxiliary,
     ];
 }
 struct Draw {
@@ -503,6 +513,10 @@ pub(super) fn paint_layer(
     vertices: Arc<Vec<Vertex>>,
     lane: Layer,
 ) {
+    #[cfg(test)]
+    if lane == Layer::Auxiliary {
+        TEST_AUXILIARY.with(|v| *v.borrow_mut() = Some(vertices.clone()));
+    }
     if !vertices.is_empty() && rect.is_positive() {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -905,11 +919,79 @@ impl Builder {
             self.anchor_recent(3, &[point], 0.00002);
         }
     }
+    pub fn restraint_marker(&mut self, point: (Pos2, f64), mask: u8) {
+        for (cell, ink) in restraint_cells(point.0, mask) {
+            for (rect, color) in [(cell, Color32::from_gray(115)), (cell.shrink(0.7), ink)] {
+                let corners = [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ]
+                .map(|p| (p, point.1));
+                self.triangle([corners[0], corners[1], corners[2]], color, 0.00002);
+                self.triangle([corners[0], corners[2], corners[3]], color, 0.00002);
+                self.anchor_recent(6, &[point], 0.00002);
+            }
+        }
+    }
+}
+
+// Screen-aligned six-DOF glyph, shared by source objects and mesh nodes.
+fn restraint_cells(point: Pos2, mask: u8) -> [(Rect, Color32); 6] {
+    let colors = [
+        Color32::from_rgb(35, 175, 65),
+        Color32::from_rgb(50, 115, 235),
+        Color32::from_rgb(235, 65, 55),
+    ];
+    std::array::from_fn(|i| {
+        let min = point + egui::vec2(-8.5 + (i % 3) as f32 * 6., -2.5 + (i / 3) as f32 * 6.);
+        (
+            Rect::from_min_size(min, egui::vec2(5., 5.)),
+            if mask & (1 << i) != 0 {
+                colors[i % 3]
+            } else {
+                Color32::WHITE
+            },
+        )
+    })
+}
+pub(super) fn paint_restraint(painter: &egui::Painter, point: Pos2, mask: u8) {
+    for (cell, ink) in restraint_cells(point, mask) {
+        painter.rect_filled(cell, 0., Color32::from_gray(115));
+        painter.rect_filled(cell.shrink(0.7), 0., ink);
+    }
 }
 
 #[cfg(test)]
 mod gpu_tests {
     use super::*;
+    #[test]
+    fn restraint_glyph_maps_all_six_dofs_to_two_screen_aligned_rows() {
+        for mask in 0..64 {
+            let cells = restraint_cells(egui::pos2(50., 50.), mask);
+            for (i, (rect, ink)) in cells.iter().enumerate() {
+                assert_eq!(*ink == Color32::WHITE, mask & (1 << i) == 0);
+                assert_eq!(rect.width(), 5.);
+                assert_eq!(rect.top(), 47.5 + (i / 3) as f32 * 6.);
+                if i >= 3 {
+                    assert_eq!(rect.left(), cells[i - 3].0.left());
+                }
+            }
+            let point = (egui::pos2(50., 50.), 0.2);
+            let mut builder = Builder::new(
+                Rect::from_min_size(Pos2::ZERO, egui::vec2(100., 100.)),
+                &[point],
+            );
+            builder.restraint_marker(point, mask);
+            assert_eq!(builder.vertices.len(), 72);
+            assert!(builder.vertices.iter().all(|v| v
+                .position
+                .iter()
+                .chain(&v.offset)
+                .all(|x| x.is_finite())));
+        }
+    }
     #[test]
     fn intersection_reanchoring_preserves_line_width() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(100., 100.));
@@ -1001,6 +1083,7 @@ mod gpu_tests {
         });
         let depth_view = depth.create_view(&Default::default());
         spatial_underlays::validate_shader(&device);
+        super::pdf_vector_gpu::validate_shader(&device);
         for (reverse, cut) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut test_clips = NO_CLIPS;
             if cut {
@@ -1036,7 +1119,10 @@ mod gpu_tests {
             let mut resources = egui_wgpu::CallbackResources::default();
             resources.insert(new_gpu(&device, format));
             // Auxiliary contour lanes use the same expanded camera uniform.
-            let _auxiliary = make_gpu(&device, format, SHADER, &[0.; (1 + MAX_PLANES) * 4], true);
+            resources.insert(ExtraGpu(BTreeMap::from([(
+                Layer::Auxiliary,
+                make_gpu(&device, format, SHADER, &[0.; (1 + MAX_PLANES) * 4], true),
+            )])));
             let screen = egui_wgpu::ScreenDescriptor {
                 size_in_pixels: [64, 64],
                 pixels_per_point: 1.,
@@ -1058,6 +1144,21 @@ mod gpu_tests {
                 matrix: identity,
             };
             let mut encoder = device.create_command_encoder(&Default::default());
+            let mut lines = Builder::new(viewport, &[(Pos2::ZERO, 0.), (Pos2::ZERO, 10.)]);
+            for (y, z) in [(16., 6.), (48., 4.)] {
+                lines.line(
+                    [(egui::pos2(0., y), z), (egui::pos2(64., y), z)],
+                    3.,
+                    Color32::GREEN,
+                );
+            }
+            let auxiliary = Draw {
+                clips: test_clips,
+                lane: Layer::Auxiliary,
+                transform: [1., 1., 0., 0.],
+                vertices: Arc::new(lines.vertices),
+            };
+            auxiliary.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             world.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             let rotated = WorldDraw {
                 edges: None,
@@ -1128,6 +1229,16 @@ mod gpu_tests {
                     &mut pass,
                     &resources,
                 );
+                auxiliary.paint(
+                    egui::PaintCallbackInfo {
+                        viewport,
+                        clip_rect: viewport,
+                        pixels_per_point: 1.,
+                        screen_size_px: [64, 64],
+                    },
+                    &mut pass,
+                    &resources,
+                );
             }
             let readback = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -1164,6 +1275,16 @@ mod gpu_tests {
             device.poll(wgpu::Maintain::Wait);
             rx.recv().unwrap().unwrap();
             let data = readback.slice(..).get_mapped_range();
+            assert_eq!(
+                &data[16 * 256 + 48 * 4..16 * 256 + 48 * 4 + 4],
+                &[0, 255, 0, 255],
+                "auxiliary line in front of the slab must remain visible"
+            );
+            assert_eq!(
+                &data[48 * 256 + 48 * 4..48 * 256 + 48 * 4 + 4],
+                &[0, 0, 255, 255],
+                "auxiliary line behind the slab must be hidden"
+            );
             assert_eq!(
                 &data[32 * 256 + 16 * 4..32 * 256 + 16 * 4 + 4],
                 if cut {

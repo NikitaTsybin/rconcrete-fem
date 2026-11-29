@@ -292,6 +292,7 @@ mod tests {
         let d = Drawing {
             nodes: vec![[0., 0.], [100., 0.]],
             paths: vec![Path2 {
+                curves: vec![],
                 layer: "0".into(),
                 points: vec![[0., 0.], [100., 0.]],
                 closed: false,

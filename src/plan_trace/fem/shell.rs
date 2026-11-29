@@ -1,4 +1,4 @@
-//! Flat shell assembly: CST/Q1 membrane, DKT on pure triangles, MITC3/4 on mixed surfaces.
+//! Flat shell assembly: CST/Q1 membrane with DKT, DKQ or MITC3/4 bending.
 //! Global XYZ translations, physical rotation vectors, no drilling springs.
 #[path = "buckling_geometric.rs"]
 mod buckling_geometric;
@@ -6,6 +6,8 @@ mod buckling_geometric;
 pub(crate) mod effective_length;
 #[path = "effective_length_columns.rs"]
 mod effective_length_columns;
+#[path = "element_actions.rs"]
+pub(crate) mod element_actions;
 #[path = "nonlinear.rs"]
 mod nonlinear;
 use super::super::loads::{LoadCase, LoadType};
@@ -54,6 +56,7 @@ pub enum LengthMethod {
 #[serde(default)]
 pub struct Settings {
     pub length_method: LengthMethod,
+    pub beam_theory: super::beam::Theory,
     #[serde(default)]
     pub columns: BTreeMap<u64, super::beam::Section>,
     #[serde(default)]
@@ -74,6 +77,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             length_method: LengthMethod::Plane,
+            beam_theory: super::beam::Theory::default(),
             columns: BTreeMap::new(),
             rigid_columns: false,
             automatic_building_bottom: true,
@@ -311,7 +315,7 @@ pub fn scene(
     settings.validate()?;
     if mesh.building.is_some() {
         let mut scene = super::building_scene::scene(mesh, geometry_materials, settings, step)?;
-        crate::plan_trace::columns::attach(&mut scene, mesh, all, settings);
+        crate::plan_trace::columns::attach(&mut scene, mesh, all, settings, step)?;
         let layout = &mesh.building.as_ref().unwrap().layout;
         let bottom = layout
             .levels
@@ -410,6 +414,9 @@ pub fn scene(
         scene.apply_surface_placement(mesh, all);
         scene.apply_beam_offsets(all)?;
         return Ok(scene);
+    }
+    if all.iter().any(|c| c.kind == Kind::WallOpening) {
+        return Err("Отверстия в стенах требуют пространственной сетки здания по этажам. Перестройте сетку в режиме сборки по этажам".into());
     }
     let mut s = Scene {
         xyz: mesh.nodes.iter().map(|n| [n.xy[0], n.xy[1], 0.]).collect(),
@@ -638,7 +645,7 @@ pub fn scene(
             }
             s.support_nodes.insert(id, nodes.clone());
         }
-        crate::plan_trace::columns::attach(&mut s, mesh, all, settings);
+        crate::plan_trace::columns::attach(&mut s, mesh, all, settings, step)?;
         s.apply_surface_placement(mesh, all);
         s.apply_beam_offsets(all)?;
         return Ok(s);
@@ -772,12 +779,13 @@ pub fn scene(
     {
         return Err("Превышен лимит пространственной модели".into());
     }
-    crate::plan_trace::columns::attach(&mut s, mesh, all, settings);
+    crate::plan_trace::columns::attach(&mut s, mesh, all, settings, step)?;
     crate::plan_trace::limits::check(s.xyz.len(), s.surfaces.len().saturating_add(s.beams.len()))?;
     s.apply_surface_placement(mesh, all);
     s.apply_beam_offsets(all)?;
     Ok(s)
 }
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceForces {
     pub nodes: Vec<usize>,
@@ -810,13 +818,16 @@ pub struct Case {
     /// plate-level load transfer stored in CaseResult.reaction_kn.
     #[serde(default)]
     pub restrained_reactions_kn: Vec<V3>,
+    /// Physical Z restraint nodes of explicit point/line supports.
+    #[serde(default)]
+    pub restraint_groups: BTreeMap<u64, Vec<usize>>,
     #[serde(default)]
     pub plate_transfer_kn: Vec<f64>,
     pub beam_forces: Vec<super::beam::Forces>,
 }
 enum Kernel {
     Dkt(Triangle, Option<super::mitc3::Tri3>),
-    Quad(super::mitc4::Quad4),
+    Quad(super::QuadKernel),
 }
 struct Cell3 {
     surface: Surface,
@@ -934,20 +945,25 @@ fn build(
     scene: &Scene,
     kind: ElementType,
 ) -> Result<(Vec<Cell3>, Vec<BeamCell>, usize, Vec<[Row; 3]>), String> {
-    build_with_rigid(scene, kind, &[], &BTreeMap::new())
+    build_with_rigid(
+        scene,
+        kind,
+        super::beam::Theory::default(),
+        &[],
+        &BTreeMap::new(),
+    )
 }
 fn build_with_rigid(
     scene: &Scene,
     kind: ElementType,
+    beam_theory: super::beam::Theory,
     rigid: &[crate::plan_trace::columns::Rigid],
     moment_axes: &BTreeMap<usize, [bool; 3]>,
 ) -> Result<(Vec<Cell3>, Vec<BeamCell>, usize, Vec<[Row; 3]>), String> {
     if kind == ElementType::MindlinCr {
-        return Err("P2/CR с промежуточными узлами пока не совместим с MITC4. Для высоты опор выберите DKT / MITC4".into());
+        return Err("P2/CR с промежуточными узлами требует плоскую треугольную сетку. Для пространственной схемы выберите DK или MIT".into());
     }
-    let use_mitc = scene.surfaces.iter().any(|s| s.nodes.len() == 4);
-    #[cfg(test)]
-    let use_mitc = use_mitc && std::env::var_os("MINI_FEM_LEGACY_DKT").is_none();
+    let use_mitc = kind == ElementType::Mindlin;
     let mut data = vec![];
     let mut normals = vec![vec![]; scene.xyz.len()];
     for s in &scene.surfaces {
@@ -974,7 +990,7 @@ fn build_with_rigid(
             })
             .collect::<Vec<_>>();
         let kernel = if s.nodes.len() == 4 {
-            let quad = super::mitc4::Quad4::new(xy.try_into().unwrap()).map_err(|error| {
+            let quad = super::QuadKernel::new(xy.try_into().unwrap(), kind).map_err(|error| {
                 let owner = s.support.map_or_else(
                     || format!("Дисплейные треугольники плиты {:?}", s.display),
                     |id| format!("Стена {id}"),
@@ -1207,8 +1223,12 @@ fn build_with_rigid(
     let mut beams = vec![];
     for geometry in &scene.beams {
         let points = geometry.nodes.map(|n| scene.xyz[n]);
-        let mut kernel =
-            super::beam::Element::spatial(points[0], points[1], geometry.section.clone())?;
+        let mut kernel = super::beam::Element::spatial_with_theory(
+            points[0],
+            points[1],
+            geometry.section.clone(),
+            beam_theory,
+        )?;
         let (sin, cos) = geometry.roll_angle_rad.sin_cos();
         let [x, y, z] = kernel.basis;
         kernel.basis = [
@@ -1275,6 +1295,9 @@ impl Cell3 {
         }
     }
     fn force(&self, p: Point, force: V3, f: &mut [f64]) {
+        self.force_into(p, force, |row, v| scatter(row, v, f));
+    }
+    fn force_into(&self, p: Point, force: V3, mut emit: impl FnMut(&Row, f64)) {
         let Some(shape) = self.shape(p) else {
             return;
         };
@@ -1284,15 +1307,18 @@ impl Cell3 {
             bending[3 * i] = v * normal;
         }
         for (r, v) in self.bend.iter().zip(bending) {
-            scatter(r, v, f);
+            emit(r, v);
         }
         for (i, v) in shape.into_iter().enumerate() {
             for a in 0..2 {
-                scatter(&self.mem[2 * i + a], v * dot(force, self.basis[a]), f);
+                emit(&self.mem[2 * i + a], v * dot(force, self.basis[a]));
             }
         }
     }
     fn pressure(&self, force: V3, f: &mut [f64]) {
+        self.pressure_into(force, |row, v| scatter(row, v, f));
+    }
+    fn pressure_into(&self, force: V3, mut emit: impl FnMut(&Row, f64)) {
         match &self.kernel {
             Kernel::Dkt(t, _) => {
                 for l in [
@@ -1301,7 +1327,7 @@ impl Cell3 {
                     [1. / 6., 1. / 6., 2. / 3.],
                 ] {
                     let p = std::array::from_fn(|a| (0..3).map(|i| l[i] * t.xy[i][a]).sum());
-                    self.force(p, force.map(|v| v * t.area / 3.), f);
+                    self.force_into(p, force.map(|v| v * t.area / 3.), &mut emit);
                 }
             }
             Kernel::Quad(q) => {
@@ -1309,7 +1335,7 @@ impl Cell3 {
                 for r in [-a, a] {
                     for s in [-a, a] {
                         let p = q.sample([r, s]).expect("validated quad");
-                        self.force(q.position([r, s]), force.map(|v| v * p.det), f);
+                        self.force_into(q.position([r, s]), force.map(|v| v * p.det), &mut emit);
                     }
                 }
             }
@@ -1408,12 +1434,13 @@ impl Cell3 {
 }
 struct PreparedLoad {
     f: Vec<f64>,
+    pressure_xy: Vec<[f64; 2]>,
     pressure: Vec<f64>,
     beam_loads: Vec<[f64; 12]>,
 }
 fn prepare_load(
     mesh: &Mesh,
-    geometry: &[super::Cell],
+    _geometry: &[super::Cell],
     scene: &Scene,
     cells: &[Cell3],
     beams: &[BeamCell],
@@ -1432,160 +1459,85 @@ fn prepare_load(
     super::cut_forces::record_interface_loads();
     let mut f = vec![0.; ndof];
     let mut pressure = vec![0.; mesh.elements.len()];
-    let mut area_pressure = vec![[None; 3]; cells.len()];
-    let point = |p: Point,
-                 force: f64,
-                 f: &mut [f64],
-                 required: bool,
-                 load: &Contour|
-     -> Result<(), String> {
-        for i in index.query(
-            [p[0] - 1e-9, p[1] - 1e-9, p[0] + 1e-9, p[1] + 1e-9],
-            geometry.len(),
-        ) {
-            if !mesh.load_matches_element(load, i) {
-                continue;
-            }
-            super::cut_forces::active(owner[&i]);
-            let c = &cells[owner[&i]];
+    let mut pressure_xy = vec![[0.; 2]; mesh.elements.len()];
+    use element_actions::LoadEvent;
+    element_actions::visit_loads(
+        mesh,
+        scene,
+        all,
+        case,
+        index,
+        owner,
+        point_nodes,
+        g,
+        step,
+        None,
+        |i, p| {
+            let c = &cells[i];
             let local = c.local(
                 [p[0], p[1], scene.xyz[c.surface.nodes[0]][2] / 1000.],
-                &scene,
+                scene,
             );
-            if c.shape(local).is_some() {
-                c.force(local, load.load.as_ref().unwrap().direction.force(force), f);
-                return Ok(());
-            }
-        }
-        if !required {
-            return Ok(());
-        }
-        Err(format!(
-            "Нагрузка вне плиты: {:.1}, {:.1} мм",
-            p[0] * 1000.,
-            p[1] * 1000.
-        ))
-    };
-    for load in all
-        .iter()
-        .filter(|c| c.load.as_ref().is_some_and(|l| l.case_id == case.id))
-    {
-        let q = load
-            .load
-            .as_ref()
-            .unwrap()
-            .magnitude
-            .in_units(ForceUnits::KiloNewton, g);
-        if !q.is_finite() {
-            return Err("Нечисловая нагрузка".into());
-        }
-        if q == 0. && load.kind != Kind::LoadArea {
-            continue;
-        }
-        let points = load
-            .points
-            .iter()
-            .map(|p| p.map(|v| v / 1000.))
-            .collect::<Vec<_>>();
-        match load.kind {
-            Kind::LoadPoint => {
-                let data = load.load.as_ref().unwrap();
-                let exact = point_nodes.get(&load.id).copied();
-                if data.moment {
-                    let (n, cell) = exact
-                        .ok_or_else(|| format!("Момент {}: на его отметке нет узла КЭ", load.id))?;
-                    let row = &rotations[n][data.direction.index()];
-                    if row.is_empty() {
-                        return Err(format!(
-                            "Момент {}: у узла нет поворота по заданной оси",
-                            load.id
-                        ));
-                    }
-                    super::cut_forces::active(cell);
-                    scatter(row, q, &mut f);
-                } else if let Some((n, cell)) =
-                    exact.filter(|_| data.direction != super::super::loads::Direction::Z)
-                {
-                    super::cut_forces::active(cell);
-                    scatter(&translation(n, data.direction.force(1.)), q, &mut f);
-                } else {
-                    point(points[0], q, &mut f, true, load)?;
+            c.shape(local).map(|_| local)
+        },
+        |event| {
+            match event {
+                LoadEvent::Point {
+                    surface,
+                    local,
+                    force,
+                    ..
+                } => {
+                    super::cut_forces::active(surface);
+                    cells[surface].force(local, force, &mut f);
                 }
-            }
-            Kind::LoadLine => {
-                let segments = points
-                    .windows(2)
-                    .map(|p| [p[0], p[1]])
-                    .chain(if load.closed() {
-                        Some([*points.last().unwrap(), points[0]])
-                    } else {
-                        None
-                    });
-                for [a, b] in segments {
-                    let len = (a[0] - b[0]).hypot(a[1] - b[1]);
-                    let n = (len / super::line_load_step_m(all, step)).ceil().max(1.) as usize;
-                    if n > 1_000_000 {
-                        return Err("Слишком много точек нагрузки".into());
-                    }
-                    for i in 0..n {
-                        let t = (i as f64 + 0.5) / n as f64;
-                        point(
-                            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
-                            q * len / n as f64,
-                            &mut f,
-                            false,
-                            load,
-                        )?;
-                    }
-                }
-            }
-            Kind::LoadArea => {
-                let area = effective_load_area(all, load);
-                let candidates = index
-                    .query(bbox(&points), geometry.len())
-                    .into_iter()
-                    .filter(|&i| mesh.load_matches_element(load, i))
-                    .map(|i| owner[&i])
-                    .collect::<BTreeSet<_>>();
-                for i in candidates {
-                    let c = &cells[i];
-                    let p = polygon(
-                        &c.surface
-                            .nodes
-                            .iter()
-                            .map(|&n| [scene.xyz[n][0] / 1000., scene.xyz[n][1] / 1000.])
-                            .collect::<Vec<_>>(),
-                    );
-                    if area.0.iter().any(|a| polygon_area_load_hits(&p, a)) {
-                        let delta = area_pressure_delta_for(
-                            &mut area_pressure[i][load.load.as_ref().unwrap().direction.index()],
-                            q,
-                            load.load.as_ref().unwrap().additive,
-                        );
-                        super::cut_forces::active(i);
-                        let direction = load.load.as_ref().unwrap().direction;
-                        c.pressure(direction.force(delta), &mut f);
-                        if direction == super::super::loads::Direction::Z {
-                            for &d in &c.surface.display {
-                                pressure[d] += delta;
-                            }
+                LoadEvent::Pressure { surface, force } => {
+                    super::cut_forces::active(surface);
+                    cells[surface].pressure(force, &mut f);
+                    for &display in &cells[surface].surface.display {
+                        pressure[display] -= force[2];
+                        for axis in 0..2 {
+                            pressure_xy[display][axis] += force[axis];
                         }
                     }
                 }
+                LoadEvent::SelfWeight { surface } => {
+                    super::cut_forces::active(surface);
+                    let q = cells[surface].surface.material.self_weight_kn_m2(g);
+                    cells[surface].pressure([0., 0., -q], &mut f);
+                    for &display in &cells[surface].surface.display {
+                        pressure[display] += q;
+                    }
+                }
+                LoadEvent::NodeForce { owner, node, force } => {
+                    super::cut_forces::active(owner);
+                    for a in 0..3 {
+                        if force[a] != 0. {
+                            let axis = std::array::from_fn(|b| if a == b { 1. } else { 0. });
+                            scatter(&translation(node, axis), force[a], &mut f);
+                        }
+                    }
+                }
+                LoadEvent::NodeMoment {
+                    owner,
+                    node,
+                    axis,
+                    value,
+                    load_id,
+                } => {
+                    let row = &rotations[node][axis];
+                    if row.is_empty() {
+                        return Err(format!(
+                            "Момент {load_id}: у узла нет поворота по заданной оси"
+                        ));
+                    }
+                    super::cut_forces::active(owner);
+                    scatter(row, value, &mut f);
+                }
             }
-            _ => {}
-        }
-    }
-    if case.kind == LoadType::SelfWeight {
-        for (ci, c) in cells.iter().enumerate() {
-            super::cut_forces::active(ci);
-            let q = c.surface.material.self_weight_kn_m2(g);
-            c.pressure([0., 0., -q], &mut f);
-            for &d in &c.surface.display {
-                pressure[d] += q;
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
     #[cfg(test)]
     super::cut_forces::audit_rhs(&f);
     super::cut_forces::active(usize::MAX);
@@ -1613,6 +1565,7 @@ fn prepare_load(
     }
     Ok(PreparedLoad {
         f,
+        pressure_xy,
         pressure,
         beam_loads,
     })
@@ -1645,62 +1598,9 @@ pub(super) fn solve(
         &scene,
     )?;
     super::progress::stage("Локальные матрицы оболочек и стержней");
-    let point_loads = all
-        .iter()
-        .filter(|c| {
-            c.kind == Kind::LoadPoint
-                && c.load
-                    .as_ref()
-                    .is_some_and(|l| l.moment || l.direction.index() != 2)
-        })
-        .collect::<Vec<_>>();
-    let mut point_nodes = BTreeMap::new();
-    let mut moment_axes = BTreeMap::<usize, [bool; 3]>::new();
-    if let Some(building) = mesh.building.as_ref().filter(|_| !point_loads.is_empty()) {
-        use rstar::RTree;
-        let nodes = RTree::bulk_load(
-            scene
-                .xyz
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(id, point)| rstar::primitives::GeomWithData::new(point, id))
-                .collect(),
-        );
-        for c in point_loads {
-            let Some(&[x, y]) = c.points.first() else {
-                continue;
-            };
-            let z = building.layout.source_z(c, all);
-            if let Some(node) = nodes.nearest_neighbor(&[x, y, z]).filter(|node| {
-                let p = node.geom();
-                (p[0] - x).abs() < 1e-5 && (p[1] - y).abs() < 1e-5 && (p[2] - z).abs() < 1e-5
-            }) {
-                point_nodes.insert(c.id, node.data);
-                let load = c.load.as_ref().unwrap();
-                if load.moment {
-                    moment_axes.entry(node.data).or_default()[load.direction.index()] = true;
-                }
-            }
-        }
-    }
+    let (point_nodes, moment_axes) = element_actions::point_load_nodes(mesh, &scene, all);
     let (mut cells, mut beams, ndof, rotations) =
-        build_with_rigid(&scene, kind, &rigid, &moment_axes)?;
-    let mut point_cells = BTreeMap::new();
-    if !point_nodes.is_empty() {
-        let loaded = point_nodes.values().copied().collect::<BTreeSet<_>>();
-        for (cell, c) in cells.iter().enumerate() {
-            for &node in &c.surface.nodes {
-                if loaded.contains(&node) {
-                    point_cells.entry(node).or_insert(cell);
-                }
-            }
-        }
-    }
-    let point_nodes = point_nodes
-        .into_iter()
-        .map(|(id, n)| (id, (n, point_cells.get(&n).copied().unwrap_or(cells.len()))))
-        .collect::<BTreeMap<_, _>>();
+        build_with_rigid(&scene, kind, settings.beam_theory, &rigid, &moment_axes)?;
     super::progress::check_cancel()?;
     super::progress::stage("Закрепления и степени свободы");
     let springs = super::foundation::build(mesh, all, g, true, false)?;
@@ -1721,7 +1621,7 @@ pub(super) fn solve(
     {
         return Err("Оболочечная ветвь требует высоты опор, балок или нелинейного расчёта".into());
     }
-    let projection = super::rigid::projection(
+    let constrained = super::rigid::constrained_projection(
         ndof,
         &scene.xyz,
         &rotations,
@@ -1729,6 +1629,8 @@ pub(super) fn solve(
         &fixed,
         &scene.fixed_rotations,
     )?;
+    let projection = constrained.rows;
+    let boundary_recovery = constrained.reactions;
     let mut diagonal = vec![0.; ndof];
     if rigid.is_empty() {
         for (dofs, k) in &matrices {
@@ -1809,7 +1711,6 @@ pub(super) fn solve(
         .map_err(|e| format!("Оболочка: сборка {e:?}"))?;
     // Keep a small reference matrix for the direct-condensation diagnostic only.
     let direct_length_stiffness = (include_effective_lengths
-        && settings.length_method == LengthMethod::Spatial
         && free <= 384
         && all
             .iter()
@@ -2158,6 +2059,12 @@ pub(super) fn solve(
                 .find(|&i| same_plane(cut_planes[i].1, z))
         })
         .collect::<Vec<_>>();
+    let mut support_owner_counts = BTreeMap::<usize, usize>::new();
+    for nodes in scene.support_nodes.values() {
+        for &node in nodes {
+            *support_owner_counts.entry(node).or_default() += 1;
+        }
+    }
     let mut result = super::parallel_cases::map(
         &solve_cases,
         free.max(mesh.nodes.len() * 3).max(cells.len() * 12),
@@ -2166,6 +2073,7 @@ pub(super) fn solve(
             let PreparedLoad {
                 f,
                 pressure,
+                pressure_xy,
                 beam_loads,
             } = prepare_load(
                 mesh,
@@ -2291,6 +2199,8 @@ pub(super) fn solve(
                     let cuts = &mut cuts[i];
                     let qb = c.bend.iter().map(|r| value(r, &q)).collect::<Vec<_>>();
                     let z = scene.xyz[c.surface.nodes[0]][2] / 1000.;
+                    let kirchhoff =
+                        kind == ElementType::Kirchhoff || matches!(c.kernel, Kernel::Dkt(_, None));
                     cuts.direct_fields(
                         |p| {
                             let local = c.local([p[0] / 1000., p[1] / 1000., z], &scene);
@@ -2319,9 +2229,9 @@ pub(super) fn solve(
                                 [-(a[0] * v[0] + b[0] * v[1]), -(a[1] * v[0] + b[1] * v[1])],
                             ))
                         },
-                        matches!(c.kernel, Kernel::Dkt(_, None)),
+                        kirchhoff,
                     );
-                    if matches!(c.kernel, Kernel::Dkt(_, None)) {
+                    if kirchhoff {
                         cuts.kirchhoff();
                     }
                     cuts.field(
@@ -2438,36 +2348,51 @@ pub(super) fn solve(
             if relative_residual > 1e-6 && error > 1e-10 {
                 return Err(format!("Оболочка: невязка {relative_residual:.3e}"));
             }
+            // Recover true external BC multipliers after eliminating only the
+            // internal MPCs. A restrained derived drilling rotation is a couple
+            // at its physical node, not spurious forces on its free neighbours.
+            let boundary = boundary_recovery.recover(&residual);
+            let mut reactions = (0..scene.xyz.len())
+                .map(|n| std::array::from_fn(|a| -ground[3 * n + a]))
+                .collect::<Vec<V3>>();
+            let boundary_forces = boundary
+                .iter()
+                .map(|r| (r.node, r.force))
+                .collect::<BTreeMap<_, _>>();
+            for r in &boundary {
+                for a in 0..3 {
+                    reactions[r.node][a] += r.force[a];
+                }
+            }
             let mut support_reactions = BTreeMap::<u64, V3>::new();
-            for (&id, ns) in &scene.support_nodes {
-                let r = std::array::from_fn(|a| {
-                    ns.iter()
-                        .filter(|&&n| fixed.contains(&(3 * n + a)))
-                        .map(|&n| {
-                            let count = scene
-                                .support_nodes
-                                .values()
-                                .filter(|v| v.contains(&n))
-                                .count();
-                            residual[3 * n + a] / count as f64
+            for (&id, nodes) in &scene.support_nodes {
+                let force = std::array::from_fn(|a| {
+                    nodes
+                        .iter()
+                        .map(|n| {
+                            boundary_forces.get(n).map_or(0., |f| f[a])
+                                / support_owner_counts[n].max(1) as f64
                         })
                         .sum()
                 });
-                support_reactions.insert(id, r);
+                support_reactions.insert(id, force);
             }
-            let mut external = vec![[0.; 3]; scene.xyz.len()];
-            let mut reactions = external.clone();
-            for n in 0..scene.xyz.len() {
-                for a in 0..3 {
-                    external[n][a] = f[3 * n + a];
-                    if fixed.contains(&(3 * n + a)) {
-                        reactions[n][a] = residual[3 * n + a];
-                    } else {
-                        reactions[n][a] = -ground[3 * n + a];
-                    }
-                }
+            let (external_force, external_moment) =
+                super::rigid::wrench(&scene.xyz, &rotations, &f);
+            let applied_kn = -external_force[2];
+            #[cfg(test)]
+            if std::env::var_os("MINI_FEM_REACTION_AUDIT").is_some() {
+                let old_reaction_z = (0..scene.xyz.len())
+                    .map(|n| {
+                        if fixed.contains(&(3 * n + 2)) {
+                            residual[3 * n + 2]
+                        } else {
+                            -ground[3 * n + 2]
+                        }
+                    })
+                    .sum::<f64>();
+                eprintln!("BC_REACTION_AUDIT case={} applied={applied_kn:.12} old_masked_balance={:.12} dual_balance={:.12} bc_couples={:?}",case.id,applied_kn-old_reaction_z,applied_kn-reactions.iter().map(|f|f[2]).sum::<f64>(),boundary.iter().filter(|r|r.moment.iter().any(|m|m.abs()>1e-9)).map(|r|(r.node,r.moment)).collect::<Vec<_>>());
             }
-            let applied_kn = -external.iter().map(|f| f[2]).sum::<f64>();
             let mut reaction_kn = vec![0.; mesh.nodes.len()];
             for n in 0..scene.xyz.len() {
                 if let Some(value) = reaction_kn.get_mut(scene.plan[n]) {
@@ -2504,12 +2429,16 @@ pub(super) fn solve(
                 support_reactions.insert(id, force);
             }
             let balance_kn = applied_kn - reactions.iter().map(|f| f[2]).sum::<f64>();
-            let mut balance_m_knm = [0.; 2];
-            for n in 0..scene.xyz.len() {
-                let force = std::array::from_fn(|a| external[n][a] + reactions[n][a]);
+            let mut balance_m_knm = [external_moment[0], external_moment[1]];
+            for (n, &force) in reactions.iter().enumerate() {
                 let moment = cross(scene.xyz[n].map(|v| v / 1000.), force);
                 for a in 0..2 {
                     balance_m_knm[a] += moment[a];
+                }
+            }
+            for reaction in &boundary {
+                for a in 0..2 {
+                    balance_m_knm[a] += reaction.moment[a];
                 }
             }
             #[cfg(test)]
@@ -2536,6 +2465,7 @@ pub(super) fn solve(
                 moments,
                 shears,
                 reaction_kn,
+                loads_xy_kn_m2: pressure_xy,
                 loads_kn_m2: pressure,
                 foundation_pressure_kn_m2: foundation::pressures(&springs, &q, mesh.elements.len()),
                 applied_kn,
@@ -2554,6 +2484,20 @@ pub(super) fn solve(
                     membrane,
                     beam_forces,
                     support_reactions_kn: support_reactions,
+                    restraint_groups: all
+                        .iter()
+                        .filter(|c| c.kind.is_restraint())
+                        .filter_map(|c| {
+                            let nodes = scene
+                                .support_nodes
+                                .get(&c.id)?
+                                .iter()
+                                .copied()
+                                .filter(|n| scene.fixed.contains(&(3 * n + 2)))
+                                .collect::<Vec<_>>();
+                            (!nodes.is_empty()).then_some((c.id, nodes))
+                        })
+                        .collect(),
                     restrained_reactions_kn: reactions,
                     plate_transfer_kn,
                 }),
@@ -2618,8 +2562,8 @@ pub(super) fn solve(
                 &scene,
                 all,
                 mesh.building.is_some(),
-                settings,
-                &rotations,
+                &beams,
+                direct_length_stiffness.as_ref(),
                 &projection,
                 &map,
                 &scale,
@@ -2792,7 +2736,7 @@ mod tests {
                 rigid_offset_mm: [200., -300.],
             }],
         };
-        let (_, beams, n, rotations) = build(&scene, ElementType::Dkt).unwrap();
+        let (_, beams, n, rotations) = build(&scene, ElementType::Mindlin).unwrap();
         let beam = &beams[0];
         let mut q = vec![0.; n];
         // Unit rigid-body rotation about global X: nodal translations vanish on X.
@@ -2844,7 +2788,7 @@ mod tests {
                 support_nodes: BTreeMap::new(),
                 fixed_rotations: Default::default(),
             };
-            let (cells, _, n, _) = build(&scene, ElementType::Dkt).unwrap();
+            let (cells, _, n, _) = build(&scene, ElementType::Mindlin).unwrap();
             let c = &cells[0];
             let mut q = vec![0.; n];
             for node in 0..4 {
@@ -2943,8 +2887,9 @@ mod nodal_action_audit {
                     support_nodes: BTreeMap::new(),
                     fixed_rotations: Default::default(),
                 };
-                let (cells, _, ndof, rotations) = build(&scene, ElementType::Dkt).unwrap();
+                let (cells, _, ndof, rotations) = build(&scene, ElementType::Mindlin).unwrap();
                 let mut marker = Contour {
+                    auxiliary_style: None,
                     name: String::new(),
                     placement: Default::default(),
                     mesh_size_mm: 0.,
@@ -3056,7 +3001,8 @@ pub(crate) fn frequencies(
         &scene,
     )?;
     let springs = super::foundation::build(mesh, all, g, true, false)?;
-    let (cells, beams, ndof, rotations) = build_with_rigid(&scene, kind, &rigid, &BTreeMap::new())?;
+    let (cells, beams, ndof, rotations) =
+        build_with_rigid(&scene, kind, settings.beam_theory, &rigid, &BTreeMap::new())?;
     let projection = super::rigid::projection(
         ndof,
         &scene.xyz,
@@ -3366,8 +3312,8 @@ mod surface_placement_tests {
             fixed_rotations: Default::default(),
             beams: vec![],
         };
-        let (plain, _, _, _) = build(&scene(0.), ElementType::Dkt).unwrap();
-        let (eccentric, _, _, _) = build(&scene(300.), ElementType::Dkt).unwrap();
+        let (plain, _, _, _) = build(&scene(0.), ElementType::Mindlin).unwrap();
+        let (eccentric, _, _, _) = build(&scene(300.), ElementType::Mindlin).unwrap();
         assert_eq!(plain[0].mem[0], vec![(0, 1.)]);
         assert!(eccentric[0].mem[0]
             .iter()

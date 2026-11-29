@@ -395,6 +395,23 @@ pub(super) fn prepare(
     if !size.is_finite() || size < 100. {
         return Err("Размер КЭ должен быть не менее 100 мм".into());
     }
+    let mut openings = std::collections::BTreeMap::<u64, Vec<Contour>>::new();
+    let wall_sources = all
+        .iter()
+        .filter(|c| c.kind == Kind::Support)
+        .map(|c| (c.id, c))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for hole in all.iter().filter(|c| c.kind == Kind::WallOpening) {
+        let parent = hole
+            .parent
+            .and_then(|id| wall_sources.get(&id))
+            .ok_or("Сначала выберите стену для отверстия")?;
+        super::wall_openings::validate_parent(hole, parent)?;
+        openings
+            .entry(hole.parent.unwrap())
+            .or_default()
+            .push(hole.clone());
+    }
     let mut columns = vec![];
     let mut walls = vec![];
     let mut beams = vec![];
@@ -409,7 +426,21 @@ pub(super) fn prepare(
             continue;
         }
         match c.kind {
-            Kind::Column | Kind::Support | Kind::Beam => {
+            Kind::Support => {
+                for patch in super::wall_openings::patches(
+                    c,
+                    openings.get(&c.id).map_or(&[][..], Vec::as_slice),
+                    layout.extent(c),
+                    size,
+                )? {
+                    walls.push(Path {
+                        contour: c,
+                        extent: patch.z,
+                        points: patch.ends.to_vec(),
+                    });
+                }
+            }
+            Kind::Column | Kind::Beam => {
                 let mut points = c.mesh_boundary(c.mesh_step(size))?;
                 if c.closed() && !points.is_empty() {
                     points.push(points[0]);
@@ -421,7 +452,6 @@ pub(super) fn prepare(
                 };
                 match c.kind {
                     Kind::Column => columns.push(path),
-                    Kind::Support => walls.push(path),
                     _ => beams.push(path),
                 }
             }
@@ -468,19 +498,26 @@ pub(super) fn prepare(
         let points = [*a, *b];
         if let Some([column, wall]) = c.placement.rigid_link_targets {
             let master = columns.iter().find(|path| path.contour.id == column);
-            let slave = walls.iter().find(|path| path.contour.id == wall);
-            let (Some(master), Some(slave)) = (master, slave) else {
+            let slaves = walls
+                .iter()
+                .filter(|path| path.contour.id == wall)
+                .collect::<Vec<_>>();
+            let Some(master) = master.filter(|_| !slaves.is_empty()) else {
                 return Err(format!(
                     "АЖТ {}: в сетку должны входить колонна {column} и стена {wall}",
                     c.id
                 ));
             };
-            let relation = vertical_between(points, extent, master, slave, step).ok_or_else(|| format!(
-                "АЖТ {}: проверьте точки привязки и общий диапазон высот колонны {column} и стены {wall}", c.id
-            ))?;
+            let relations = slaves
+                .into_iter()
+                .filter_map(|slave| vertical_between(points, extent, master, slave, step))
+                .collect::<Vec<_>>();
+            if relations.is_empty() {
+                return Err(format!("АЖТ {}: нет общего участка с материалом стены {wall}; проверьте точки, высоты и отверстия",c.id));
+            }
             sample(
                 c.id,
-                &[relation],
+                &relations,
                 &contacts,
                 &mut stations,
                 &mut attachment_count,
@@ -527,6 +564,7 @@ mod tests {
 
     fn contour(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             id,
             kind,
             points,

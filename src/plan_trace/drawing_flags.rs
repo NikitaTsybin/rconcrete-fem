@@ -153,6 +153,11 @@ mod tests {
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Visibility {
+    pub node_numbers: bool,
+    pub element_numbers: bool,
+    pub axes: bool,
+    pub axes_locked: bool,
+    pub axes_color: [u8; 3],
     pub dark_theme: bool,
     pub canvas_background: [u8; 3],
     pub load_opacity: f32,
@@ -194,6 +199,11 @@ impl Visibility {
 impl Default for Visibility {
     fn default() -> Self {
         Self {
+            node_numbers: false,
+            element_numbers: false,
+            axes: true,
+            axes_locked: false,
+            axes_color: [185, 185, 195],
             dark_theme: true,
             canvas_background: [28, 33, 41],
             load_opacity: 0.25,
@@ -224,6 +234,7 @@ impl Default for Visibility {
 impl Visibility {
     pub fn border(self, kind: Kind) -> bool {
         match kind {
+            Kind::Axis => self.axes,
             Kind::Punching => self.punching,
             Kind::Foundation => self.foundation,
             Kind::Column => self.columns,
@@ -232,7 +243,7 @@ impl Visibility {
             Kind::Beam => self.beam,
             Kind::Triangulation => self.triangulation,
             Kind::Slab => self.contours[0],
-            Kind::Hole => self.contours[1],
+            Kind::Hole | Kind::WallOpening => self.contours[1],
             Kind::Support => self.contours[2],
             Kind::LoadArea | Kind::LoadHole => self.loads[0],
             Kind::LoadLine => self.loads[1],
@@ -323,8 +334,36 @@ impl App {
         Some(Color32::from_rgb(r, g, b))
     }
     pub(super) fn object_ink(&self, id: u64, kind: Kind) -> Color32 {
+        if kind.is_annotation() {
+            if let Some(style) = self
+                .view_contour(id)
+                .and_then(|c| c.auxiliary_style.as_ref())
+            {
+                return Color32::from_rgb(style.color[0], style.color[1], style.color[2]);
+            }
+        }
         self.property_ink(id, kind)
             .unwrap_or_else(|| self.contour_color(kind))
+    }
+    pub(super) fn annotation_style(&self, contour: &Contour) -> model::LineStyle {
+        contour.auxiliary_style.clone().unwrap_or_else(|| {
+            let [r, g, b, _] = self.contour_color(contour.kind).to_array();
+            model::LineStyle {
+                color: [r, g, b],
+                ..Default::default()
+            }
+        })
+    }
+    /// Render loops already have the source object; avoid another ID search
+    /// for every auxiliary line (the 2D view need not have a spatial index).
+    pub(super) fn source_ink(&self, contour: &Contour) -> Color32 {
+        if contour.kind.is_annotation() {
+            return contour.auxiliary_style.as_ref().map_or_else(
+                || self.contour_color(contour.kind),
+                |style| Color32::from_rgb(style.color[0], style.color[1], style.color[2]),
+            );
+        }
+        self.object_ink(contour.id, contour.kind)
     }
     pub(super) fn slab_property_owner(&self, point: Point) -> Option<u64> {
         self.contours
@@ -346,6 +385,10 @@ impl App {
             .map(|c| c.id)
     }
     pub(super) fn contour_color(&self, kind: Kind) -> Color32 {
+        if kind == Kind::Axis {
+            let [r, g, b] = self.drawing_visibility.axes_color;
+            return Color32::from_rgb(r, g, b);
+        }
         if kind == Kind::RigidLink {
             let [r, g, b] = self.drawing_visibility.rigid_color;
             return Color32::from_rgb(r, g, b);
@@ -367,7 +410,7 @@ impl App {
         }
         let index = match kind {
             Kind::Slab => 0,
-            Kind::Hole => 1,
+            Kind::Hole | Kind::WallOpening => 1,
             Kind::Support => 2,
             Kind::LoadArea | Kind::LoadLine | Kind::LoadPoint => {
                 let index = match kind {
@@ -530,6 +573,10 @@ impl App {
         self.drawing_flags_open = open;
     }
     pub(super) fn drawing_flags_controls(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.drawing_visibility.node_numbers, "Номера узлов")
+            .on_hover_text("Номера узлов расчётной сетки в 2D и 3D. Учитываются видимость и фрагментация. Пересекающиеся подписи прореживаются.");
+        ui.checkbox(&mut self.drawing_visibility.element_numbers, "Номера КЭ")
+            .on_hover_text("Номера физических КЭ, как в свойствах: оболочки, затем стержни. Четырёхугольник имеет один номер. Доступно после триангуляции.");
         if self
             .fe_mesh
             .as_ref()
@@ -593,7 +640,7 @@ impl App {
         {
             self.drawing_visibility.stiffness_colors = false;
         }
-        for (i, label) in ["Границы плит", "Границы отверстий", "Границы стен"]
+        for (i, label) in ["Границы плит", "Отверстия плит и стен", "Границы стен"]
             .iter()
             .enumerate()
         {
@@ -610,7 +657,7 @@ impl App {
             ui.label("Габариты опор");
         });
         ui.checkbox(&mut self.drawing_visibility.structure_edges, "Рёбра")
-            .on_hover_text("Границы конструкций и линии среза в 3D");
+            .on_hover_text("Рёбра стен и колонн и их линии среза в 3D");
         ui.horizontal(|ui| {
             ui.label("Непрозрачность грунта");
             opacity_control(ui, &mut self.drawing_visibility.ground_opacity);
@@ -632,6 +679,12 @@ impl App {
         );
         visibility_row(
             ui,
+            &mut self.drawing_visibility.axes,
+            Some(&mut self.drawing_visibility.axes_color),
+            "Оси",
+        );
+        visibility_row(
+            ui,
             &mut self.drawing_visibility.beam,
             Some(&mut self.drawing_visibility.beam_color),
             "Балки",
@@ -640,7 +693,7 @@ impl App {
             ui,
             &mut self.drawing_visibility.punching,
             None,
-            "Области суммирования нагрузок",
+            "Области суммирования",
         );
         visibility_row(
             ui,
@@ -769,11 +822,15 @@ mod compact_row_regression {
 }
 
 pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(30., 24.), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE),
+        egui::Sense::click(),
+    );
     let style = ui.style().interact_selectable(&response, open);
     let painter = ui.painter();
     let ink = style.fg_stroke.color;
     painter.rect_filled(rect, 3., style.bg_fill);
+    let rect = Rect::from_center_size(rect.center(), egui::vec2(30., 24.));
     for (x, y) in [(6., 5.), (16., 8.)] {
         let top = rect.min + egui::vec2(x, y);
         painter.line_segment(
@@ -793,10 +850,14 @@ pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
 }
 
 pub(super) fn properties_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(30., 24.), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE),
+        egui::Sense::click(),
+    );
     let style = ui.style().interact_selectable(&response, open);
     let p = ui.painter();
     p.rect_filled(rect, 3., style.bg_fill);
+    let rect = Rect::from_center_size(rect.center(), egui::vec2(30., 24.));
     for (row, offset) in [(0, 7.), (1, 15.), (2, 10.)] {
         let y = rect.top() + 6. + row as f32 * 6.;
         p.line_segment(

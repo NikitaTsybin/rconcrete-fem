@@ -1,6 +1,7 @@
-//! Total-Lagrangian membrane integration point for a flat shell.
+//! Von Kármán membrane integration point for a flat shell.
 //! Gradients are per metre and displacements in metres. The integration
-//! weight is the area represented by the point. Bending is separate.
+//! weight is the area represented by the point. In-plane gradients enter
+//! linearly, transverse slopes quadratically. Bending is separate.
 use super::{dot, membrane_d, Material, Point, V3};
 
 pub(super) struct Response {
@@ -9,28 +10,40 @@ pub(super) struct Response {
     pub(super) tangent: Vec<Vec<f64>>,
 }
 
-pub(super) fn integrate(material: Material, grad: &[Point], q: &[V3], area: f64) -> Response {
-    let mut dx = [1., 0., 0.];
-    let mut dy = [0., 1., 0.];
-    for (&[gx, gy], u) in grad.iter().zip(q) {
+fn gradients(grad: &[Point], displacement: &[V3]) -> [V3; 2] {
+    let mut dx = [0.; 3];
+    let mut dy = [0.; 3];
+    for (&[gx, gy], u) in grad.iter().zip(displacement) {
         for axis in 0..3 {
             dx[axis] += gx * u[axis];
             dy[axis] += gy * u[axis];
         }
     }
-    let strain = [
-        0.5 * (dot(dx, dx) - 1.),
-        0.5 * (dot(dy, dy) - 1.),
-        dot(dx, dy),
-    ];
+    [dx, dy]
+}
+
+fn strain([dx, dy]: [V3; 2]) -> V3 {
+    [
+        dx[0] + 0.5 * dx[2].powi(2),
+        dy[1] + 0.5 * dy[2].powi(2),
+        dx[1] + dy[0] + dx[2] * dy[2],
+    ]
+}
+
+pub(super) fn integrate(material: Material, grad: &[Point], q: &[V3], area: f64) -> Response {
+    let displacement_grad = gradients(grad, q);
+    let [dx, dy] = displacement_grad;
+    let strain = strain(displacement_grad);
     let d = membrane_d(material);
     let stress = d.map(|row| dot(row, strain));
     let b = grad
         .iter()
         .flat_map(|&[gx, gy]| {
-            std::array::from_fn::<_, 3, _>(|axis| {
-                [gx * dx[axis], gy * dy[axis], gx * dy[axis] + gy * dx[axis]]
-            })
+            [
+                [gx, 0., gy],
+                [0., gy, gx],
+                [gx * dx[2], gy * dy[2], gx * dy[2] + gy * dx[2]],
+            ]
         })
         .collect::<Vec<_>>();
     let force = b
@@ -47,7 +60,7 @@ pub(super) fn integrate(material: Material, grad: &[Point], q: &[V3], area: f64)
                 .map(|(j, &bj)| {
                     let [hx, hy] = grad[j / 3];
                     let material = dot(bi, d.map(|row| dot(row, bj)));
-                    let geometric = if i % 3 == j % 3 {
+                    let geometric = if i % 3 == 2 && j % 3 == 2 {
                         stress[0] * gx * hx + stress[1] * gy * hy + stress[2] * (gx * hy + gy * hx)
                     } else {
                         0.
@@ -89,12 +102,12 @@ fn tangent_matches_internal_force_derivative() {
 }
 
 #[test]
-fn finite_rigid_rotation_leaves_membrane_stress_zero() {
-    let (sin, cos) = 0.7_f64.sin_cos();
+fn rigid_rotation_has_only_a_fourth_order_strain_error() {
+    let (sin, cos) = 0.07_f64.sin_cos();
     let q = [[0., 0., 0.], [cos - 1., 0., sin], [0., 0., 0.]];
-    let response = integrate(Material::default(), &GRAD, &q, 0.5);
-    assert!(response.stress.iter().all(|v| v.abs() < 1e-8));
-    assert!(response.force.iter().flatten().all(|v| v.abs() < 1e-8));
+    let strain = strain(gradients(&GRAD, &q));
+    assert!((strain[0] + 0.5 * (cos - 1.).powi(2)).abs() < 1e-15);
+    assert_eq!(strain[1..], [0., 0.]);
 }
 
 pub(super) fn stress_linearized(
@@ -103,20 +116,14 @@ pub(super) fn stress_linearized(
     base: &[V3],
     delta: &[V3],
 ) -> V3 {
-    let mut dx = [1., 0., 0.];
-    let mut dy = [0., 1., 0.];
-    let mut du = [0.; 3];
-    let mut dv = [0.; 3];
-    for ((&[gx, gy], u), v) in grad.iter().zip(base).zip(delta) {
-        for a in 0..3 {
-            dx[a] += gx * u[a];
-            dy[a] += gy * u[a];
-            du[a] += gx * v[a];
-            dv[a] += gy * v[a];
-        }
-    }
-    let strain = [dot(dx, du), dot(dy, dv), dot(dx, dv) + dot(dy, du)];
-    let initial = integrate(material, grad, base, 0.).stress;
-    let extra = membrane_d(material).map(|row| dot(row, strain));
-    std::array::from_fn(|a| initial[a] + extra[a])
+    let base_grad = gradients(grad, base);
+    let [dx, dy] = base_grad;
+    let [du, dv] = gradients(grad, delta);
+    let increment = [
+        du[0] + dx[2] * du[2],
+        dv[1] + dy[2] * dv[2],
+        du[1] + dv[0] + dx[2] * dv[2] + dy[2] * du[2],
+    ];
+    let initial = strain(base_grad);
+    membrane_d(material).map(|row| dot(row, std::array::from_fn(|a| initial[a] + increment[a])))
 }

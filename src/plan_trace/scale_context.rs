@@ -244,6 +244,7 @@ mod tests {
                 rotations_rad: vec![],
                 shears: vec![],
                 reaction_kn: vec![],
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2: vec![],
                 foundation_pressure_kn_m2: vec![],
                 applied_kn: 0.,

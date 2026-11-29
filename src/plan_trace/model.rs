@@ -6,12 +6,14 @@ pub use grid_spec::GridSpec;
 pub enum Kind {
     Slab,
     Hole,
+    WallOpening,
     Support,
     MeshRegion,
     LoadPoint,
     LoadLine,
     LoadArea,
     Auxiliary,
+    Axis,
     LoadHole,
     Beam,
     Triangulation,
@@ -23,6 +25,9 @@ pub enum Kind {
     PointRestraint,
 }
 impl Kind {
+    pub fn is_annotation(self) -> bool {
+        matches!(self, Self::Auxiliary | Self::Axis)
+    }
     pub fn is_restraint(self) -> bool {
         matches!(self, Self::Restraint | Self::PointRestraint)
     }
@@ -37,6 +42,7 @@ impl Kind {
             self,
             Self::Slab
                 | Self::Hole
+                | Self::WallOpening
                 | Self::Support
                 | Self::MeshRegion
                 | Self::Beam
@@ -49,7 +55,7 @@ impl Kind {
         )
     }
     pub fn affects_calculation(self) -> bool {
-        self != Self::Auxiliary
+        !self.is_annotation()
     }
     pub fn load_dimension(self) -> u8 {
         match self {
@@ -58,13 +64,15 @@ impl Kind {
             _ => 2,
         }
     }
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Slab,
         Self::Hole,
         Self::Support,
+        Self::WallOpening,
         Self::Beam,
         Self::Column,
         Self::Auxiliary,
+        Self::Axis,
         Self::Triangulation,
         Self::Punching,
         Self::Foundation,
@@ -73,12 +81,14 @@ impl Kind {
         match self {
             Self::Slab => "Плита",
             Self::Hole => "Отверстие",
+            Self::WallOpening => "Отверстие в стене",
             Self::Support => "Стена",
             Self::MeshRegion => "Область КЭ",
             Self::LoadPoint => "Сосредоточенная",
             Self::LoadLine => "Линейная",
             Self::LoadArea => "Распределенная",
             Self::Auxiliary => "Вспомогательная линия",
+            Self::Axis => "Ось",
             Self::Beam => "Балка",
             Self::Column => "Колонна",
             Self::Restraint => "Линейная опора",
@@ -87,17 +97,19 @@ impl Kind {
             Self::RigidLink => "АЖТ",
             Self::Triangulation => "Ограничение триангуляции",
             Self::LoadHole => "Отверстие нагрузки",
-            Self::Punching => "Область суммирования нагрузок",
+            Self::Punching => "Область суммирования",
         }
     }
     pub fn color(self) -> eframe::egui::Color32 {
         match self {
             Self::Slab => eframe::egui::Color32::from_rgb(80, 210, 140),
             Self::Hole => eframe::egui::Color32::from_rgb(255, 145, 75),
+            Self::WallOpening => eframe::egui::Color32::from_rgb(255, 165, 90),
             Self::Support => eframe::egui::Color32::from_rgb(90, 185, 255),
             Self::MeshRegion => eframe::egui::Color32::from_rgb(195, 140, 255),
             Self::Punching => eframe::egui::Color32::from_rgb(210, 185, 100),
             Self::Auxiliary => eframe::egui::Color32::from_rgb(185, 185, 195),
+            Self::Axis => eframe::egui::Color32::from_rgb(185, 185, 195),
             Self::Column => eframe::egui::Color32::from_rgb(190, 160, 240),
             Self::Foundation => eframe::egui::Color32::from_rgb(160, 180, 90),
             Self::Restraint | Self::PointRestraint => eframe::egui::Color32::from_rgb(240, 170, 75),
@@ -153,12 +165,36 @@ impl LevelRef {
         }] + self.offset_mm
     }
 }
+fn default_wall_opening_height() -> f64 {
+    2100.
+}
+fn is_default_wall_opening_height(value: &f64) -> bool {
+    *value == default_wall_opening_height()
+}
+fn is_zero(value: &f64) -> bool {
+    *value == 0.
+}
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub struct Placement {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wall_rigid_zones: bool,
+    /// Shared geometry/properties across independently identified storey instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_group: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wall_opening_bottom_mm: f64,
+    #[serde(
+        default = "default_wall_opening_height",
+        skip_serializing_if = "is_default_wall_opening_height"
+    )]
+    pub wall_opening_height_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beam_z_mm: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub movement_locked: bool,
+    /// Add uniform FE divisions between the column's mandatory contact nodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub column_subdivide: bool,
     #[serde(default)]
     pub cut_other_slabs: bool,
     #[serde(default)]
@@ -182,8 +218,13 @@ pub struct Placement {
 impl Default for Placement {
     fn default() -> Self {
         Self {
+            wall_rigid_zones: false,
+            floor_group: None,
+            wall_opening_bottom_mm: 0.,
+            wall_opening_height_mm: default_wall_opening_height(),
             beam_z_mm: None,
             movement_locked: false,
+            column_subdivide: false,
             cut_other_slabs: false,
             cut_source: None,
             cut_part: 0,
@@ -202,11 +243,12 @@ impl Default for Placement {
 }
 impl Placement {
     pub fn same_except_movement_lock(&self, other: &Self) -> bool {
-        if self.movement_locked == other.movement_locked {
+        if self.movement_locked == other.movement_locked && self.floor_group == other.floor_group {
             return self == other;
         }
         Self {
             movement_locked: other.movement_locked,
+            floor_group: other.floor_group,
             ..self.clone()
         } == *other
     }
@@ -220,6 +262,17 @@ impl Placement {
         *self == Self::default()
     }
     pub fn validate(&self) -> Result<(), String> {
+        if !self.wall_opening_bottom_mm.is_finite()
+            || self.wall_opening_bottom_mm.abs() > 1e6
+            || !self.wall_opening_height_mm.is_finite()
+            || self.wall_opening_height_mm <= 0.
+            || self.wall_opening_height_mm > 1e6
+        {
+            return Err(
+                "Отверстие стены: задайте конечное смещение и положительную высоту до 1000000 мм"
+                    .into(),
+            );
+        }
         if self
             .rigid_yz_mm
             .iter()
@@ -241,7 +294,23 @@ impl Placement {
     }
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+pub struct LineStyle {
+    pub color: [u8; 3],
+    /// Logical screen pixels, independent of model units and zoom.
+    pub width: f32,
+}
+impl Default for LineStyle {
+    fn default() -> Self {
+        Self {
+            color: [185, 185, 195],
+            width: 2.,
+        }
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub struct Contour {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_style: Option<LineStyle>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(default, skip_serializing_if = "Placement::is_default")]
@@ -408,6 +477,25 @@ impl Curve {
     }
 }
 impl Contour {
+    pub fn line_width(&self, fallback: f32) -> f32 {
+        if self.kind.is_annotation() {
+            self.auxiliary_style
+                .as_ref()
+                .map_or(fallback, |style| style.width)
+        } else {
+            fallback
+        }
+    }
+    pub(super) fn load_caption_offset_2d(&self) -> eframe::egui::Vec2 {
+        if matches!(self.kind, Kind::LoadLine | Kind::LoadArea)
+            && self.load.as_ref().is_some_and(|l| l.direction.index() != 2)
+        {
+            eframe::egui::vec2(0., 18.)
+        } else {
+            eframe::egui::Vec2::ZERO
+        }
+    }
+
     pub(super) fn load_dimension(&self) -> u8 {
         if self.load.as_ref().is_some_and(|load| load.moment) {
             3
@@ -587,6 +675,9 @@ impl Contour {
         out
     }
     pub fn closed(&self) -> bool {
+        if self.kind == Kind::Axis {
+            return false;
+        }
         if matches!(
             self.kind,
             Kind::Support | Kind::Auxiliary | Kind::Beam | Kind::Triangulation | Kind::Restraint
@@ -594,7 +685,11 @@ impl Contour {
             !self.support_open
         } else if matches!(
             self.kind,
-            Kind::LoadPoint | Kind::Column | Kind::PointRestraint | Kind::RigidLink
+            Kind::LoadPoint
+                | Kind::Column
+                | Kind::PointRestraint
+                | Kind::RigidLink
+                | Kind::WallOpening
         ) {
             false
         } else if self.kind == Kind::LoadLine {
@@ -634,8 +729,8 @@ impl Contour {
         out
     }
     pub fn bend_edge(&mut self, edge: usize, through: Point) -> Result<(), String> {
-        if self.kind == Kind::RigidLink {
-            return Err("АЖТ задаётся прямым отрезком".into());
+        if matches!(self.kind, Kind::RigidLink | Kind::WallOpening) {
+            return Err("АЖТ и отверстие стены задаются прямым отрезком".into());
         }
         if self.grid.is_some() {
             return Err("Для сетки используйте поля dx,dy,nx,ny".into());
@@ -722,6 +817,13 @@ impl Contour {
         out
     }
     pub fn rebuild(&mut self) -> Result<(), String> {
+        if self
+            .auxiliary_style
+            .as_ref()
+            .is_some_and(|style| !style.width.is_finite() || !(0.1..=20.).contains(&style.width))
+        {
+            return Err("Толщина вспомогательной линии должна быть от 0,1 до 20 пкс".into());
+        }
         self.placement.validate()?;
         self.validate_beam_path()?;
         if !self.mesh_size_mm.is_finite()
@@ -829,7 +931,11 @@ impl Contour {
         if self.curves.is_empty() {
             return !matches!(
                 self.kind,
-                Kind::LoadPoint | Kind::Column | Kind::PointRestraint | Kind::RigidLink
+                Kind::LoadPoint
+                    | Kind::Column
+                    | Kind::PointRestraint
+                    | Kind::RigidLink
+                    | Kind::WallOpening
             ) && (self.closed() || index + 1 < self.points.len());
         }
         let Some(p) = self.handles().get(index).copied() else {
@@ -1114,6 +1220,7 @@ mod tests {
             },
         ] {
             let mut c = Contour {
+                auxiliary_style: None,
                 name: String::new(),
                 placement: Default::default(),
                 mesh_size_mm: 0.,
@@ -1155,6 +1262,7 @@ mod tests {
     #[test]
     fn ellipse_keeps_three_controls_and_center_drag_translates_axes() {
         let mut c = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -1201,6 +1309,19 @@ fn polygon(points: &[Point]) -> mini_fem::geo::Polygon<f64> {
     )
 }
 pub fn validate_candidate(all: &[Contour], candidate: &Contour) -> Result<(), String> {
+    if candidate.kind == Kind::Axis {
+        if candidate.points.len() != 2
+            || !candidate.curves.is_empty()
+            || candidate.parent.is_some()
+            || candidate.placement.floor_group.is_some()
+        {
+            return Err("Ось задаётся двумя точками и не относится к этажам".into());
+        }
+        return valid_open_path(&candidate.points);
+    }
+    if candidate.kind == Kind::WallOpening {
+        return super::wall_openings::validate(candidate, all);
+    }
     if candidate.is_free_beam() {
         return candidate.validate_beam_path();
     }
@@ -1300,7 +1421,12 @@ pub fn validate_candidate(all: &[Contour], candidate: &Contour) -> Result<(), St
     }
     if matches!(
         candidate.kind,
-        Kind::Support | Kind::Auxiliary | Kind::Beam | Kind::Triangulation | Kind::Restraint
+        Kind::Support
+            | Kind::Auxiliary
+            | Kind::Axis
+            | Kind::Beam
+            | Kind::Triangulation
+            | Kind::Restraint
     ) && !candidate.closed()
     {
         return valid_open_path(&candidate.points);
@@ -1437,6 +1563,7 @@ mod slab_tests {
     }
     fn c(id: u64, kind: Kind, parent: Option<u64>, x: f64, y: f64, w: f64, h: f64) -> Contour {
         Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

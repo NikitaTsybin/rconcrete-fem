@@ -32,6 +32,7 @@ pub(super) struct ColumnResult {
 
 struct Column {
     section: super::beam::Section,
+    theory: super::beam::Theory,
     stations: Vec<f64>,
     rows: Vec<Row>,
     old: Mat<f64>,
@@ -47,6 +48,64 @@ pub(super) fn compute(
     free: usize,
     direct_k: Option<&Mat<f64>>,
     solve: impl Fn(&Mat<f64>) -> Mat<f64>,
+) -> Result<Vec<ColumnResult>, String> {
+    compute_columns(
+        scene, beams, all, projection, map, scale, free, direct_k, solve, false,
+    )
+}
+
+pub(super) fn compute_planar(
+    scene: &Scene,
+    beams: &[BeamCell],
+    all: &[Contour],
+    projection: &[Row],
+    map: &[usize],
+    scale: &[f64],
+    free: usize,
+    direct_k: Option<&Mat<f64>>,
+    solve: impl Fn(&Mat<f64>) -> Mat<f64>,
+) -> Result<Vec<super::effective_length::Length>, String> {
+    let columns = compute_columns(
+        scene, beams, all, projection, map, scale, free, direct_k, solve, true,
+    )?;
+    let mut out = vec![];
+    for column in columns {
+        let row = |axis: &str| super::effective_length::Length {
+            id: column.id,
+            axis: axis.into(),
+            segment: None,
+            length_m: column.length_m,
+            bottom_m: column.bottom_m,
+            effective_m: None,
+            critical_kn: None,
+            diagnostic: column.diagnostic.clone(),
+        };
+        if column.modes.is_empty() {
+            out.push(row("Колонна"));
+        }
+        for mode in column.modes {
+            let axis = if mode.kind == ModeKind::Y { "y" } else { "z" };
+            out.push(super::effective_length::Length {
+                effective_m: mode.effective_m,
+                critical_kn: Some(mode.critical_kn),
+                ..row(axis)
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn compute_columns(
+    scene: &Scene,
+    beams: &[BeamCell],
+    all: &[Contour],
+    projection: &[Row],
+    map: &[usize],
+    scale: &[f64],
+    free: usize,
+    direct_k: Option<&Mat<f64>>,
+    solve: impl Fn(&Mat<f64>) -> Mat<f64>,
+    planar: bool,
 ) -> Result<Vec<ColumnResult>, String> {
     let selected = all
         .iter()
@@ -65,6 +124,7 @@ pub(super) fn compute(
             scales_by_dof[dof] = weight;
         }
     }
+    let contacts = ColumnContacts::new(scene, projection);
     let mut out = Vec::with_capacity(groups.len());
     for (id, group) in groups {
         super::super::progress::check_cancel()?;
@@ -75,24 +135,39 @@ pub(super) fn compute(
             modes: Vec::new(),
             diagnostic: None,
         };
-        match Column::from_beams(scene, &group, projection, map, scale).and_then(|column| {
-            result.length_m = *column.stations.last().unwrap();
-            result.bottom_m = group
-                .iter()
-                .flat_map(|beam| beam.geometry.nodes)
-                .map(|node| scene.xyz[node][2] / 1000.)
-                .fold(f64::INFINITY, f64::min);
-            let compliance = compliance(&column.rows, free, &solve)?;
-            let (boundary, note) = boundary_stiffness(
-                &column.rows,
-                &scales_by_dof,
-                compliance,
-                &column.old,
-                direct_k,
-            )?;
-            result.diagnostic = note;
-            column.solve(&boundary)
-        }) {
+        match Column::from_beams(scene, &group, projection, map, scale, &contacts).and_then(
+            |column| {
+                result.length_m = *column.stations.last().unwrap();
+                result.bottom_m = group
+                    .iter()
+                    .flat_map(|beam| beam.geometry.nodes)
+                    .map(|node| scene.xyz[node][2] / 1000.)
+                    .fold(f64::INFINITY, f64::min);
+                let compliance = compliance(&column.rows, free, &solve)?;
+                let (boundary, note) = boundary_stiffness(
+                    &column.rows,
+                    &scales_by_dof,
+                    compliance,
+                    &column.old,
+                    direct_k,
+                )?;
+                result.diagnostic = note;
+                if planar {
+                    (0..2)
+                        .map(|axis| {
+                            column.solve_for(&boundary, Some(axis)).and_then(|modes| {
+                                modes
+                                    .into_iter()
+                                    .next()
+                                    .ok_or_else(|| "Нет формы в выбранной плоскости колонны".into())
+                            })
+                        })
+                        .collect()
+                } else {
+                    column.solve(&boundary)
+                }
+            },
+        ) {
             Ok(modes) => result.modes = modes,
             Err(error) => result.diagnostic = Some(error),
         }
@@ -102,6 +177,61 @@ pub(super) fn compute(
     Ok(out)
 }
 
+/// Keep physical connections and kinematic constraints as interface stations.
+/// Ordinary interior mesh nodes belong only to the column and are condensed
+/// out with its own stiffness before the reference buckling mesh is created.
+struct ColumnContacts {
+    surfaces: BTreeSet<usize>,
+    owners: BTreeMap<usize, BTreeSet<u64>>,
+    linked_dofs: BTreeSet<usize>,
+}
+impl ColumnContacts {
+    fn new(scene: &Scene, projection: &[Row]) -> Self {
+        let mut owners = BTreeMap::<usize, BTreeSet<u64>>::new();
+        for beam in &scene.beams {
+            for node in beam.nodes {
+                owners.entry(node).or_default().insert(beam.id);
+            }
+        }
+        for (&id, nodes) in &scene.support_nodes {
+            for &node in nodes {
+                owners.entry(node).or_default().insert(id);
+            }
+        }
+        let mut linked_dofs = BTreeSet::new();
+        for (d, row) in projection.iter().enumerate() {
+            if row.as_slice() != [(d, 1.)] {
+                linked_dofs.insert(d);
+                linked_dofs.extend(row.iter().map(|&(d, _)| d));
+            }
+        }
+        Self {
+            surfaces: scene
+                .surfaces
+                .iter()
+                .flat_map(|f| f.nodes.iter().copied())
+                .collect(),
+            owners,
+            linked_dofs,
+        }
+    }
+    fn keep(&self, scene: &Scene, node: usize, id: u64, rows: &[Row]) -> bool {
+        self.surfaces.contains(&node)
+            || self
+                .owners
+                .get(&node)
+                .is_some_and(|ids| ids.iter().any(|&owner| owner != id))
+            || (0..3).any(|axis| {
+                scene.fixed.contains(&(3 * node + axis))
+                    || scene.fixed_rotations.contains(&(3 * node + axis))
+            })
+            || rows
+                .iter()
+                .flatten()
+                .any(|(d, _)| self.linked_dofs.contains(d))
+    }
+}
+
 impl Column {
     fn from_beams(
         scene: &Scene,
@@ -109,20 +239,19 @@ impl Column {
         projection: &[Row],
         map: &[usize],
         scale: &[f64],
+        contacts: &ColumnContacts,
     ) -> Result<Self, String> {
         let first = beams
             .first()
             .ok_or("Для колонны отсутствуют стержневые КЭ")?;
-        if beams.len() > 24 {
-            return Err("Пространственная модель поддерживает до 24 исходных КЭ в колонне".into());
-        }
         let section = first.kernel.section.clone();
+        let theory = first.kernel.theory;
         let basis = first.kernel.basis;
         let origin = scene.xyz[first.geometry.nodes[0]];
         let distance = |n: usize| dot(sub(scene.xyz[n], origin), basis[0]) / 1000.;
         let mut nodes = beams
             .iter()
-            .flat_map(|beam| beam.geometry.nodes)
+            .flat_map(|b| b.geometry.nodes)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -130,33 +259,34 @@ impl Column {
         let node_indices = nodes
             .iter()
             .enumerate()
-            .map(|(i, &node)| (node, i))
+            .map(|(i, &n)| (n, i))
             .collect::<BTreeMap<_, _>>();
         let first_distance = distance(nodes[0]);
-        let stations: Vec<_> = nodes
+        let all_stations = nodes
             .iter()
             .map(|&n| distance(n) - first_distance)
-            .collect();
-        let length = *stations.last().unwrap();
+            .collect::<Vec<_>>();
+        let length = *all_stations.last().unwrap();
         if nodes.len() != beams.len() + 1
-            || stations.windows(2).any(|v| v[1] - v[0] < 1e-8)
+            || all_stations.windows(2).any(|v| v[1] - v[0] < 1e-8)
             || nodes.iter().any(|&n| {
-                let delta = sub(scene.xyz[n], origin);
-                dot(delta, basis[1]).hypot(dot(delta, basis[2])) > 1e-4
+                let d = sub(scene.xyz[n], origin);
+                dot(d, basis[1]).hypot(dot(d, basis[2])) > 1e-4
             })
         {
             return Err("Требуется непрерывная прямолинейная колонна".into());
         }
-
-        let size = 6 * nodes.len();
-        let mut endpoint_rows = vec![None::<Row>; size];
-        let mut old = Mat::<f64>::zeros(size, size);
+        let mut rows = vec![None::<Row>; 6 * nodes.len()];
+        let mut keep = vec![false; nodes.len()];
+        keep[0] = true;
+        *keep.last_mut().unwrap() = true;
         let mut connections = BTreeSet::new();
         for beam in beams {
-            let indices = beam.geometry.nodes.map(|node| node_indices[&node]);
+            let indices = beam.geometry.nodes.map(|n| node_indices[&n]);
             if indices[0].abs_diff(indices[1]) != 1
                 || !connections.insert(indices[0].min(indices[1]))
                 || beam.kernel.section != section
+                || beam.kernel.theory != theory
                 || (0..3).any(|i| dot(basis[i], beam.kernel.basis[i]).abs() < 1. - 1e-9)
             {
                 return Err(
@@ -166,18 +296,25 @@ impl Column {
             let signs = std::array::from_fn::<_, 12, _>(|i| {
                 dot(basis[i % 3], beam.kernel.basis[i % 3]).signum()
             });
-            let coordinate = |i: usize| 6 * indices[i / 6] + i % 6;
-            let units = |i: usize| if i % 6 < 3 { 1. } else { length };
+            for end in 0..2 {
+                keep[indices[end]] |= contacts.keep(
+                    scene,
+                    beam.geometry.nodes[end],
+                    beam.geometry.id,
+                    &beam.rows[6 * end..6 * end + 6],
+                );
+            }
             for i in 0..12 {
+                let units = if i % 6 < 3 { 1. } else { length };
                 let mut coefficients = BTreeMap::<usize, f64>::new();
-                for &(dof, coefficient) in &beam.rows[i] {
-                    for &(active, weight) in &projection[dof] {
+                for &(d, value) in &beam.rows[i] {
+                    for &(active, weight) in &projection[d] {
                         *coefficients.entry(map[active]).or_default() +=
-                            coefficient * weight * scale[active] * signs[i] * units(i);
+                            value * weight * scale[active] * signs[i] * units;
                     }
                 }
-                let row: Row = coefficients.into_iter().filter(|(_, x)| *x != 0.).collect();
-                let slot = &mut endpoint_rows[coordinate(i)];
+                let row: Row = coefficients.into_iter().filter(|(_, v)| *v != 0.).collect();
+                let slot = &mut rows[6 * indices[i / 6] + i % 6];
                 if let Some(previous) = slot {
                     if !same_row(previous, &row) {
                         return Err("У соседних КЭ колонны различаются кинематические связи".into());
@@ -185,16 +322,44 @@ impl Column {
                 } else {
                     *slot = Some(row);
                 }
-                for j in 0..12 {
-                    old[(coordinate(i), coordinate(j))] +=
-                        beam.kernel.k[i][j] * signs[i] * signs[j] / (units(i) * units(j));
+            }
+        }
+        let interface = keep
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &keep)| keep.then_some(i))
+            .collect::<Vec<_>>();
+        let stations = interface
+            .iter()
+            .map(|&i| all_stations[i])
+            .collect::<Vec<_>>();
+        let rows = interface
+            .iter()
+            .flat_map(|&i| (0..6).map(move |a| 6 * i + a))
+            .map(|i| rows[i].take().unwrap())
+            .collect();
+        let mut old = Mat::<f64>::zeros(6 * stations.len(), 6 * stations.len());
+        let units = |i: usize| if i % 6 < 3 { 1. } else { length };
+        // For a uniform EB/Timoshenko member this is the exact static Schur
+        // complement of all its original FE between retained interfaces.
+        for (i, edge) in stations.windows(2).enumerate() {
+            let kernel = super::beam::Element::new_with_theory(
+                [0., 0.],
+                [(edge[1] - edge[0]) * 1000., 0.],
+                section.clone(),
+                theory,
+            )?;
+            for a in 0..12 {
+                for b in 0..12 {
+                    old[(6 * i + a, 6 * i + b)] += kernel.k[a][b] / (units(a) * units(b));
                 }
             }
         }
         Ok(Self {
             section,
+            theory,
             stations,
-            rows: endpoint_rows.into_iter().map(Option::unwrap).collect(),
+            rows,
             old,
         })
     }
@@ -215,14 +380,23 @@ mod tests {
     }
 
     fn col(section: super::super::beam::Section, stations: Vec<f64>) -> Column {
+        col_with_theory(section, stations, super::super::beam::Theory::Timoshenko)
+    }
+
+    fn col_with_theory(
+        section: super::super::beam::Section,
+        stations: Vec<f64>,
+        theory: super::super::beam::Theory,
+    ) -> Column {
         let length = *stations.last().unwrap();
         let size = 6 * stations.len();
         let mut old = Mat::zeros(size, size);
         for (i, edge) in stations.windows(2).enumerate() {
-            let segment = super::super::beam::Element::new(
+            let segment = super::super::beam::Element::new_with_theory(
                 [0., 0.],
                 [(edge[1] - edge[0]) * 1000., 0.],
                 section.clone(),
+                theory,
             )
             .unwrap();
             let units = |j: usize| if j % 6 < 3 { 1. } else { length };
@@ -234,12 +408,263 @@ mod tests {
         }
         Column {
             section,
+            theory,
             stations,
             rows: Vec::new(),
             old,
         }
     }
 
+    fn refined_scene(
+        segments: usize,
+        theory: super::super::beam::Theory,
+        brace: bool,
+    ) -> (
+        Scene,
+        Vec<BeamCell>,
+        Vec<Contour>,
+        Vec<Row>,
+        Vec<usize>,
+        Vec<f64>,
+        Mat<f64>,
+    ) {
+        let mut scene = Scene::default();
+        let mut all = vec![];
+        for (column, id) in [10, 20].into_iter().enumerate() {
+            let first = scene.xyz.len();
+            for i in 0..=segments {
+                scene.xyz.push([
+                    column as f64 * 2000.,
+                    0.,
+                    3000. * i as f64 / segments as f64,
+                ]);
+            }
+            for i in 0..segments {
+                scene.beams.push(BeamGeometry {
+                    rigid_offset_mm: [0.; 2],
+                    roll_angle_rad: 0.,
+                    id,
+                    nodes: [first + i, first + i + 1],
+                    section: section(250., 350.),
+                });
+            }
+            for node in [first, first + segments] {
+                for axis in 0..3 {
+                    scene.fixed.insert(3 * node + axis);
+                }
+            }
+            for axis in 0..3 {
+                scene.fixed_rotations.insert(3 * first + axis);
+            }
+            if brace {
+                for axis in 0..2 {
+                    scene.fixed.insert(3 * (first + segments / 2) + axis);
+                }
+            }
+            all.push(Contour {
+                auxiliary_style: None,
+                id,
+                kind: Kind::Column,
+                points: vec![[column as f64 * 2000., 0.]],
+                name: String::new(),
+                placement: Default::default(),
+                mesh_size_mm: 0.,
+                column_angle: 0.,
+                calculate_effective_length: true,
+                restraint_mask: 0,
+                use_foundation: false,
+                foundation: None,
+                grid: None,
+                support_open: false,
+                load: None,
+                refinement: None,
+                parent: None,
+                curves: vec![],
+            });
+        }
+        let (_, beams, ndof, rotations) =
+            build_with_rigid(&scene, ElementType::Mindlin, theory, &[], &BTreeMap::new()).unwrap();
+        let projection = super::super::super::rigid::projection(
+            ndof,
+            &scene.xyz,
+            &rotations,
+            &[],
+            &scene.fixed,
+            &scene.fixed_rotations,
+        )
+        .unwrap();
+        let active = projection
+            .iter()
+            .flatten()
+            .map(|&(d, _)| d)
+            .collect::<BTreeSet<_>>();
+        let mut map = vec![usize::MAX; ndof];
+        for (i, &d) in active.iter().enumerate() {
+            map[d] = i;
+        }
+        let free = active.len();
+        let mut physical = Mat::<f64>::zeros(free, free);
+        for b in &beams {
+            for (i, &d) in b.dofs.iter().enumerate() {
+                for (j, &e) in b.dofs.iter().enumerate() {
+                    for &(a, u) in &projection[d] {
+                        for &(c, v) in &projection[e] {
+                            physical[(map[a], map[c])] += u * b.k[i][j] * v;
+                        }
+                    }
+                }
+            }
+        }
+        let mut scale = vec![1.; ndof];
+        for &d in &active {
+            scale[d] = physical[(map[d], map[d])].sqrt().recip();
+        }
+        let source = active.into_iter().collect::<Vec<_>>();
+        let k = Mat::from_fn(free, free, |i, j| {
+            physical[(i, j)] * scale[source[i]] * scale[source[j]]
+        });
+        (scene, beams, all, projection, map, scale, k)
+    }
+    fn column_length_values(
+        segments: usize,
+        theory: super::super::beam::Theory,
+        brace: bool,
+    ) -> Vec<f64> {
+        let (scene, beams, all, projection, map, scale, k) = refined_scene(segments, theory, brace);
+        let factor = k.llt(Side::Lower).unwrap();
+        let contacts = ColumnContacts::new(&scene, &projection);
+        for id in [10, 20] {
+            let group = beams
+                .iter()
+                .filter(|b| b.geometry.id == id)
+                .collect::<Vec<_>>();
+            let c =
+                Column::from_beams(&scene, &group, &projection, &map, &scale, &contacts).unwrap();
+            assert_eq!(
+                c.stations,
+                if brace {
+                    vec![0., 1.5, 3.]
+                } else {
+                    vec![0., 3.]
+                }
+            );
+        }
+        let planar = compute_planar(
+            &scene,
+            &beams,
+            &all,
+            &projection,
+            &map,
+            &scale,
+            k.nrows(),
+            Some(&k),
+            |rhs| factor.solve(rhs.as_ref()),
+        )
+        .unwrap();
+        assert_eq!(planar.len(), 4);
+        let spatial = compute(
+            &scene,
+            &beams,
+            &all,
+            &projection,
+            &map,
+            &scale,
+            k.nrows(),
+            Some(&k),
+            |rhs| factor.solve(rhs.as_ref()),
+        )
+        .unwrap();
+        assert_eq!(spatial.len(), 2);
+        let mut values = vec![];
+        for id in [10, 20] {
+            for (axis, kind) in [("y", ModeKind::Y), ("z", ModeKind::Z)] {
+                let row = planar
+                    .iter()
+                    .find(|r| r.id == id && r.axis == axis)
+                    .unwrap();
+                assert_eq!(row.length_m, 3.);
+                assert_eq!(row.bottom_m, 0.);
+                values.push(row.effective_m.unwrap() / row.length_m);
+                let col = spatial.iter().find(|r| r.id == id).unwrap();
+                assert_eq!(col.length_m, 3.);
+                assert_eq!(col.bottom_m, 0.);
+                let mode = col
+                    .modes
+                    .iter()
+                    .find(|m| m.kind == kind && m.effective_m.is_some())
+                    .unwrap();
+                values.push(mode.effective_m.unwrap() / col.length_m);
+            }
+        }
+        // Both columns are physically independent copies, even when their
+        // DOFs have different indices and one consists of many source FE.
+        for i in 0..4 {
+            assert!((values[i] / values[4 + i] - 1.).abs() < 1e-7);
+        }
+        values
+    }
+    #[test]
+    fn column_refinement_retains_internal_bending_for_many_real_spans() {
+        let many = col(
+            section(40., 60.),
+            (0..=64).map(|i| 3. * i as f64 / 64.).collect(),
+        );
+        let mut previous = vec![];
+        for target in [8, 16, 32, 48] {
+            let next = many.refinement_after(target, &previous);
+            assert_eq!(next.len(), 64);
+            assert!(next.iter().all(|&n| n >= 2));
+            assert!(next.iter().sum::<usize>() > previous.iter().sum::<usize>());
+            previous = next;
+        }
+        // Twelve completely fixed physical interfaces formerly left zero
+        // free coordinates in the first reference grid (one FE per span).
+        let column = col_with_theory(
+            section(40., 60.),
+            (0..=12).map(|i| 3. * i as f64 / 12.).collect(),
+            super::super::beam::Theory::EulerBernoulli,
+        );
+        let boundary = Boundary {
+            basis: Mat::zeros(6 * 13, 0),
+            environment: Mat::zeros(0, 0),
+        };
+        let mode = column.solve_for(&boundary, Some(0)).unwrap().remove(0);
+        let expected = 0.5 * 3. / 12.;
+        assert!((mode.effective_m.unwrap() / expected - 1.).abs() < 0.003);
+    }
+    #[test]
+    fn source_column_length_is_invariant_to_fe_subdivision_in_both_methods() {
+        for theory in super::super::beam::Theory::ALL {
+            let reference = column_length_values(1, theory, false);
+            if theory == super::super::beam::Theory::EulerBernoulli {
+                assert!(reference.iter().all(|mu| (mu - 0.69915566).abs() < 0.001));
+            }
+            for pair in reference.chunks_exact(2) {
+                assert!((pair[0] / pair[1] - 1.).abs() < 0.001);
+            }
+            for segments in [4, 40] {
+                let actual = column_length_values(segments, theory, false);
+                for (a, b) in actual.iter().zip(&reference) {
+                    assert!(
+                        (a / b - 1.).abs() < 0.002,
+                        "{theory:?}, {segments} FE: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn source_column_length_keeps_real_intermediate_restraints() {
+        for theory in super::super::beam::Theory::ALL {
+            let unbraced = column_length_values(1, theory, false);
+            let reference = column_length_values(4, theory, true);
+            let fine = column_length_values(40, theory, true);
+            for ((a, b), plain) in reference.iter().zip(&fine).zip(&unbraced) {
+                assert!((a / b - 1.).abs() < 0.002, "{theory:?}: {a} vs {b}");
+                assert!(*a < 0.75 * plain, "real brace must reduce whole-column L0");
+            }
+        }
+    }
     #[test]
     fn spatial_column_euler_four_restraint_cases() {
         let column = col(section(40., 60.), vec![0., 3.]);
@@ -270,6 +695,58 @@ mod tests {
     }
 
     #[test]
+    fn spatial_column_refinement_preserves_theory_and_original_subdivisions() {
+        use super::super::beam::Theory;
+        let length = 2.;
+        let cross_section = section(500., 700.);
+        let (ei, shear, _) = rigidities(&cross_section);
+        let free = [4, 5, 10, 11];
+        for theory in Theory::ALL {
+            for stations in [vec![0., length], vec![0., 0.8, length]] {
+                let column = col_with_theory(cross_section.clone(), stations, theory);
+                let size = column.old.nrows();
+                let boundary = Boundary {
+                    basis: if size == 12 {
+                        Mat::from_fn(size, free.len(), |i, j| if i == free[j] { 1. } else { 0. })
+                    } else {
+                        let active = [4, 5, 6, 7, 8, 9, 10, 11, 16, 17];
+                        Mat::from_fn(
+                            size,
+                            active.len(),
+                            |i, j| {
+                                if i == active[j] {
+                                    1.
+                                } else {
+                                    0.
+                                }
+                            },
+                        )
+                    },
+                    environment: Mat::zeros(
+                        if size == 12 { 4 } else { 10 },
+                        if size == 12 { 4 } else { 10 },
+                    ),
+                };
+                let modes = column.solve(&boundary).unwrap();
+                for (axis, kind) in [ModeKind::Y, ModeKind::Z].into_iter().enumerate() {
+                    let euler = std::f64::consts::PI.powi(2) * ei[axis] / length.powi(2);
+                    let expected = match theory {
+                        Theory::EulerBernoulli => euler,
+                        Theory::Timoshenko => euler / (1. + euler / shear),
+                    };
+                    let mode = modes.iter().find(|m| m.kind == kind).unwrap();
+                    assert!(
+                        (mode.critical_kn / expected - 1.).abs() < 0.003,
+                        "{theory:?} {kind:?}, subdivisions={}, actual={}, expected={expected}",
+                        size / 6 - 1,
+                        mode.critical_kn,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn spatial_column_resolves_repeated_uncoupled_bending_roots() {
         let column = col(section(50., 50.), vec![0., 3.]);
         let boundary = Boundary {
@@ -290,7 +767,10 @@ mod tests {
 
     // Assemble a vertical column and three oblique space-frame members in a
     // common global basis. Nodes 0, 3, 4 are fixed, nodes 1 and 2 are free.
-    fn skew_frame(column_section: &super::super::beam::Section) -> (Mat<f64>, Mat<f64>) {
+    fn skew_frame(
+        column_section: &super::super::beam::Section,
+        theory: super::super::beam::Theory,
+    ) -> (Mat<f64>, Mat<f64>) {
         let xyz = [
             [0., 0., 0.],
             [0., 0., 3000.],
@@ -312,7 +792,9 @@ mod tests {
         let mut environment = Mat::zeros(12, 12);
         let mut full = Mat::zeros(12, 12);
         for (number, ([a, b], section)) in members.into_iter().enumerate() {
-            let kernel = super::super::beam::Element::spatial(xyz[a], xyz[b], section).unwrap();
+            let kernel =
+                super::super::beam::Element::spatial_with_theory(xyz[a], xyz[b], section, theory)
+                    .unwrap();
             let transform = Mat::from_fn(12, 12, |i, j| {
                 let offset = active([a, b][i / 6]);
                 if let Some(offset) = offset.filter(|offset| (j >= *offset) && (j < *offset + 6)) {
@@ -334,64 +816,68 @@ mod tests {
 
     #[test]
     fn spatial_column_skew_frame_matches_direct_condensation_and_keeps_mixed_mode() {
-        let column = col(section(45., 45.), vec![0., 3.]);
-        let (full, environment) = skew_frame(&column.section);
-        let mut rows = vec![vec![]; 12];
-        for (i, &j) in [2, 0, 1, 5, 3, 4].iter().enumerate() {
-            rows[6 + i].push((j, if i < 3 { 1. } else { 3. }));
+        for theory in super::super::beam::Theory::ALL {
+            let column = col_with_theory(section(45., 45.), vec![0., 3.], theory);
+            let (full, environment) = skew_frame(&column.section, theory);
+            let mut rows = vec![vec![]; 12];
+            for (i, &j) in [2, 0, 1, 5, 3, 4].iter().enumerate() {
+                rows[6 + i].push((j, if i < 3 { 1. } else { 3. }));
+            }
+            let factor = full.llt(Side::Lower).unwrap();
+            let c = compliance(&rows, 12, &|rhs| factor.solve(rhs.as_ref())).unwrap();
+            let (boundary, note) =
+                boundary_stiffness(&rows, &[1.; 12], c, &column.old, Some(&full)).unwrap();
+            assert!(note.is_none());
+
+            let direct_end = Mat::from_fn(6, 6, |i, j| environment[(i, j)]);
+            let link = Mat::from_fn(6, 6, |i, j| environment[(i + 6, j)]);
+            let inner = Mat::from_fn(6, 6, |i, j| environment[(i + 6, j + 6)]);
+            let direct = direct_end
+                - link.transpose() * inner.llt(Side::Lower).unwrap().solve(link.as_ref());
+            let to_global = Mat::from_fn(6, 12, |i, j| {
+                rows[j]
+                    .iter()
+                    .find(|&&(d, _)| d == i)
+                    .map_or(0., |&(_, scale)| scale.recip())
+            });
+            let direct_basis = to_global.as_ref() * boundary.basis.as_ref();
+            let reference = direct_basis.transpose() * direct.as_ref() * direct_basis.as_ref();
+            assert!(
+                largest_entry(&(&reference - &boundary.environment))
+                    < 1e-8 * largest_entry(&reference)
+            );
+            let fallback = direct_environment(&rows, &boundary.basis, &column.old, &full).unwrap();
+            assert!(largest_entry(&(&reference - &fallback)) < 1e-8 * largest_entry(&reference));
+
+            let modes = column.solve(&boundary).unwrap();
+            let reference_modes = column
+                .solve(&Boundary {
+                    basis: boundary.basis,
+                    environment: reference,
+                })
+                .unwrap();
+            let first = &modes[0];
+            eprintln!(
+                "skew frame: {:?}, Ncr={:.6} kN, y={:.6}, z={:.6}, torsion={:.6}, sway={:.6}",
+                first.kind,
+                first.critical_kn,
+                first.bending_y_fraction,
+                first.bending_z_fraction,
+                first.torsion_fraction,
+                first.sway_fraction
+            );
+            assert!((first.critical_kn / reference_modes[0].critical_kn - 1.).abs() < 1e-8);
+            assert!(matches!(
+                first.kind,
+                ModeKind::CoupledBending | ModeKind::BendingTorsion
+            ));
+            assert!(
+                first.bending_y_fraction >= PARTICIPATION
+                    && first.bending_z_fraction >= PARTICIPATION
+            );
+            assert!(first.effective_m.is_none());
+            assert!(modes.iter().all(|m| m.effective_m.is_none()));
         }
-        let factor = full.llt(Side::Lower).unwrap();
-        let c = compliance(&rows, 12, &|rhs| factor.solve(rhs.as_ref())).unwrap();
-        let (boundary, note) =
-            boundary_stiffness(&rows, &[1.; 12], c, &column.old, Some(&full)).unwrap();
-        assert!(note.is_none());
-
-        let direct_end = Mat::from_fn(6, 6, |i, j| environment[(i, j)]);
-        let link = Mat::from_fn(6, 6, |i, j| environment[(i + 6, j)]);
-        let inner = Mat::from_fn(6, 6, |i, j| environment[(i + 6, j + 6)]);
-        let direct =
-            direct_end - link.transpose() * inner.llt(Side::Lower).unwrap().solve(link.as_ref());
-        let to_global = Mat::from_fn(6, 12, |i, j| {
-            rows[j]
-                .iter()
-                .find(|&&(d, _)| d == i)
-                .map_or(0., |&(_, scale)| scale.recip())
-        });
-        let direct_basis = to_global.as_ref() * boundary.basis.as_ref();
-        let reference = direct_basis.transpose() * direct.as_ref() * direct_basis.as_ref();
-        assert!(
-            largest_entry(&(&reference - &boundary.environment)) < 1e-8 * largest_entry(&reference)
-        );
-        let fallback = direct_environment(&rows, &boundary.basis, &column.old, &full).unwrap();
-        assert!(largest_entry(&(&reference - &fallback)) < 1e-8 * largest_entry(&reference));
-
-        let modes = column.solve(&boundary).unwrap();
-        let reference_modes = column
-            .solve(&Boundary {
-                basis: boundary.basis,
-                environment: reference,
-            })
-            .unwrap();
-        let first = &modes[0];
-        eprintln!(
-            "skew frame: {:?}, Ncr={:.6} kN, y={:.6}, z={:.6}, torsion={:.6}, sway={:.6}",
-            first.kind,
-            first.critical_kn,
-            first.bending_y_fraction,
-            first.bending_z_fraction,
-            first.torsion_fraction,
-            first.sway_fraction
-        );
-        assert!((first.critical_kn / reference_modes[0].critical_kn - 1.).abs() < 1e-8);
-        assert!(matches!(
-            first.kind,
-            ModeKind::CoupledBending | ModeKind::BendingTorsion
-        ));
-        assert!(
-            first.bending_y_fraction >= PARTICIPATION && first.bending_z_fraction >= PARTICIPATION
-        );
-        assert!(first.effective_m.is_none());
-        assert!(modes.iter().all(|m| m.effective_m.is_none()));
     }
 
     #[test]
@@ -668,26 +1154,20 @@ fn rigidities(section: &super::beam::Section) -> ([f64; 2], f64, f64) {
     )
 }
 
-// Geometric work of a compressive unit force. Integrate the slope of the
-// exact static Timoshenko interpolation, including its constant shear strain.
-fn geometric_parts(section: &super::beam::Section, length: f64) -> [[[f64; 12]; 12]; 3] {
-    let (ei, shear, polar_radius_sq) = rigidities(section);
+// Geometric work of a compressive unit force using the same transverse
+// interpolation as the elastic element.
+fn geometric_parts(kernel: &super::beam::Element) -> [[[f64; 12]; 12]; 3] {
+    let (_, _, polar_radius_sq) = rigidities(&kernel.section);
+    let length = kernel.length;
     let mut parts = [[[0.; 12]; 12]; 3];
     let gauss = (3_f64 / 5.).sqrt();
-    for (axis, ids, sign) in [(0, [2, 4, 8, 10], -1.), (1, [1, 5, 7, 11], 1.)] {
-        let flexibility = ei[axis] / (shear * length * length);
+    for (part, axis, ids) in [(0, 2, [2, 4, 8, 10]), (1, 1, [1, 5, 7, 11])] {
         for (xi, weight) in [(-gauss, 5. / 9.), (0., 8. / 9.), (gauss, 5. / 9.)] {
             let s = (1. + xi) / 2.;
-            let factor = 6. * (s * (1. - s) + 2. * flexibility) / (1. + 12. * flexibility);
-            let derivative = [
-                -factor / length,
-                sign * (1. - s - factor / 2.),
-                factor / length,
-                sign * (s - factor / 2.),
-            ];
+            let derivative = kernel.transverse_gradient(axis, s);
             for i in 0..4 {
                 for j in 0..4 {
-                    parts[axis][ids[i]][ids[j]] +=
+                    parts[part][ids[i]][ids[j]] +=
                         derivative[i] * derivative[j] * weight * length / 2.;
                 }
             }
@@ -733,16 +1213,34 @@ impl Column {
             .collect()
     }
 
+    fn refinement_after(&self, target: usize, previous: &[usize]) -> Vec<usize> {
+        let mut counts = self.subdivisions(target);
+        for (i, count) in counts.iter_mut().enumerate() {
+            // Every physical span needs internal bending functions, including
+            // when all original interface coordinates are fixed.
+            *count = (*count).max(2).max(previous.get(i).copied().unwrap_or(0));
+        }
+        if counts == previous {
+            for count in &mut counts {
+                *count *= 2;
+            }
+        }
+        counts
+    }
     fn solve(&self, boundary: &Boundary) -> Result<Vec<ColumnMode>, String> {
+        self.solve_for(boundary, None)
+    }
+    fn solve_for(
+        &self,
+        boundary: &Boundary,
+        plane: Option<usize>,
+    ) -> Result<Vec<ColumnMode>, String> {
         let mut previous: Option<Vec<ColumnMode>> = None;
         let mut last = vec![];
         for target in [8, 16, 32, 48] {
             super::super::progress::check_cancel()?;
-            let subdivisions = self.subdivisions(target);
-            if subdivisions == last {
-                continue;
-            }
-            let modes = self.solve_refinement(boundary, &subdivisions)?;
+            let subdivisions = self.refinement_after(target, &last);
+            let modes = self.solve_refinement(boundary, &subdivisions, plane)?;
             let axes = |modes: &[ColumnMode]| {
                 [0, 1, 2].map(|axis| {
                     modes
@@ -782,6 +1280,7 @@ impl Column {
         &self,
         boundary: &Boundary,
         subdivisions: &[usize],
+        plane: Option<usize>,
     ) -> Result<Vec<ColumnMode>, String> {
         let length = *self.stations.last().unwrap();
         let nodes = subdivisions.iter().sum::<usize>() + 1;
@@ -793,9 +1292,13 @@ impl Column {
         let units = |i: usize| if i % 6 < 3 { 1. } else { length };
         for (&count, stations) in subdivisions.iter().zip(self.stations.windows(2)) {
             let h = (stations[1] - stations[0]) / count as f64;
-            let kernel =
-                super::beam::Element::new([0., 0.], [h * 1000., 0.], self.section.clone())?;
-            let parts = geometric_parts(&self.section, h);
+            let kernel = super::beam::Element::new_with_theory(
+                [0., 0.],
+                [h * 1000., 0.],
+                self.section.clone(),
+                self.theory,
+            )?;
+            let parts = geometric_parts(&kernel);
             for _ in 0..count {
                 for i in 0..12 {
                     for j in 0..12 {
@@ -845,7 +1348,12 @@ impl Column {
             .llt(Side::Lower)
             .map_err(|_| "Уточнённая модель колонны имеет механизм")?;
         let l = factor.L();
-        let parts = geometric.map(|g| {
+        let parts = std::array::from_fn::<_, 3, _>(|axis| {
+            let g = if plane.is_none_or(|selected| selected == axis) {
+                &geometric[axis]
+            } else {
+                return Mat::zeros(reduced, reduced);
+            };
             let mut reduced = scaled_transform.transpose() * g.as_ref() * scaled_transform.as_ref();
             l.solve_lower_triangular_in_place(reduced.as_mut());
             l.solve_lower_triangular_in_place(reduced.as_mut().transpose_mut());

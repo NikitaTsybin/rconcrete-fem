@@ -253,11 +253,32 @@ impl App {
         *self.support_distance_cache.borrow_mut() = Some(data.clone());
         Some(data)
     }
+    pub(super) fn reaction_node_value(
+        &self,
+        case: &crate::plan_trace::fem::CaseResult,
+        node: usize,
+    ) -> f64 {
+        if let Some(shell) = &case.shell {
+            if shell
+                .restraint_groups
+                .values()
+                .any(|nodes| nodes.binary_search(&node).is_ok())
+            {
+                if let Some(value) = shell.restrained_reactions_kn.get(node) {
+                    return -value[2];
+                }
+            }
+        }
+        case.reaction_kn.get(node).copied().unwrap_or(0.)
+    }
     pub(super) fn result_node_value(
         &self,
         case: &crate::plan_trace::fem::CaseResult,
         node: usize,
     ) -> f64 {
+        if self.result_field == 6 {
+            return self.reaction_node_value(case, node);
+        }
         if self.result_field == 15 {
             self.support_distance_data()
                 .map_or(0., |data| data.distances[node])
@@ -278,6 +299,12 @@ impl App {
         case: &crate::plan_trace::fem::CaseResult,
         element: usize,
     ) -> f64 {
+        if self.result_field == 7 && self.load_result_direction.index() < 2 {
+            return case
+                .loads_xy_kn_m2
+                .get(element)
+                .map_or(0., |v| v[self.load_result_direction.index()]);
+        }
         if self.result_field == 34 {
             return case
                 .foundation_pressure_kn_m2

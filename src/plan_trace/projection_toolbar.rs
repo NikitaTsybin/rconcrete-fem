@@ -97,7 +97,7 @@ impl App {
                                 let selected = same_angle(self.spatial.yaw, preset.yaw)
                                     && same_angle(self.spatial.pitch, preset.pitch);
                                 let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(28., 28.),
+                                    egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE),
                                     egui::Sense::click(),
                                 );
                                 let visual = ui.style().interact_selectable(&response, selected);

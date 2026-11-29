@@ -19,6 +19,29 @@ pub struct Stamp {
     pub case_id: Option<u16>,
     pub direction_code: Option<u16>,
 }
+impl Stamp {
+    /// Preserve source intensity, taking its global sign from the verified FE
+    /// attachment. In particular a positive wind pressure can act along -X/-Y.
+    pub fn global_value(&self) -> f64 {
+        self.physical_resultant
+            .filter(|v| v.is_finite() && v.abs() > 1e-12)
+            .map_or(self.value, |v| self.value.abs().copysign(v))
+    }
+}
+/// Source direction cosines contain round-off after rotations, including the
+/// negative cardinal axes. Oblique vectors still require a separate converter.
+pub fn cardinal_direction(direction: [f64; 3]) -> bool {
+    (0..3).any(|axis| {
+        direction.iter().enumerate().all(|(i, v)| {
+            v.is_finite()
+                && if i == axis {
+                    (v.abs() - 1.).abs() <= 1e-8
+                } else {
+                    v.abs() <= 1e-8
+                }
+        })
+    })
+}
 #[derive(Debug, serde::Serialize)]
 pub struct Report {
     pub stamps: Vec<Stamp>,
@@ -148,7 +171,7 @@ pub fn read(bytes: &[u8]) -> Result<Report> {
     for s in &mut stamps {
         // Even unsupported directions occupy a source-sequence slot. Do not
         // discard them while decoding, or later attachment IDs would shift.
-        if s.source_direction != [0., 0., 1.] {
+        if !cardinal_direction(s.source_direction) {
             notes.push(format!(
                 "Штамп {} (запись {}): направление {:?} не поддержано; порядковый номер сохранён",
                 s.id, s.source_group, s.source_direction
@@ -200,20 +223,20 @@ pub fn read(bytes: &[u8]) -> Result<Report> {
                 .sum()
         };
         let expected = measure * s.value;
-        if attached.len() == 1 && attached[0].2 == 153 && flat && measure > 0. {
+        if attached.len() == 1 && matches!(attached[0].2, 151..=153) && flat && measure > 0. {
             s.physical_resultant = Some(attached[0].4);
             s.attachment_case_id = Some(attached[0].1);
-            s.attachment_direction_code = Some(153);
+            s.attachment_direction_code = Some(attached[0].2);
         }
         if attached.len() == 1
-            && attached[0].2 == 153
+            && matches!(attached[0].2, 151..=153)
             && flat
             && measure > 0.
             && s.value == s.end_value
-            && (attached[0].4 - expected).abs() <= expected.abs().max(1.) * 1e-5
+            && (attached[0].4.abs() - expected.abs()).abs() <= expected.abs().max(1.) * 1e-5
         {
             s.case_id = Some(attached[0].1);
-            s.direction_code = Some(153);
+            s.direction_code = Some(attached[0].2);
         } else {
             different_resultants += 1;
         }
@@ -236,4 +259,50 @@ fn ring_contains(p: [f64; 3], ring: &[[f64; 3]]) -> bool {
         }
     }
     inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signed_cardinal_directions_accept_rotation_roundoff_but_not_oblique_vectors() {
+        for axis in 0..3 {
+            for sign in [-1., 1.] {
+                let mut v = [1e-16; 3];
+                v[axis] = sign;
+                assert!(cardinal_direction(v));
+            }
+        }
+        for v in [[0.; 3], [1., 1., 0.], [f64::NAN, 0., 1.], [0., 0., 0.5]] {
+            assert!(!cardinal_direction(v));
+        }
+    }
+    #[test]
+    fn verified_global_resultant_supplies_wind_sign_without_scaling_pressure() {
+        let mut s = Stamp {
+            id: 1,
+            kind: 2,
+            raw_kind: 770,
+            source_group: 1,
+            source_direction: [-1., 0., 0.],
+            end_value: 2.,
+            physical_resultant: Some(-17.),
+            attachment_case_id: Some(19),
+            attachment_direction_code: Some(151),
+            name: String::new(),
+            points: vec![],
+            contours: vec![],
+            value: 2.,
+            case_id: Some(19),
+            direction_code: Some(151),
+        };
+        assert_eq!(s.global_value(), -2.);
+        s.physical_resultant = Some(7.);
+        assert_eq!(s.global_value(), 2.);
+        s.physical_resultant = Some(0.);
+        assert_eq!(s.global_value(), 2.);
+        s.physical_resultant = None;
+        s.value = -2.;
+        assert_eq!(s.global_value(), -2.);
+    }
 }

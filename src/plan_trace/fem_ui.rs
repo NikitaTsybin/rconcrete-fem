@@ -51,13 +51,13 @@ impl Default for NonlinearOptions {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum AnalysisLoadSource {
+pub(super) enum AnalysisLoadSource {
     LoadCase(u64),
     Combination(u64),
 }
 
 impl AnalysisLoadSource {
-    fn resolve(
+    pub(super) fn resolve(
         self,
         cases: &[LoadCase],
         combinations: &[Combination],
@@ -86,7 +86,7 @@ impl AnalysisLoadSource {
     }
 }
 
-fn analysis_load_controls(
+pub(super) fn analysis_load_controls(
     ui: &mut egui::Ui,
     id: &'static str,
     source: &mut AnalysisLoadSource,
@@ -345,6 +345,14 @@ pub(super) struct Input {
     element_type: crate::plan_trace::fem::ElementType,
     support_height: crate::plan_trace::fem::shell::Settings,
 }
+impl Input {
+    // The optional length postprocessing request does not alter static results.
+    pub(super) fn same_static_input(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.effective_lengths = self.effective_lengths;
+        *self == other
+    }
+}
 fn length_method_label(method: crate::plan_trace::fem::shell::LengthMethod) -> &'static str {
     use crate::plan_trace::fem::shell::LengthMethod;
     match method {
@@ -383,7 +391,7 @@ pub(super) fn solve_snapshot(
         key.element_type,
         &key.support_height,
         key.modal_weights.as_deref(),
-        true,
+        key.effective_lengths,
         key.nonlinear.as_ref(),
         key.buckling.as_ref(),
     )
@@ -454,10 +462,20 @@ impl App {
             26..=29 => "см²/м".into(),
             30..=31 => "мм".into(),
             32 => "—".into(),
+            9 if self.load_result_moment => format!("{}·м", self.load_units.label()),
             18..=20 => format!("{}·м", self.load_units.label()),
             7 => format!("{}/м²", self.load_units.label()),
             _ => self.load_units.label().into(),
         };
+        if matches!(i, 7..=9) {
+            let axis = ["X", "Y", "Z"][self.load_result_direction.index().min(2)];
+            let title = if i == 9 && self.load_result_moment {
+                format!("Сосредоточенные моменты M{}", axis.to_lowercase())
+            } else {
+                format!("{} · {axis}", FIELD_NAMES[i])
+            };
+            return format!("{title}, {unit}");
+        }
         if i == 6 && self.sum_reactions {
             format!("Суммарные реакции Rz по опорам, {unit}")
         } else if i == DISPLACEMENT_NORM_FIELD && self.displacement_axes != 0 {
@@ -482,6 +500,16 @@ impl App {
                     .flatten()
                     .copied()
                     .filter(|&n| self.spatial.enabled || self.mesh_node_on_floor(n))
+                    .chain(
+                        self.result_metadata()
+                            .and_then(|r| r.shell.as_ref())
+                            .into_iter()
+                            .flat_map(|s| s.restraint_groups.values().flatten().copied())
+                            .filter(|&n| {
+                                n < m.nodes.len()
+                                    && (self.spatial.enabled || self.mesh_node_on_floor(n))
+                            }),
+                    )
                     .collect()
             })
             .unwrap_or_default()
@@ -506,7 +534,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| self.area_load_visible(*i))
-                .map(|(_, v)| *v * factor)
+                .map(|(i, _)| {
+                    self.result_element_value(self.selected_result().unwrap(), i) * factor
+                })
                 .filter(|value| value.is_finite() && seen.insert(value.to_bits()))
                 .collect()
         } else {
@@ -656,7 +686,9 @@ impl App {
             for &i in &support_nodes {
                 let p = self.camera.screen(mesh.nodes[i].xy, rect);
                 if rect.contains(p) {
-                    if let Some(color) = scale.color(case.reaction_kn[i] * factor, auto) {
+                    if let Some(color) =
+                        scale.color(self.reaction_node_value(case, i) * factor, auto)
+                    {
                         painter.circle_filled(p, self.point_size * 0.5, color);
                     }
                 }
@@ -782,7 +814,7 @@ impl App {
             let n = &mesh.nodes[i];
             return Some(format_value(
                 format!("Узел {} · X {:.1} · Y {:.1} мм", n.id, n.xy[0], n.xy[1]),
-                case.reaction_kn[i] * self.result_display_factor(),
+                self.reaction_node_value(case, i) * self.result_display_factor(),
             ));
         }
         let geometry = self.result_geometry()?;
@@ -869,6 +901,7 @@ impl App {
             .cloned()
             .map(|mut c| {
                 c.placement.movement_locked = false;
+                c.placement.floor_group = None;
                 if let Some(load) = &mut c.load {
                     load.name.clear();
                 }
@@ -885,7 +918,7 @@ impl App {
     }
     pub(super) fn analysis_key(&self) -> Input {
         Input {
-            effective_lengths: false,
+            effective_lengths: self.calculate_effective_lengths,
             modal_weights: None,
             nonlinear: self.nonlinear_request().ok().flatten(),
             buckling: self.buckling_request().ok().flatten(),
@@ -1220,15 +1253,46 @@ impl App {
             .id_salt("load_result_fields")
             .default_open(false)
             .show(ui, |ui| {
+                let old = (self.load_result_direction, self.load_result_moment);
+                ui.horizontal(|ui| {
+                    ui.label("Направление");
+                    for (label, direction) in [
+                        ("X", crate::plan_trace::loads::Direction::X),
+                        ("Y", crate::plan_trace::loads::Direction::Y),
+                        ("Z", crate::plan_trace::loads::Direction::Z),
+                    ] {
+                        ui.selectable_value(&mut self.load_result_direction, direction, label);
+                    }
+                });
                 ui.horizontal_wrapped(|ui| {
                     self.result_button(ui, "qa", 7, None);
                     if self.has_linear_load_results() {
                         self.result_button(ui, "ql", 8, None);
                     }
                     if self.contours.iter().any(|c| c.kind == Kind::LoadPoint) {
-                        self.result_button(ui, "qp", 9, None);
+                        for (label, moment) in [("P", false), ("M", true)] {
+                            let selected = self.result_field == 9
+                                && self.load_result_moment == moment
+                                && self.show_results;
+                            if ui
+                                .add(egui::Button::new(label).selected(selected))
+                                .on_hover_text(if moment {
+                                    "Сосредоточенные моменты вокруг выбранной оси"
+                                } else {
+                                    "Сосредоточенные силы по выбранному направлению"
+                                })
+                                .clicked()
+                            {
+                                self.load_result_moment = moment;
+                                self.set_result_view(ui.ctx(), 9, !selected);
+                            }
+                        }
                     }
                 });
+                if old != (self.load_result_direction, self.load_result_moment) {
+                    self.load_scale_key = None;
+                    self.spatial.visibility_reset();
+                }
             });
         if calculated {
             self.buckling_results(ui);
@@ -1245,7 +1309,7 @@ impl App {
             self.punching_results_controls(ui);
         }
         if matches!(self.result_field, 7..=9) {
-            ui.small("Только выбранный тип нагрузки. Линейные — интенсивность на линии, сосредоточенные — сила в точке.");
+            ui.small("Показаны выбранный тип нагрузки и компонент X/Y/Z. P — сосредоточенная сила, M — момент вокруг выбранной оси.");
         }
         if self.result_field == 6 {
             ui.small("Rz: положительное направление вниз.");
@@ -1857,7 +1921,7 @@ impl App {
     pub(super) fn analysis_controls(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Расчёт МКЭ").default_open(false).show(ui,|ui|{
             let compatible=self.element_type!=crate::plan_trace::fem::ElementType::MindlinCr || (!self.nonlinear_options.enabled && !self.buckling_options.enabled && !self.building.enabled && !self.support_height.enabled && self.support_height.beams.is_empty() && self.support_height.columns.is_empty() && self.fe_mesh.as_ref().is_none_or(|m|m.quads.is_empty()));
-            if !compatible {ui.colored_label(Color32::from_rgb(200,130,240),"P2/CR требует плоскую треугольную сетку. Для пространственной схемы, четырёхугольников или общей устойчивости выберите DKT / MITC3–4.");}
+            if !compatible {ui.colored_label(Color32::from_rgb(200,130,240),"P2/CR требует плоскую треугольную сетку. Для пространственной схемы, четырёхугольников или общей устойчивости выберите DK или MIT.");}
             let ready=!self.mesh_partial&&compatible&&self.fe_mesh.is_some()&&self.mesh_job.is_none()&&self.analysis_job.is_none()&&model::same_mesh_input(&self.mesh_input,&self.contours)&&self.mesh_built_size==self.mesh_size;
             if self.mesh_partial {ui.colored_label(Color32::LIGHT_BLUE,"Построена сетка выделенного фрагмента. Для расчёта всей схемы снимите выделение и повторите триангуляцию.");}
             if self.fe_mesh.is_none() {
@@ -1889,7 +1953,7 @@ impl App {
             return Ok(None);
         }
         if self.element_type == crate::plan_trace::fem::ElementType::MindlinCr {
-            return Err("Для геометрической нелинейности выберите DKT / MITC3–4".into());
+            return Err("Для геометрической нелинейности выберите DK или MIT".into());
         }
         let id = if self.nonlinear_options.combination == 0 {
             self.active_combination
@@ -1927,7 +1991,7 @@ impl App {
             return Ok(None);
         }
         if self.element_type == crate::plan_trace::fem::ElementType::MindlinCr {
-            return Err("Для расчёта общей устойчивости выберите DKT / MITC3–4".into());
+            return Err("Для расчёта общей устойчивости выберите DK или MIT".into());
         }
         if !(1..=30).contains(&options.forms)
             || !options.max_factor.is_finite()
@@ -1985,15 +2049,16 @@ impl App {
             .id_salt("calculation_settings")
             .default_open(false)
             .show(ui, |ui| {
-            ui.add_enabled_ui(!self.input_locked, |ui| {
+            ui.add_enabled_ui(!self.input_locked && self.mesh_job.is_none(), |ui| {
             let old=self.element_type;
+            let old_beam_theory = self.support_height.beam_theory;
             let allow_p2cr = !self.nonlinear_options.enabled && !self.buckling_options.enabled && !self.building.enabled && !self.support_height.enabled && self.support_height.beams.is_empty() && self.support_height.columns.is_empty()
                 && self.fe_mesh.as_ref().is_none_or(|m| m.quads.is_empty());
             if !allow_p2cr && self.element_type == crate::plan_trace::fem::ElementType::MindlinCr {
-                self.element_type = crate::plan_trace::fem::ElementType::Dkt;
+                self.element_type = crate::plan_trace::fem::ElementType::Mindlin;
             }
             ui.horizontal(|ui| {
-                ui.label("Тип КЭ").on_hover_text("Выбор конечного элемента для расчёта плит.");
+                ui.label("Оболочки").on_hover_text("Формулировка конечных элементов плит и стен.");
                 egui::ComboBox::from_id_salt("plate_element_type")
                     .selected_text(self.element_type.label())
                     .show_ui(ui, |ui| {
@@ -2001,9 +2066,35 @@ impl App {
                             if t == crate::plan_trace::fem::ElementType::MindlinCr && !allow_p2cr { continue; }
                             ui.selectable_value(&mut self.element_type, t, t.label());
                         }
-                    }).response.on_hover_text("Выбирает формулировку конечного элемента для плит. После смены нужно заново выполнить расчёт.");
+                    }).response.on_hover_text("DK использует DKT и DKQ без деформаций поперечного сдвига. MIT использует MITC3 и MITC4 со сдвигом. После смены повторите расчёт.");
             });
-            if old!=self.element_type{self.analysis=None;self.analysis_input=None;self.analysis_job=None;self.combination_cache=None;self.status="Тип КЭ изменён. Выполните расчёт.".into();}
+            ui.horizontal(|ui| {
+                ui.label("Стержни").on_hover_text("Формулировка конечных элементов балок и колонн.");
+                use crate::plan_trace::fem::beam::Theory;
+                let label = |theory| match theory {
+                    Theory::EulerBernoulli => "Без сдвига",
+                    Theory::Timoshenko => "С учётом сдвига",
+                };
+                let hint = |theory| match theory {
+                    Theory::EulerBernoulli => "Теория Эйлера — Бернулли: деформации поперечного сдвига исключены, сечение остаётся перпендикулярным изогнутой оси стержня. Подходит прежде всего для тонких длинных стержней. Осевые деформации и кручение учитываются.",
+                    Theory::Timoshenko => "Теория Тимошенко: учитываются изгиб и деформации поперечного сдвига, поворот сечения независим от наклона изогнутой оси. Сдвиг может быть существенным для коротких и высоких балок. Осевые деформации и кручение учитываются.",
+                };
+                egui::ComboBox::from_id_salt("beam_element_theory")
+                    .selected_text(label(self.support_height.beam_theory))
+                    .show_ui(ui, |ui| {
+                        for theory in Theory::ALL {
+                            ui.selectable_value(&mut self.support_height.beam_theory, theory, label(theory))
+                                .on_hover_text(hint(theory));
+                        }
+                    })
+                    .response.on_hover_text(format!("{}\n\nВыбор действует на балки и колонны в статике, геометрически нелинейном расчёте, колебаниях, устойчивости и расчётных длинах. После изменения повторите расчёт.", hint(self.support_height.beam_theory)));
+            });
+            if old != self.element_type || old_beam_theory != self.support_height.beam_theory {
+                if self.analysis_input.is_some() {
+                    self.poll_analysis();
+                }
+                self.status = "Тип КЭ изменён. Выполните расчёт.".into();
+            }
             });
             if ui.add_enabled(!self.input_locked,egui::Checkbox::new(&mut self.support_height.rigid_columns,"Генерировать АЖТ колонн")).on_hover_text("При построении сетки связывает узлы плиты в габаритах колонны с её ведущим узлом.").changed(){self.clear_mesh();}
             self.reinforcement_method_controls(ui);
@@ -2362,6 +2453,60 @@ mod tests {
     }
 
     #[test]
+    fn nonlinear_standalone_beam_accepts_a_vertical_point_load() {
+        let mut app = App::default();
+        app.building.enabled = true;
+        app.begin(Kind::Beam);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([3000., 0.], false);
+        app.finish();
+        let beam = app.contours.last_mut().unwrap();
+        let beam_id = beam.id;
+        beam.mesh_size_mm = 700.;
+        app.begin(Kind::PointRestraint);
+        app.sketch_click([0., 0.], false);
+        assert_eq!(app.contours.last().unwrap().kind, Kind::PointRestraint);
+        app.contours.last_mut().unwrap().restraint_mask = 63;
+        app.begin(Kind::LoadPoint);
+        app.sketch_click([2300., 0.], false);
+        app.sync_stiffness_sources();
+        app.mesh_built_size = 1000.;
+        let mut layout = app.building_layout();
+        let sources = crate::plan_trace::columns::meshing_sources(
+            &app.contours,
+            &app.support_height,
+            &mut layout,
+        );
+        let mesh = crate::plan_trace::building_mesh::generate(
+            &sources,
+            app.mesh_built_size,
+            layout.unwrap(),
+            app.mesh_options,
+        )
+        .unwrap();
+        assert!(mesh.elements.is_empty());
+        assert!(mesh.nodes.iter().any(|n| n.xy == [2300., 0.]));
+        assert!(mesh.building.as_ref().unwrap().beams.iter().all(|b| {
+            b.id == beam_id
+                && (mesh.nodes[b.nodes[1]].xy[0] - mesh.nodes[b.nodes[0]].xy[0]).abs()
+                    <= 700. + 1e-8
+        }));
+        app.nonlinear_options.enabled = true;
+        app.nonlinear_options.combination = app.combinations[0].id;
+        let key = app.analysis_key();
+        assert!(key.nonlinear.is_some());
+        let result = solve_snapshot(&mesh, &key, &app.load_cases).unwrap();
+        assert!(result.nonlinear.is_some());
+        assert!(result.cases[0]
+            .shell
+            .as_ref()
+            .unwrap()
+            .translations_mm
+            .iter()
+            .any(|p| p[2].abs() > 1e-6));
+    }
+
+    #[test]
     fn spatial_plate_accepts_forces_and_moments_on_global_axes() {
         use crate::plan_trace::loads::{Direction, ForceUnits, Magnitude};
         let mut app = App::default();
@@ -2487,6 +2632,155 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MINI_FEM_LENGTH_PROJECT pointing to a local slab project"]
+    fn local_project_source_column_effective_length_refinement() {
+        use crate::plan_trace::fem::{beam::Theory, shell::LengthMethod};
+        let path = std::env::var_os("MINI_FEM_LENGTH_PROJECT").expect("project path");
+        let mut app = App::default();
+        app.load_project_path(path.into()).unwrap();
+        app.calculate_effective_lengths = true;
+        let mut reference =
+            BTreeMap::<(usize, usize, u64), Vec<(String, Option<f64>, Option<f64>)>>::new();
+        for segments in [1, 4, 30] {
+            for c in app.contours.iter_mut().filter(|c| c.kind == Kind::Column) {
+                c.placement.column_subdivide = true;
+                c.mesh_size_mm = 3000. / segments as f64;
+            }
+            app.input_locked = false;
+            app.fe_mesh = None;
+            let ctx = egui::Context::default();
+            app.start_mesh(&ctx);
+            while app.mesh_job.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                app.poll_mesh();
+            }
+            let mesh = app
+                .fe_mesh
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", app.status));
+            for (theory_index, theory) in Theory::ALL.into_iter().enumerate() {
+                for (method_index, method) in [LengthMethod::Plane, LengthMethod::Spatial]
+                    .into_iter()
+                    .enumerate()
+                {
+                    app.support_height.beam_theory = theory;
+                    app.support_height.length_method = method;
+                    let key = app.analysis_key();
+                    let result = solve_snapshot(mesh, &key, &app.load_cases).unwrap();
+                    let rows = result.lengths.as_ref().unwrap().as_ref().unwrap();
+                    for column in app
+                        .contours
+                        .iter()
+                        .filter(|c| c.kind == Kind::Column && c.calculate_effective_length)
+                    {
+                        let chosen = rows
+                            .iter()
+                            .filter(|r| r.id == column.id)
+                            .collect::<Vec<_>>();
+                        for row in &chosen {
+                            let mu = row.effective_m.map(|v| v / row.length_m);
+                            let count = result
+                                .cases
+                                .first()
+                                .and_then(|c| c.shell.as_ref())
+                                .map_or(0, |r| {
+                                    r.beam_forces.iter().filter(|b| b.id == column.id).count()
+                                });
+                            println!("LENGTH {theory:?} {method:?} source={} axis={} requested={segments} actual_FE={count} L={} L0={:?} mu={mu:?} Ncr={:?} note={:?}",column.id,row.axis,row.length_m,row.effective_m,row.critical_kn,row.diagnostic);
+                            assert!((row.length_m - 3.).abs() < 1e-8);
+                        }
+                        assert!(
+                            chosen.iter().any(|r| r.critical_kn.is_some()),
+                            "no stability result for column{}: inspect dump",
+                            column.id
+                        );
+                        if method == LengthMethod::Plane {
+                            assert_eq!(chosen.len(), 2);
+                            for axis in ["y", "z"] {
+                                assert_eq!(
+                                    chosen
+                                        .iter()
+                                        .filter(|r| r.axis == axis && r.effective_m.is_some())
+                                        .count(),
+                                    1
+                                );
+                            }
+                        }
+                        let values = chosen
+                            .iter()
+                            .map(|r| (r.axis.clone(), r.critical_kn, r.effective_m))
+                            .collect::<Vec<_>>();
+                        let key = (theory_index, method_index, column.id);
+                        if segments == 1 {
+                            reference.insert(key, values);
+                        } else {
+                            let expected = &reference[&key];
+                            assert_eq!(values.len(), expected.len());
+                            for (actual, expected) in values.iter().zip(expected) {
+                                assert_eq!(
+                                    actual.0, expected.0,
+                                    "mode classification/order must survive source FE refinement"
+                                );
+                                for (a, b) in [(actual.1, expected.1), (actual.2, expected.2)] {
+                                    match (a,b) {
+                                        (Some(a),Some(b))=>assert!((a/b-1.).abs()<0.003,"{theory:?} {method:?} column{} mode{}, {segments}FE: {a} vs {b}",column.id,actual.0),
+                                        (None,None)=>{},
+                                        _=>panic!("changed availability of pure/mixed L0"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn effective_length_switch_controls_snapshot_and_preserves_static_results() {
+        let request: serde_json::Value =
+            serde_json::from_str(include_str!("../../fem_web/building_solver_fixture.json"))
+                .unwrap();
+        let mesh: crate::plan_trace::meshing::Mesh =
+            serde_json::from_value(request["mesh"].clone()).unwrap();
+        let mut key: Input = serde_json::from_value(request["first"].clone()).unwrap();
+        key.support_height.automatic_building_bottom = true;
+        key.support_height.automatic_building_top = true;
+        key.contours
+            .iter_mut()
+            .find(|c| c.kind == Kind::Support)
+            .unwrap()
+            .calculate_effective_length = true;
+        let cases = serde_json::from_value::<Vec<crate::plan_trace::loads::LoadCase>>(
+            request["cases"].clone(),
+        )
+        .unwrap();
+        key.effective_lengths = false;
+        let off = solve_snapshot(&mesh, &key, &cases).unwrap();
+        assert!(off.lengths.is_none());
+        key.effective_lengths = true;
+        let on = solve_snapshot(&mesh, &key, &cases).unwrap();
+        assert!(!on.lengths.as_ref().unwrap().as_ref().unwrap().is_empty());
+        for (off, on) in off.cases.iter().zip(&on.cases) {
+            assert_eq!(off.applied_kn, on.applied_kn);
+            assert_eq!(
+                off.shell.as_ref().unwrap().translations_mm,
+                on.shell.as_ref().unwrap().translations_mm
+            );
+        }
+        let mut app = App::default();
+        app.fe_mesh = Some(mesh);
+        let before = app.analysis_key();
+        app.analysis_input = Some(before.clone());
+        app.analysis = Some(off);
+        app.calculate_effective_lengths = true;
+        let after = app.analysis_key();
+        assert!(!before.effective_lengths && after.effective_lengths);
+        assert!(before != after);
+        assert!(before.same_static_input(&after));
+        app.poll_analysis();
+        assert!(app.analysis.is_some());
+    }
+    #[test]
     fn load_names_are_persistent_metadata_not_calculation_input() {
         let mut app = App::default();
         app.begin(Kind::LoadPoint);
@@ -2582,6 +2876,7 @@ mod tests {
                 rotations_rad: vec![[0.; 3]; 0],
                 moments: vec![[1., 2., 3.], [7., 8., 9.]],
                 shears: vec![[4., 5.], [10., 11.]],
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2: vec![10., 30.],
                 foundation_pressure_kn_m2: vec![0., f64::NAN],
                 reaction_kn: vec![-6., 0., 0., 0.],
@@ -2768,6 +3063,7 @@ mod punching_input_tests {
     fn calculation_input_retains_punching_and_excludes_plain_auxiliary() {
         let mut app = App::default();
         let plain = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

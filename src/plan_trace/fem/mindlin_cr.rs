@@ -144,7 +144,7 @@ fn loads(
     all: &[Contour],
     case: u64,
     g: f64,
-    step: f64,
+    _step: f64,
     ndof: usize,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let mut f = vec![0.; ndof];
@@ -218,22 +218,14 @@ fn loads(
                     },
                 );
                 for [a, b] in segments {
-                    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-                    let n = (len / step).ceil().max(1.) as usize;
-                    if n > 1_000_000 {
-                        return Err("Слишком много точек нагрузки".into());
-                    }
-                    for j in 0..n {
-                        let t = (j as f64 + 0.5) / n as f64;
-                        let _ = point_optional(
-                            cells,
-                            dofs,
-                            index,
-                            [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])],
-                            value * len / n as f64,
-                            &mut f,
-                        );
-                    }
+                    let polygons = index
+                        .query(super::line_quadrature::bounds(a, b), cells.len())
+                        .into_iter()
+                        .map(|i| cells[i].triangle.xy);
+                    super::line_quadrature::integrate(a, b, polygons, |p, ds| {
+                        let _ = point_optional(cells, dofs, index, p, value * ds, &mut f);
+                        Ok(())
+                    })?;
                 }
             }
             _ => {}
@@ -578,6 +570,7 @@ pub(super) fn solve(
                 w_mm: q[..nv].iter().map(|v| v * 1000.).collect(),
                 moments,
                 shears,
+                loads_xy_kn_m2: vec![],
                 loads_kn_m2,
                 foundation_pressure_kn_m2: foundation::pressures(&springs, &q, mesh.elements.len()),
                 balance_kn: applied_kn + reaction_kn.iter().sum::<f64>(),
@@ -685,6 +678,7 @@ mod tests {
         let dofs = [std::array::from_fn(|i| i)];
         let index = Index::new(&cells, 1.);
         let c = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,
@@ -727,6 +721,7 @@ mod tests {
         assert!(f[3..6].iter().all(|v| (*v - 2. / 3.).abs() < 1e-12));
         assert!((f.iter().sum::<f64>() - 2.).abs() < 1e-12);
         let mut point = Contour {
+            auxiliary_style: None,
             name: String::new(),
             placement: Default::default(),
             mesh_size_mm: 0.,

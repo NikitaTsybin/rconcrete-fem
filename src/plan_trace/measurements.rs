@@ -186,7 +186,7 @@ impl App {
         let r = ui
             .add(
                 egui::Button::new("")
-                    .min_size(egui::vec2(28., 25.))
+                    .min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE))
                     .selected(self.measurements.open),
             )
             .on_hover_text("Измерения: две точки и положение размерной линии");

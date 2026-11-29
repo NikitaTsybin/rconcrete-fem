@@ -190,7 +190,7 @@ impl App {
                         header.body(|ui| ui.add_enabled_ui(!self.input_locked, |ui| {
                             let mut color = self.stiffnesses.material_colors.get(&id).copied()
                                 .unwrap_or_else(|| drawing_flags::material_color_default(id));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().interact_size.x = 20.;
                                 ui.spacing_mut().item_spacing.x = 4.;
                                 if ui.color_edit_button_srgb(&mut color).on_hover_text("Цвет материала").changed() {
@@ -201,13 +201,15 @@ impl App {
                                     (false, true) => 100.,
                                     (false, false) => 145.,
                                 };
-                                let name_width = (ui.available_width() - fields_width).max(30.);
-                                ui.add(egui::TextEdit::singleline(&mut material.name).desired_width(name_width))
+                                let margin = egui::vec2(2.,2.);
+                                let name_width = (ui.available_width() - fields_width - margin.x * 2.).clamp(30.,160.);
+                                ui.add(egui::TextEdit::singleline(&mut material.name).margin(margin).desired_width(name_width))
                                     .on_hover_text("Имя материала");
                                 if let Some(concrete) = &mut material.concrete {
                                     let classes = &crate::plan_trace::reinforcement::CONCRETE;
                                     egui::ComboBox::from_id_salt(("material_concrete_class", id))
                                         .width(38.)
+                                        .truncate()
                                         .selected_text(classes[concrete.class.min(classes.len() - 1)].0)
                                         .show_ui(ui, |ui| {
                                             for (index, class) in classes.iter().enumerate() {
@@ -225,7 +227,7 @@ impl App {
                                 }
                             });
                             if material.concrete.is_none() && enabled {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().interact_size.x = 20.;
                                     ui.spacing_mut().item_spacing.x = 4.;
                                     elastic_controls(ui, &mut material.alternative, self.load_units, self.gravity, Some("2"));

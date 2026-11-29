@@ -398,6 +398,7 @@ mod tests {
     use super::*;
     fn contour(id: u64, kind: Kind, points: Vec<Point>) -> Contour {
         Contour {
+            auxiliary_style: None,
             id,
             kind,
             points,
@@ -575,7 +576,7 @@ mod tests {
             &[case],
             10.,
             500.,
-            fem::ElementType::Dkt,
+            fem::ElementType::Mindlin,
             &fem::shell::Settings::default(),
         )
         .unwrap();
@@ -699,7 +700,7 @@ mod tests {
             gamma_l: 1.,
         }];
         for (mesh, kind) in [
-            (raw.clone(), fem::ElementType::Dkt),
+            (raw.clone(), fem::ElementType::Mindlin),
             (raw.clone(), fem::ElementType::MindlinCr),
             (
                 quad_mesh::process(
@@ -711,7 +712,7 @@ mod tests {
                     },
                 )
                 .unwrap(),
-                fem::ElementType::Dkt,
+                fem::ElementType::Mindlin,
             ),
         ] {
             let r =
@@ -745,7 +746,7 @@ mod tests {
             &cases,
             10.,
             500.,
-            fem::ElementType::Dkt,
+            fem::ElementType::Mindlin,
             &shell_settings,
         )
         .unwrap();
@@ -762,7 +763,7 @@ mod tests {
             &cases,
             10.,
             500.,
-            fem::ElementType::Dkt,
+            fem::ElementType::Mindlin,
             &shell_settings,
             None,
             false,

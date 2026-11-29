@@ -224,9 +224,10 @@ impl App {
         &mut self,
         live: &BTreeMap<u64, usize>,
         bound: Vec<usize>,
-    ) {
+    ) -> bool {
         let mut removed = std::collections::BTreeSet::new();
         let mut changed = false;
+        let mut ownership_changed = false;
         for index in bound {
             let link = &self.contours[index];
             let [column_id, wall_id] = link.placement.rigid_link_targets.unwrap();
@@ -246,6 +247,7 @@ impl App {
             if self.building.contour_floors.get(&link.id) != Some(&floor) {
                 self.building.contour_floors.insert(link.id, floor);
                 changed = true;
+                ownership_changed = true;
             }
             let Ok((points, [bottom, top])) =
                 link_geometry(&self.building, column, wall, self.mesh_size)
@@ -262,6 +264,7 @@ impl App {
                 changed = true;
             }
         }
+        let structural_change = ownership_changed || !removed.is_empty();
         if !removed.is_empty() {
             self.contours.retain(|c| !removed.contains(&c.id));
             self.building
@@ -272,8 +275,14 @@ impl App {
         }
         if changed {
             self.slab_cache = None;
-            self.spatial.cache_reset();
+            if structural_change {
+                self.spatial.cache_reset();
+            } else {
+                // Explicit links are overlays, not source shell surfaces.
+                self.spatial.visibility_reset();
+            }
             self.invalidate_scene_buffers();
         }
+        structural_change
     }
 }

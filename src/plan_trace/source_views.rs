@@ -56,6 +56,7 @@ impl CasePressure {
 }
 
 pub(super) struct PressureCache {
+    direction: crate::plan_trace::loads::Direction,
     generation: u64,
     size: f64,
     gravity: f64,
@@ -76,6 +77,7 @@ impl PressureCache {
     fn new(app: &App) -> Self {
         Self {
             generation: app.mesh_generation,
+            direction: app.load_result_direction,
             size: app.mesh_built_size,
             gravity: app.gravity,
             inputs: Self::inputs(&app.contours).cloned().collect(),
@@ -85,7 +87,8 @@ impl PressureCache {
     }
 
     fn matches(&self, app: &App) -> bool {
-        self.generation == app.mesh_generation
+        self.direction == app.load_result_direction
+            && self.generation == app.mesh_generation
             && self.size == app.mesh_built_size
             && self.gravity == app.gravity
             && self.materials == app.materials
@@ -150,6 +153,7 @@ fn geometric_case(
         moments: vec![[f64::NAN; 3]; elements],
         shears: vec![],
         reaction_kn: vec![],
+        loads_xy_kn_m2: vec![],
         loads_kn_m2: pressure,
         foundation_pressure_kn_m2: vec![],
         applied_kn: f64::NAN,
@@ -306,17 +310,50 @@ impl App {
             .cloned()
             .collect::<Vec<_>>();
         if !inputs_match || !missing.is_empty() {
+            let projected_inputs = cache
+                .inputs
+                .iter()
+                .filter(|c| {
+                    c.kind != Kind::LoadArea
+                        || c.load
+                            .as_ref()
+                            .is_some_and(|l| !l.moment && l.direction == cache.direction)
+                })
+                .cloned()
+                .map(|mut c| {
+                    if let Some(l) = &mut c.load {
+                        l.direction = crate::plan_trace::loads::Direction::Z;
+                    }
+                    c
+                })
+                .collect::<Vec<_>>();
+            let case_keys = missing
+                .iter()
+                .map(|c| (c.id, pressure_case(c)))
+                .collect::<BTreeMap<_, _>>();
+            let projected_cases = missing
+                .iter()
+                .cloned()
+                .map(|mut c| {
+                    if cache.direction != crate::plan_trace::loads::Direction::Z
+                        && c.kind == crate::plan_trace::loads::LoadType::SelfWeight
+                    {
+                        c.kind = crate::plan_trace::loads::LoadType::Permanent;
+                    }
+                    c
+                })
+                .collect::<Vec<_>>();
             if let Err(error) = crate::plan_trace::fem::source_area_projection_cases(
                 mesh,
-                &cache.inputs,
+                &projected_inputs,
                 &cache.materials,
-                &missing,
+                &projected_cases,
                 cache.gravity,
                 cache.size,
                 |case, values| {
                     cache
                         .cases
-                        .insert(pressure_case(case), CasePressure::new(values));
+                        .insert(case_keys[&case.id], CasePressure::new(values));
                 },
             ) {
                 self.source_view = None;
@@ -329,7 +366,20 @@ impl App {
         for &(case, weight) in weights {
             cache.cases[&case].add_to(&mut pressure, weight);
         }
-        let view = geometric_case(id, 0, 0, pressure);
+        let mut view = geometric_case(id, 0, 0, pressure);
+        if self.load_result_direction.index() < 2 {
+            let axis = self.load_result_direction.index();
+            view.loads_xy_kn_m2 = view
+                .loads_kn_m2
+                .iter()
+                .map(|&v| {
+                    let mut q = [0.; 2];
+                    q[axis] = v;
+                    q
+                })
+                .collect();
+            view.loads_kn_m2.fill(0.);
+        }
         self.publish_source_view(key, view);
     }
 
@@ -464,7 +514,7 @@ mod tests {
             &app.load_cases,
             app.gravity,
             500.,
-            crate::plan_trace::fem::ElementType::Dkt,
+            crate::plan_trace::fem::ElementType::Mindlin,
             &app.support_height,
         )
         .unwrap();

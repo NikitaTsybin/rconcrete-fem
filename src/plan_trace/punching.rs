@@ -168,6 +168,12 @@ impl App {
         rect: Rect,
         stroke: Stroke,
     ) {
+        if c.kind == Kind::Column {
+            let handles = self.plan_edit_handles(c);
+            if handles.len() > 1 {
+                draw_path(painter, &handles[1..], true, self.camera, rect, stroke);
+            }
+        }
         if !is_punching(c) {
             draw_path(painter, &c.points, c.closed(), self.camera, rect, stroke);
             return;
@@ -195,10 +201,10 @@ impl App {
             return;
         }
         if self.result_metadata().is_none_or(|r| r.punching.is_empty()) {
-            egui::CollapsingHeader::new("Области суммирования нагрузок").default_open(false).show(ui,|ui|{ui.label("Данных нет. Повторите расчёт после обновления приложения; при изменении объектов сначала перестройте сетку.");});
+            egui::CollapsingHeader::new("Области суммирования").default_open(false).show(ui,|ui|{ui.label("Данных нет. Повторите расчёт после обновления приложения; при изменении объектов сначала перестройте сетку.");});
             return;
         }
-        egui::CollapsingHeader::new("Области суммирования нагрузок")
+        egui::CollapsingHeader::new("Области суммирования")
             .default_open(false)
             .show(ui, |ui| {
                 let previous = self.summation_method;
@@ -378,7 +384,7 @@ impl App {
                     egui::Id::new(("summation_edge_value", id, edge.index)),
                     |ui| {
                         ui.label(format!(
-                            "Область суммирования нагрузок {id} · ребро {}\n{text}",
+                            "Область суммирования {id} · ребро {}\n{text}",
                             edge.index + 1
                         ));
                     },
@@ -425,10 +431,7 @@ impl App {
                         ),
                         egui::Id::new(("summation_error", id)),
                         |ui| {
-                            ui.label(format!(
-                                "Область суммирования нагрузок {id}\n{}",
-                                r.diagnostic
-                            ));
+                            ui.label(format!("Область суммирования {id}\n{}", r.diagnostic));
                         },
                     );
                 }
@@ -493,7 +496,7 @@ impl App {
                     egui::Id::new(("punching_value", id)),
                     |ui| {
                         ui.label(format!(
-                            "Область суммирования нагрузок {id}\nF={} {}\nMx={} {}·м\nMy={} {}·м",
+                            "Область суммирования {id}\nF={} {}\nMx={} {}·м\nMy={} {}·м",
                             self.punching_number(r.force),
                             self.load_units.label(),
                             self.punching_number(r.mx),
@@ -594,6 +597,7 @@ impl App {
                     continue;
                 }
                 generated.push(Contour {
+                    auxiliary_style: None,
                     name: String::new(),
                     placement: model::Placement {
                         slab: slab.placement.slab,
@@ -632,7 +636,7 @@ impl App {
         for mut c in generated {
             c.id = self.next_id;
             self.next_id += 1;
-            c.refinement.as_mut().unwrap().name = format!("Область суммирования нагрузок {}", c.id);
+            c.refinement.as_mut().unwrap().name = format!("Область суммирования {}", c.id);
             if self.building.enabled {
                 self.building
                     .contour_floors
@@ -781,6 +785,7 @@ impl App {
                         .collect();
                     for points in parts {
                         generated.push(Contour {
+                            auxiliary_style: None,
                             name: String::new(),
                             placement: model::Placement {
                                 slab: slab.placement.slab,
@@ -832,7 +837,7 @@ impl App {
         for mut c in generated {
             c.id = self.next_id;
             if let Some(r) = &mut c.refinement {
-                r.name = format!("Область суммирования нагрузок {}", c.id);
+                r.name = format!("Область суммирования {}", c.id);
             }
             self.next_id += 1;
             if self.building.enabled {
@@ -845,6 +850,6 @@ impl App {
             self.contours.push(c);
         }
         self.invalidate_scene_buffers();
-        self.status=format!("Области суммирования нагрузок: {count}. Недопустимая рабочая высота: {skipped}. Перестройте сетку и выполните расчёт для сбора F/Mx/My.");
+        self.status=format!("Области суммирования: {count}. Недопустимая рабочая высота: {skipped}. Перестройте сетку и выполните расчёт для сбора F/Mx/My.");
     }
 }
