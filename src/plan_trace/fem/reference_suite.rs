@@ -7,6 +7,10 @@ use crate::plan_trace::{
     meshing::{Element, Node, Quad},
 };
 use serde_json::{json, Value};
+#[path = "reference_plates_thin.rs"]
+mod plates_thin;
+#[path = "reference_timoshenko_beam6.rs"]
+mod timoshenko_beam6;
 
 fn oracle() -> Value {
     serde_json::from_str(include_str!("../../../verification/oracles.json")).unwrap()
@@ -16,6 +20,7 @@ fn oracle() -> Value {
 struct Report {
     rows: Vec<Value>,
     failures: Vec<String>,
+    diagnostics: Vec<Value>,
 }
 impl Report {
     fn check(
@@ -974,14 +979,22 @@ fn independent_reference_package() {
     if group.is_empty() || group == "lengths" {
         column_lengths(&mut r);
     }
+    if group.is_empty() || group == "plates_thin" {
+        plates_thin::run(&mut r, &o);
+    }
+    if group.is_empty() || group == "timoshenko_beam6" {
+        timoshenko_beam6::spectrum_timoshenko(&mut r, &o);
+    }
     let path = std::env::var("FEM_REFERENCE_REPORT")
         .unwrap_or_else(|_| "target/verification/report.json".into());
     let path = std::path::Path::new(&path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         path,
-        serde_json::to_vec_pretty(&json!({"schema":1,"rows":r.rows,"failures":r.failures}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"schema":1,"rows":r.rows,"failures":r.failures,"diagnostics":r.diagnostics}),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert!(!r.rows.is_empty(), "Unknown FEM_REFERENCE_GROUP: {group}");

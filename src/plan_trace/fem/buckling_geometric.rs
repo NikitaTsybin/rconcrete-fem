@@ -211,6 +211,14 @@ fn shell_sample(
     }
 }
 
+#[cfg(test)]
+pub(super) fn reference_beam_geometric(
+    element: &super::super::beam::Element,
+    compression: [f64; 2],
+) -> [[f64; 12]; 12] {
+    beam_geometric(element, compression)
+}
+
 fn beam_geometric(element: &super::super::beam::Element, compression: [f64; 2]) -> [[f64; 12]; 12] {
     let mut local = [[0.; 12]; 12];
     let length = element.length;

@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import zipfile
+from analytical_limits import plates_thin, timoshenko_beam6, models_20261207
 
 ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
@@ -76,7 +77,7 @@ def oracles():
             "beam6": {"center_w_mm": 10*length**3/(48*ei)*1000,
                       "f1_hz": math.pi/(2*length**2)*math.sqrt(ei/mass),
                       "mass_t": mass*length, "euler_kn": ncr,
-                      "buckling_factor": ncr/100}, "p_delta": nonlinear}
+                      "buckling_factor": ncr/100}, "p_delta": nonlinear, "plates_thin": plates_thin(), "timoshenko_beam6": timoshenko_beam6()}
 
 
 def model(name, contours, material, beam=False, theory="EulerBernoulli", shell="Kirchhoff"):
@@ -177,6 +178,8 @@ def models():
     sp["settings"]["nonlinear_options"] = {"enabled": True, "combination": 1, "variant": "Design"}
     sp["settings"]["active_combination"] = 1
     yield "strip_p_delta_half_euler", sp
+
+    yield from models_20261207(writer, model, c)
 
 
 def main():
