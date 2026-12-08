@@ -1,0 +1,28 @@
+{
+  "commit": "24911a40e5e9cdf07287fcf138fa82d9f8fd902a",
+  "test_executable_sha256": "5a0c2e58dc17ee755a79a82a8c96d06475eb8ac7d4d0d29ac19a2e34b7731067",
+  "clean_before": true,
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+  "runs": {
+    "plates_thin": {
+      "exit_code": 101,
+      "elapsed_seconds": 210.75,
+      "solver_report_sha256": "84df26babd68b3ff562c7da95f9c8aed75f9082bf03c83f3ce8d216535fe9005",
+      "matches_published_report_byte_for_byte": true,
+      "metrics": 993,
+      "gated": 930,
+      "failures": 29
+    },
+    "timoshenko_beam6": {
+      "exit_code": 0,
+      "elapsed_seconds": 57.4,
+      "solver_report_sha256": "49c5bb9c3f4906d795f90e9092f8f5c42fdae7eed832f7c7eeb3b35b1ddbb1c3",
+      "matches_published_report_byte_for_byte": true,
+      "metrics": 500,
+      "gated": 260,
+      "failures": 0
+    }
+  },
+  "clean_after": true
+}

@@ -1,0 +1,20 @@
+{
+  "commit": "027cf1c7afde826cabeb7601621d574ddf810e40",
+  "test_executable_sha256": "64364315bc654cfcbb73dedada44cec5cce5f06e04a68f0a859979736ada42cb",
+  "exit_code": 101,
+  "elapsed_seconds": 271.72,
+  "checked_against": "24911a40e5e9cdf07287fcf138fa82d9f8fd902a",
+  "rows": 993,
+  "configurations": 84,
+  "gated": 901,
+  "passed": 889,
+  "failed": 12,
+  "values_and_diagnostics_exactly_preserved": true,
+  "gates_demoted_to_diagnostics": 29,
+  "violations_of_legacy_threshold": 17,
+  "numerical_failures_by_metric": {
+    "center_w_mm": 2,
+    "thickness_change_w_over_theory": 10
+  },
+  "solver_report_sha256": "32d4b9c965ccd46f67e52097efb0a9acb8918822ea48c43fe98713e5c0c81dcd"
+}
