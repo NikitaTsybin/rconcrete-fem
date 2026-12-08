@@ -1,4 +1,7 @@
 # Памятка по Rconcrete FEM
+
+В отдельной ветке верификации сохранены фактические JSON решателя, таблицы CSV и HTML-отчёты для тонких плит и балки Тимошенко. Таблицы и сводки воспроизведены из сохранённых JSON. [Отчёты и команды воспроизведения](verification/README.md)
+
 ## Эталоны тонкой плиты и балки Тимошенко (08.12)
 
 - Добавлены opt-in группы `plates_thin` и `timoshenko_beam6` в `scripts/run-fem-references.ps1`. Независимые формулы/дисперсия находятся в `verification/analytical_limits.py`, отчёты HTML/CSV/JSON формирует `verification/report_limits.py`. Добавлены пять исходных моделей. Production-формулы не изменены; доступ к матрицам только `cfg(test)`.

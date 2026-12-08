@@ -1,0 +1,34 @@
+{
+  "configurations": 20,
+  "metrics": 500,
+  "gated": 260,
+  "failures": [],
+  "statuses": {
+    "statics": "PASS",
+    "mass": "PASS",
+    "frequencies_translation_only": "PASS",
+    "buckling": "PASS",
+    "full_rotary_dynamics": "OPEN_NOT_IMPLEMENTED"
+  },
+  "negative_controls": [
+    {
+      "height_mm": 200.0,
+      "EB_substitution_f1_relative_error": 0.0010960180453423174,
+      "EB_substitution_Ncr_relative_error": 0.002193253513375515,
+      "detects_EB_f1": true,
+      "detects_EB_Ncr": true,
+      "full_rotary_f1_difference": 0.00045460199950131397,
+      "EB_G_substitution_Ncr_relative_error": 6.871172913980317e-07
+    },
+    {
+      "height_mm": 1000.0,
+      "EB_substitution_f1_relative_error": 0.027049719868949218,
+      "EB_substitution_Ncr_relative_error": 0.05483114409719714,
+      "detects_EB_f1": true,
+      "detects_EB_Ncr": true,
+      "full_rotary_f1_difference": 0.010220226866471949,
+      "EB_G_substitution_Ncr_relative_error": 0.0005395105335251893
+    }
+  ],
+  "full_rotary_dynamics": "not implemented; analytic reference only"
+}

@@ -1,0 +1,44 @@
+{
+  "src/plan_trace/fem/beam.rs": {
+    "normalized_equal": true,
+    "sha256_head": "4ee051eddec1bc6bc7bb5453cdba0ebadf7cb8f1ad186103292d40eae591277b",
+    "sha256_actual": "4ee051eddec1bc6bc7bb5453cdba0ebadf7cb8f1ad186103292d40eae591277b"
+  },
+  "src/plan_trace/fem/element.rs": {
+    "normalized_equal": true,
+    "sha256_head": "9bfb2016ed7e753a8f49b6d9070c20c314d1cd27c6ff2c3946372ff14307b5f1",
+    "sha256_actual": "9bfb2016ed7e753a8f49b6d9070c20c314d1cd27c6ff2c3946372ff14307b5f1"
+  },
+  "src/plan_trace/fem/mitc3.rs": {
+    "normalized_equal": true,
+    "sha256_head": "48f421ba6d17fad3189b635032f6cbf649e1d1304aa7d4f20aef5492f5219f3b",
+    "sha256_actual": "48f421ba6d17fad3189b635032f6cbf649e1d1304aa7d4f20aef5492f5219f3b"
+  },
+  "src/plan_trace/fem/mitc4.rs": {
+    "normalized_equal": true,
+    "sha256_head": "54aea35994b529f789413043af5f834b153c93ac3ca15c0ea6053444068c9b40",
+    "sha256_actual": "54aea35994b529f789413043af5f834b153c93ac3ca15c0ea6053444068c9b40"
+  },
+  "src/plan_trace/fem/dkq.rs": {
+    "normalized_equal": true,
+    "sha256_head": "69755a2f30d3b48cbdd51430320bb8abfe927d57fb8fddd5b009b13b8b6ae348",
+    "sha256_actual": "69755a2f30d3b48cbdd51430320bb8abfe927d57fb8fddd5b009b13b8b6ae348"
+  },
+  "src/plan_trace/fem/element_actions.rs": {
+    "normalized_equal": false,
+    "sha256_head": "d03fd7a0971e817c44a831d1fef7fce9f5c664bf55bf9192dd1b680fbe8f16a8",
+    "sha256_actual": "e39efbd56343e004db24671fc982f6781c083d0b4440af9c51af0344169f6a07",
+    "production_prefix_equal": true,
+    "difference": "only cfg(test) fixture adds default joint_alignment/rigid_alignment fields"
+  },
+  "src/plan_trace/fem/rigid.rs": {
+    "normalized_equal": true,
+    "sha256_head": "f7a46f70b56775d346899b531ff4c5a0a9a7875dd553216a983dee9927720380",
+    "sha256_actual": "f7a46f70b56775d346899b531ff4c5a0a9a7875dd553216a983dee9927720380"
+  },
+  "fn modal_mass(": {
+    "normalized_equal": true,
+    "sha256_head": "79986ee2b038300aeabe2edb107d629fb2979340c42159eacc35699c9d6952ae",
+    "sha256_actual": "79986ee2b038300aeabe2edb107d629fb2979340c42159eacc35699c9d6952ae"
+  }
+}
