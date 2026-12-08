@@ -6,6 +6,11 @@ import json
 from pathlib import Path
 
 
+LITERAL_K_METRICS = {
+    "literal_K_ratio_thickness_change", "thickness_change_w_over_K_literal"
+}
+
+
 def _table(columns, rows):
     def cell(value):
         if isinstance(value, float):
@@ -19,6 +24,9 @@ def plate_report(report, output):
     data = [r for r in report.get("diagnostics", []) if r.get("study") == "plates_thin"]
     rows = [r for r in report["rows"] if r["case"].startswith("plates_thin/")]
     failures = [r for r in rows if r["gate"] and not r["passed"]]
+    literal_rows = [r for r in rows if r.get("metric") in LITERAL_K_METRICS]
+    literal_failures = [r for r in literal_rows if not r["passed"]]
+    numerical_failures = [r for r in failures if r.get("metric") not in LITERAL_K_METRICS]
     output.mkdir(parents=True, exist_ok=True)
     flat = []
     for r in data:
@@ -50,14 +58,14 @@ def plate_report(report, output):
             writer = csv.DictWriter(stream, fieldnames=list(flat[0]))
             writer.writeheader(); writer.writerows(flat)
     (output/"facts.json").write_text(json.dumps(flat, ensure_ascii=False, indent=2), encoding="utf-8")
-    physical = [r for r in failures if r.get("metric") in
-                ("literal_K_ratio_thickness_change", "thickness_change_w_over_K_literal")]
-    numerical = [r for r in failures if r not in physical]
     (output/"summary.json").write_text(json.dumps({
         "configurations": len(data), "metrics": len(rows),
         "gated": sum(r["gate"] for r in rows), "failures": len(failures),
-        "numerical_failures": numerical, "literal_normalization_failures": physical,
-        "note": "Literal w/K criterion includes the physical Mindlin shear difference; it is not a pure locking test."
+        "numerical_failures": numerical_failures,
+        "literal_normalization_comparisons": len(literal_rows),
+        "literal_normalization_gated": sum(r["gate"] for r in literal_rows),
+        "literal_normalization_failures": literal_failures,
+        "note": "The accepted thickness criterion uses w/w_theory, including Mindlin shear for MIT. Literal w/K is retained as a diagnostic."
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     main = [r for r in flat if r["diagonal"] in ("backslash", "quad")]
     summary = []
@@ -72,11 +80,19 @@ def plate_report(report, output):
     details = [[r["formulation"], r["diagonal"], r["h_mm"], r["n"], r["w_over_theory"], r["w_over_K"],
                 r["scaled_kappa_inf_estimate"], r["componentwise_backward_error"], r["raw_scaled_relative_solution_difference"],
                 r["shear_energy_fraction"], r["shear_nullity"]] for r in flat]
+    failure_columns = ["Задача", "n", "Метрика", "Факт", "Ожидание", "Допуск abs", "Допуск rel"]
+
+    def failure_table(group):
+        return _table(failure_columns,
+            [[r["case"], r["mesh"], r.get("metric", "error"), r.get("actual", r.get("error")),
+              r.get("expected"), r.get("abs_tolerance"), r.get("rel_tolerance")] for r in group])
+
+    legacy_label = ("Исторические проверки с допуском" if any(r["gate"] for r in literal_rows)
+                    else "Диагностические сравнения")
     content = ["<h1>Тонкоплитный предел MITC3 / MITC4 / DKT</h1>",
         f"<p>Записано постановок: {len(data)}. Метрик: {len(rows)}, с допуском: {sum(r['gate'] for r in rows)}, FAIL: {len(failures)}.</p>",
         "<p>Нагрузки масштабированы по h³. w/теория использует Миндлина при соответствующей h для MIT и Кирхгофа для DKT. "
-        "w/K включает физическую сдвиговую добавку: её изменение нельзя автоматически объявлять запиранием. "
-        "Буквальный критерий2% по w/K проверяется отдельно, включая совместимость с самой аналитикой.</p>",
+        "Отношение w/K и прежний порог 2% сохранены для сопоставления. В этом отношении видна физическая сдвиговая добавка.</p>",
         "<h2>Основные36 расчётов: центральный прогиб, мм</h2>",
         _table(["КЭ", "h, мм", "4×4", "8×8", "16×16", "32×32", "Теория", "Ошибка32, %"], summary),
         "<h2>Матрицы, энергии и альтернативные диагонали</h2>",
@@ -84,10 +100,10 @@ def plate_report(report, output):
         "Это не сертифицированная верхняя граница forward error; точная κ∞ малой матрицы также есть в facts.csv. "
         "CW backward error и raw/scaled difference рассчитаны в исходных неизвестных. "
         "U=Ub+Us, кН·м. Ранг S вычислен только на отмеченных малых сетках; порог1e−10 от максимального собственного значения.</p>",
-        _table(columns, details), "<h2>Не прошедшие критерии</h2>",
-        _table(["Задача", "n", "Метрика", "Факт", "Ожидание", "Допуск abs", "Допуск rel"],
-               [[r["case"], r["mesh"], r.get("metric", "error"), r.get("actual", r.get("error")), r.get("expected"),
-                 r.get("abs_tolerance"), r.get("rel_tolerance")] for r in failures])]
+        _table(columns, details), f"<h2>Численные нарушения ({len(numerical_failures)})</h2>",
+        failure_table(numerical_failures),
+        f"<h2>{legacy_label} по w/K выше прежнего порога ({len(literal_failures)})</h2>",
+        failure_table(literal_failures)]
     page = "<!doctype html><html lang='ru'><meta charset='utf-8'><title>Thin plate verification</title><style>body{font:15px system-ui;max-width:1600px;margin:24px auto;padding:0 16px;color:#192534}table{border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}th,td{border:1px solid #bbc5ce;padding:5px 9px;text-align:right}th{background:#e6edf4}td:first-child,th:first-child{text-align:left}tbody tr:nth-child(even){background:#f5f7fa}h2{margin-top:30px}</style>"+"".join(content)+"</html>"
     (output/"report.html").write_text(page, encoding="utf-8")
     print(output/"report.html")
