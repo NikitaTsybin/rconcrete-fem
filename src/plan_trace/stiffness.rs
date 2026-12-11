@@ -15,12 +15,22 @@ impl Family {
     pub fn section_family(self) -> Self {
         match self {
             Self::Wall => Self::Slab,
+            Self::Column => Self::Beam,
             family => family,
         }
     }
 
     pub fn is_plate(self) -> bool {
         self.section_family() == Self::Slab
+    }
+
+    pub(super) fn default_color(self) -> [u8; 3] {
+        match self {
+            Self::Slab => [75, 205, 135],
+            Self::Wall => [85, 180, 255],
+            Self::Beam => [255, 210, 80],
+            Self::Column => [186, 155, 238],
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -87,7 +97,7 @@ pub struct NamedMaterial {
     pub concrete: Option<DatabaseConcrete>,
 }
 impl NamedMaterial {
-    fn resolve(&self, alternative: bool) -> ElasticMaterial {
+    pub(super) fn resolve(&self, alternative: bool) -> ElasticMaterial {
         let custom = if alternative {
             self.alternative
         } else {
@@ -147,6 +157,15 @@ pub struct Library {
     pub assignments: BTreeMap<u64, u64>,
     pub next_id: u64,
 }
+
+pub(super) struct RemovedSection {
+    id: u64,
+    entry: Entry,
+    alternative: Option<Entry>,
+    material: Option<u64>,
+    design: Option<u64>,
+    color: Option<[u8; 3]>,
+}
 impl Default for Library {
     fn default() -> Self {
         Self {
@@ -179,7 +198,7 @@ impl Default for Library {
                         width_mm: 200.,
                         name: "Стена 1".into(),
                         family: Family::Wall,
-                        material: Material::wall_default(),
+                        material: Material::default(),
                     },
                 ),
                 (
@@ -311,8 +330,8 @@ impl Library {
     pub fn resolved_entry_for(&self, contour: u64, variant: usize) -> Option<Entry> {
         let id = self.assignments.get(&contour)?;
         let mut entry = self.entries.get(id)?.clone();
-        if entry.family.is_plate() {
-            if let Some(design) = self.design_id(contour).and_then(|id| self.designs.get(&id)) {
+        if let Some(design) = self.design_id(contour).and_then(|id| self.designs.get(&id)) {
+            if design.bar != entry.family.is_plate() {
                 entry.reinforcement = design.settings;
             }
         }
@@ -362,6 +381,75 @@ impl Library {
         true
     }
 
+    pub(super) fn add_material(&mut self, concrete: Option<DatabaseConcrete>) -> u64 {
+        let id = self.elastic.keys().next_back().copied().unwrap_or(0) + 1;
+        let primary = ElasticMaterial {
+            e_mpa: 30_000.,
+            nu: 0.2,
+            rho: Material::default().weight,
+        };
+        let category = if concrete.is_some() {
+            "Бетон"
+        } else {
+            "Материал"
+        };
+        self.elastic.insert(
+            id,
+            NamedMaterial {
+                name: format!("{category} {id}"),
+                primary,
+                alternative: primary,
+                concrete,
+            },
+        );
+        id
+    }
+
+    pub(super) fn add_default_section(&mut self, plate: bool) -> u64 {
+        let (family, material, name) = if plate {
+            (Family::Slab, Material::default(), "Пластина")
+        } else {
+            (Family::Beam, beam_material(), "Стержень")
+        };
+        let id = self.add(family, material);
+        self.entries.get_mut(&id).unwrap().name = format!("{name} {id}");
+        id
+    }
+
+    pub(super) fn remove_sections(&mut self, ids: &BTreeSet<u64>) -> Vec<RemovedSection> {
+        self.assignments.retain(|contour, id| {
+            if ids.contains(id) {
+                self.contour_materials.remove(contour);
+                self.contour_designs.remove(contour);
+                return false;
+            }
+            true
+        });
+        ids.iter()
+            .filter_map(|&id| {
+                Some(RemovedSection {
+                    id,
+                    entry: self.entries.remove(&id)?,
+                    alternative: self.alternatives.remove(&id),
+                    material: self.elastic_assignments.remove(&id),
+                    design: self.design_assignments.remove(&id),
+                    color: self.colors.remove(&id),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn restore_sections(&mut self, sections: Vec<RemovedSection>) {
+        for s in sections {
+            self.entries.insert(s.id, s.entry);
+            self.alternatives.extend(s.alternative.map(|v| (s.id, v)));
+            self.elastic_assignments
+                .extend(s.material.map(|v| (s.id, v)));
+            self.design_assignments.extend(s.design.map(|v| (s.id, v)));
+            self.colors.extend(s.color.map(|v| (s.id, v)));
+        }
+    }
+
     pub fn add(&mut self, family: Family, material: Material) -> u64 {
         let mut number = 1;
         let name = loop {
@@ -393,18 +481,6 @@ impl Library {
         slabs: &BTreeMap<u64, Material>,
         walls: &BTreeMap<u64, Material>,
     ) {
-        let column_default = self
-            .entries
-            .iter()
-            .find(|(_, e)| e.family == Family::Column)
-            .map(|(&id, _)| id)
-            .unwrap_or_else(|| self.add(Family::Column, column_material()));
-        let beam_default = self
-            .entries
-            .iter()
-            .find(|(_, e)| e.family == Family::Beam)
-            .map(|(&id, _)| id)
-            .unwrap_or_else(|| self.add(Family::Beam, beam_material()));
         for c in contours.iter().filter(|c| {
             matches!(
                 c.kind,
@@ -418,25 +494,20 @@ impl Library {
             {
                 continue;
             }
-            let (family, legacy, default_id) = if c.kind == Kind::Column {
-                (Family::Column, None, column_default)
-            } else if c.kind == Kind::Beam {
-                (Family::Beam, None, beam_default)
-            } else if c.kind == Kind::Slab {
-                (Family::Slab, slabs.get(&c.id), 1)
-            } else {
-                (Family::Wall, walls.get(&c.id), 2)
+            let (family, legacy, default_material) = match c.kind {
+                Kind::Column => (Family::Column, None, column_material()),
+                Kind::Beam => (Family::Beam, None, beam_material()),
+                Kind::Slab => (Family::Slab, slabs.get(&c.id), Material::default()),
+                Kind::Support => (Family::Wall, walls.get(&c.id), Material::wall_default()),
+                _ => unreachable!(),
             };
-            let id = if let Some(&material) = legacy {
-                let existing = self
-                    .entries
-                    .iter()
-                    .find(|(_, e)| e.family == family && e.material == material)
-                    .map(|(&id, _)| id);
-                existing.unwrap_or_else(|| self.add(family, material))
-            } else {
-                default_id
-            };
+            let existing = self
+                .entries
+                .iter()
+                .find(|(_, e)| e.family == family && legacy.is_none_or(|&m| e.material == m))
+                .map(|(&id, _)| id);
+            let id = existing
+                .unwrap_or_else(|| self.add(family, legacy.copied().unwrap_or(default_material)));
             self.assignments.insert(c.id, id);
         }
     }
@@ -471,14 +542,11 @@ impl Library {
         out
     }
     pub fn validate(&self, contours: &[Contour]) -> Result<(), String> {
-        if self.entries.len() < 2
-            || self.entries.len() > 10000
-            || !self.entries.contains_key(&1)
-            || !self.entries.contains_key(&2)
+        if self.entries.len() > 10000
             || self.entries.contains_key(&0)
             || self.entries.contains_key(&u64::MAX)
             || self.next_id == u64::MAX
-            || self.next_id <= *self.entries.keys().next_back().unwrap()
+            || self.next_id <= self.entries.keys().next_back().copied().unwrap_or(0)
         {
             return Err("Некорректный список жёсткостей".into());
         }
@@ -539,13 +607,20 @@ impl Library {
             return Err("Материал ссылается на неизвестный объект или набор".into());
         }
         if self.contour_designs.iter().any(|(&id, design)| {
-            !self.designs.get(design).is_some_and(|d| !d.bar)
-                || !contours
-                    .iter()
-                    .any(|c| c.id == id && matches!(c.kind, Kind::Slab | Kind::Support))
+            !self.designs.get(design).is_some_and(|d| {
+                contours.iter().any(|c| {
+                    c.id == id
+                        && if d.bar {
+                            matches!(c.kind, Kind::Column | Kind::Beam)
+                        } else {
+                            matches!(c.kind, Kind::Slab | Kind::Support)
+                        }
+                })
+            })
         }) {
             return Err(
-                "Параметры конструирования ссылаются на неизвестную пластину или набор".into(),
+                "Параметры конструирования ссылаются на неизвестный объект или несовместимый набор"
+                    .into(),
             );
         }
         if contours
@@ -615,7 +690,7 @@ mod tests {
     #[test]
     fn defaults_shared_assignments_and_legacy_properties_are_preserved() {
         let mut lib = Library::default();
-        assert_eq!(lib.entries[&2].material.weight.value, 0.);
+        assert_eq!(lib.entries[&2].material.weight.value, 2.75);
         let a = slab(10);
         let mut wall = slab(20);
         wall.kind = Kind::Support;

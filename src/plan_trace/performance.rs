@@ -1,6 +1,6 @@
 //! Retained scene buffers follow the same renderer path as Matrix Grid.
 use super::*;
-use mini_fem::geo::{BooleanOps, BoundingRect, MultiPolygon, Polygon};
+use mini_fem::geo::{BooleanOps, BoundingRect, LineString, MultiPolygon, Polygon};
 use rstar::{primitives::GeomWithData, primitives::Rectangle, RTree, AABB};
 use std::{cell::RefCell, sync::Arc};
 #[derive(Default)]
@@ -8,7 +8,6 @@ pub(super) struct Perf {
     pub(super) model_stats: RefCell<Option<((u64, u64), fem_ui::ModelStats)>>,
     pub(super) membrane_thickness: RefCell<Option<((u64, u64), Arc<Vec<f64>>)>>,
     load_fill: RefCell<LoadFillCache>,
-    load_boundaries: RefCell<BTreeMap<u64, LoadBoundary>>,
     edges: RefCell<Option<Retained>>,
     results: RefCell<Option<Retained>>,
     result_world: RefCell<Option<WorldResults>>,
@@ -23,9 +22,14 @@ pub(super) struct Perf {
     fps: f64,
     next_frame: Option<Instant>,
 }
-struct LoadBoundary {
-    triangles: std::sync::Weak<Vec<[Point; 3]>>,
-    edges: Arc<Vec<[Point; 2]>>,
+#[derive(Default)]
+pub(super) struct LoadFill {
+    pub(super) triangles: Vec<[Point; 3]>,
+    pub(super) boundary: Vec<[Point; 2]>,
+}
+pub(super) struct LineLoadDisplay {
+    pub edges: Vec<[[f64; 3]; 2]>,
+    pub clipped: bool,
 }
 #[derive(Default)]
 struct LoadFillCache {
@@ -38,8 +42,10 @@ struct LoadPlaneFill {
     checked_frame: u64,
     domain: Vec<Contour>,
     slab_area: Option<LoadSlabArea>,
+    line_slab_area: Option<LoadSlabArea>,
     self_weight_areas: Option<BTreeMap<u64, MultiPolygon<f64>>>,
-    fills: BTreeMap<u64, (Contour, Arc<Vec<[Point; 3]>>)>,
+    fills: BTreeMap<(u64, bool), (Contour, Arc<LoadFill>)>,
+    lines: BTreeMap<u64, (Contour, Arc<LineLoadDisplay>)>,
 }
 
 type IndexedSlab = GeomWithData<Rectangle<[f64; 2]>, Polygon<f64>>;
@@ -47,9 +53,8 @@ type IndexedSlab = GeomWithData<Rectangle<[f64; 2]>, Polygon<f64>>;
 struct LoadSlabArea(RTree<IndexedSlab>);
 
 impl LoadSlabArea {
-    fn new(domain: &[Contour]) -> Self {
-        let slabs = model::visible_load_domain(domain)
-            .0
+    fn new(polygons: impl IntoIterator<Item = Polygon<f64>>) -> Self {
+        let slabs = polygons
             .into_iter()
             .filter_map(|slab| {
                 let bounds = slab.bounding_rect()?;
@@ -63,6 +68,33 @@ impl LoadSlabArea {
             })
             .collect();
         Self(RTree::bulk_load(slabs))
+    }
+
+    fn line_segments(&self, edge: [Point; 2]) -> Vec<[Point; 2]> {
+        let envelope = AABB::from_corners(edge[0], edge[1]);
+        let mut parts = self
+            .0
+            .locate_in_envelope_intersecting(&envelope)
+            .flat_map(|slab| crate::plan_trace::intersections::clip_segment(&slab.data, edge))
+            .collect::<Vec<_>>();
+        let axis = usize::from((edge[1][1] - edge[0][1]).abs() > (edge[1][0] - edge[0][0]).abs());
+        let sign = (edge[1][axis] - edge[0][axis]).signum();
+        let station = |p: Point| sign * (p[axis] - edge[0][axis]);
+        parts.sort_unstable_by(|a, b| station(a[0]).total_cmp(&station(b[0])));
+        let mut merged: Vec<[Point; 2]> = Vec::new();
+        for part in parts {
+            if let Some(last) = merged
+                .last_mut()
+                .filter(|last| station(part[0]) <= station(last[1]) + 1e-8)
+            {
+                if station(part[1]) > station(last[1]) {
+                    last[1] = part[1];
+                }
+            } else {
+                merged.push(part);
+            }
+        }
+        merged
     }
 
     fn clip(&self, load: &MultiPolygon<f64>) -> MultiPolygon<f64> {
@@ -82,30 +114,6 @@ impl LoadSlabArea {
     }
 }
 impl App {
-    pub(super) fn cached_load_boundary(
-        &self,
-        id: u64,
-        triangles: &Arc<Vec<[Point; 3]>>,
-    ) -> Arc<Vec<[Point; 2]>> {
-        let mut cache = self.perf.load_boundaries.borrow_mut();
-        if let Some(boundary) = cache.get(&id) {
-            if boundary.triangles.ptr_eq(&Arc::downgrade(triangles)) {
-                return boundary.edges.clone();
-            }
-        }
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-        let edges = Arc::new(spatial_loads::boundary(triangles));
-        cache.insert(
-            id,
-            LoadBoundary {
-                triangles: Arc::downgrade(triangles),
-                edges: edges.clone(),
-            },
-        );
-        edges
-    }
     pub(super) fn start_load_fill_frame(&self) {
         let mut cache = self.perf.load_fill.borrow_mut();
         cache.frame = cache.frame.wrapping_add(1);
@@ -136,7 +144,7 @@ impl App {
         index
     }
 
-    pub(super) fn cached_load_fill(&self, load: &Contour) -> Arc<Vec<[Point; 3]>> {
+    fn load_plane(&self, load: &Contour) -> std::cell::RefMut<'_, LoadPlaneFill> {
         const ELEVATION_TOLERANCE_MM: f64 = 0.05;
         let floor = if self.building.enabled
             && load.load.is_some()
@@ -181,10 +189,17 @@ impl App {
             }
             plane.checked_frame = frame;
         }
-        let plane = cache.planes.get_mut(&key).unwrap();
-        if let Some((old, triangles)) = plane.fills.get(&load.id) {
+        std::cell::RefMut::map(cache, |cache| cache.planes.get_mut(&key).unwrap())
+    }
+
+    pub(super) fn cached_load_fill(&self, load: &Contour) -> Arc<LoadFill> {
+        let mut plane = self.load_plane(load);
+        let plane = &mut *plane;
+        let clip = self.drawing_visibility.clip_loads;
+        let key = (load.id, clip);
+        if let Some((old, fill)) = plane.fills.get(&key) {
             if old == load {
-                return triangles.clone();
+                return fill.clone();
             }
         }
         let load_area;
@@ -194,23 +209,90 @@ impl App {
                 .get_or_insert_with(|| model::visible_self_weight_areas(&plane.domain))
                 .get(&load.id)
         } else {
-            let slab_area = plane
-                .slab_area
-                .get_or_insert_with(|| LoadSlabArea::new(&plane.domain));
-            load_area = slab_area.clip(&model::load_area_material(&plane.domain, load));
+            let material = model::load_area_material(&plane.domain, load);
+            load_area = if clip {
+                plane
+                    .slab_area
+                    .get_or_insert_with(|| {
+                        LoadSlabArea::new(model::visible_load_domain(&plane.domain).0)
+                    })
+                    .clip(&material)
+            } else {
+                material
+            };
             Some(&load_area)
         };
-        let triangles = Arc::new(
-            polygons
-                .into_iter()
-                .flat_map(|area| &area.0)
-                .flat_map(model::polygon_triangles)
-                .collect::<Vec<_>>(),
-        );
-        plane
-            .fills
-            .insert(load.id, (load.clone(), triangles.clone()));
-        triangles
+        let mut fill = LoadFill::default();
+        for polygon in polygons.into_iter().flat_map(|area| &area.0) {
+            let triangles = if polygon.interiors().is_empty() {
+                model::polygon_triangles(polygon)
+            } else {
+                // Ear clipping can create overlapping faces when hole rings touch.
+                let Ok(triangles) = model::constrained_polygon_triangles(polygon) else {
+                    continue;
+                };
+                triangles
+            };
+            if triangles.is_empty() {
+                continue;
+            }
+            fill.triangles.extend(triangles);
+            // Hole bridges and cap diagonals never become extruded side walls.
+            for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+                fill.boundary.extend(ring.0.windows(2).filter_map(|edge| {
+                    (edge[0] != edge[1]).then_some([[edge[0].x, edge[0].y], [edge[1].x, edge[1].y]])
+                }));
+            }
+        }
+        let fill = Arc::new(fill);
+        plane.fills.insert(key, (load.clone(), fill.clone()));
+        fill
+    }
+
+    pub(super) fn line_load_display(&self, load: &Contour) -> Arc<LineLoadDisplay> {
+        let source = || {
+            self.spatial_line_load_path(load)
+                .windows(2)
+                .map(|e| [e[0], e[1]])
+                .collect::<Vec<_>>()
+        };
+        if !self.drawing_visibility.clip_loads || load.load.is_none() {
+            return Arc::new(LineLoadDisplay {
+                edges: source(),
+                clipped: false,
+            });
+        }
+        let mut plane = self.load_plane(load);
+        let plane = &mut *plane;
+        if let Some((_, view)) = plane.lines.get(&load.id).filter(|(old, _)| old == load) {
+            return view.clone();
+        }
+        let slab_area = plane.line_slab_area.get_or_insert_with(|| {
+            LoadSlabArea::new(
+                plane
+                    .domain
+                    .iter()
+                    .filter(|c| c.kind == Kind::Slab)
+                    .map(|c| Polygon::new(LineString::from(c.points.clone()), vec![])),
+            )
+        });
+        let edges = source();
+        let inside = edges
+            .iter()
+            .flat_map(|edge| {
+                slab_area
+                    .line_segments(edge.map(|[x, y, _]| [x, y]))
+                    .into_iter()
+                    .map(|part| part.map(|[x, y]| [x, y, edge[0][2]]))
+            })
+            .collect::<Vec<_>>();
+        let clipped = !inside.is_empty() && inside != edges;
+        let view = Arc::new(LineLoadDisplay {
+            edges: if clipped { inside } else { edges },
+            clipped,
+        });
+        plane.lines.insert(load.id, (load.clone(), view.clone()));
+        view
     }
 }
 impl Perf {
@@ -422,7 +504,7 @@ impl App {
         let positions = Arc::new(
             positions
                 .into_iter()
-                .filter(|(_, value)| value.is_finite())
+                .filter(|(_, value)| value.is_finite() && (self.result_field != 7 || *value != 0.))
                 .collect::<Vec<_>>(),
         );
         *self.perf.label_values.borrow_mut() = Some((key, positions.clone()));
@@ -595,9 +677,10 @@ impl App {
     pub(super) fn result_range_cached(&self) -> Option<[f64; 2]> {
         let case = self.selected_result()?;
         let key = self.view_key();
-        if let Some((old, range, _)) = *self.perf.range.borrow() {
+        let loads_field = matches!(self.result_field, 7..=9);
+        if let Some((old, range, extrema)) = *self.perf.range.borrow() {
             if old == key {
-                return Some(range);
+                return (!loads_field || extrema[0].is_finite()).then_some(range);
             }
         }
         if (17..=22).contains(&self.result_field) {
@@ -639,13 +722,12 @@ impl App {
                         .flat_map(|(_, v)| v.iter().copied()),
                 )
             } else if self.result_field == 7 {
-                let factor = self.force_result_factor();
                 Box::new(
                     case.loads_kn_m2
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| self.area_load_visible(*i))
-                        .map(move |(i, _)| self.result_element_value(case, i) * factor),
+                        .filter_map(move |(i, _)| self.area_mosaic_value(case, i)),
                 )
             } else if matches!(self.result_field, 8 | 9) {
                 Box::new(loads.iter().map(|s| s.value))
@@ -676,6 +758,10 @@ impl App {
         for v in &mut values {
             extrema[0] = extrema[0].min(v);
             extrema[1] = extrema[1].max(v);
+        }
+        if loads_field && !extrema[0].is_finite() {
+            *self.perf.range.borrow_mut() = Some((key, [0., 0.], extrema));
+            return None;
         }
         if !extrema[0].is_finite() {
             extrema = [0., 0.];
@@ -867,6 +953,13 @@ impl App {
                     for tri in scale.triangles(xy, nodal[i], auto) {
                         triangles.push(tri);
                     }
+                } else if self.result_field == 7 {
+                    if let Some(c) = self
+                        .area_mosaic_value(case, i)
+                        .and_then(|v| scale.color(v, auto))
+                    {
+                        triangles.push(xy.map(|p| (p, c)));
+                    }
                 } else if let Some(c) = scale.color(
                     self.result_element_value(case, i) * self.result_display_factor(),
                     auto,
@@ -1018,6 +1111,105 @@ fn append_colored(out: &mut egui::Mesh, tri: [(Point, Color32); 3], rect: Rect) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn display_toggle_clips_area_and_line_without_editing_source() {
+        use super::*;
+        let mut app = App::default();
+        for (kind, a, b) in [
+            (Kind::Slab, [0., 0.], [4000., 4000.]),
+            (Kind::LoadArea, [-2000., -2000.], [6000., 6000.]),
+        ] {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click(a, false);
+            app.sketch_click(b, false);
+        }
+        let area = app
+            .contours
+            .iter()
+            .find(|c| c.kind == Kind::LoadArea)
+            .unwrap()
+            .clone();
+        let mut line = area.clone();
+        line.id = app.next_id;
+        line.kind = Kind::LoadLine;
+        line.points = vec![[6000., 2000.], [-2000., 2000.]];
+        line.curves.clear();
+        line.load.as_mut().unwrap().closed = false;
+        app.contours.push(line.clone());
+        let measure = |app: &App| {
+            app.cached_load_fill(&area)
+                .triangles
+                .iter()
+                .map(|t| geometry::area(t).abs())
+                .sum::<f64>()
+        };
+        assert_eq!(measure(&app), 16e6);
+        assert_eq!(
+            app.line_load_display(&line).edges,
+            [[[4000., 2000., 0.], [0., 2000., 0.]]]
+        );
+        app.drawing_visibility.clip_loads = false;
+        assert_eq!(measure(&app), 64e6);
+        assert_eq!(
+            app.line_load_display(&line).edges,
+            [[[6000., 2000., 0.], [-2000., 2000., 0.]]]
+        );
+        assert!(app.contours.contains(&area) && app.contours.contains(&line));
+    }
+
+    #[test]
+    fn load_fill_respects_touching_openings_without_interior_walls() {
+        use mini_fem::geo::{unary_union, Area, Euclidean, Length, LineString};
+
+        let mut app = App::default();
+        for kind in [Kind::Slab, Kind::LoadArea] {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click([0., 0.], false);
+            app.sketch_click([56400., 18200.], false);
+        }
+        let slab = app.contours[0].clone();
+        let load = app.contours[1].clone();
+        // A simplified version of the rings that made ear clipping cross a hole.
+        let openings = [
+            [[15960., 15250.], [15960., 13260.], [12120., 11000.]],
+            [[15960., 11930.], [15960., 13260.], [16600., 11930.]],
+            [[36540., 13910.], [36840., 13930.], [36840., 13630.]],
+            [[36840., 13330.], [37120., 13650.], [37140., 13330.]],
+        ];
+        for (i, points) in openings.into_iter().enumerate() {
+            let mut hole = slab.clone();
+            hole.id = load.id + i as u64 + 1;
+            hole.kind = Kind::Hole;
+            hole.parent = Some(slab.id);
+            hole.points = points.to_vec();
+            app.contours.push(hole);
+        }
+        let expected = model::visible_load_area(&app.contours, &load);
+        let fill = app.cached_load_fill(&load);
+        let triangles = fill
+            .triangles
+            .iter()
+            .map(|t| Polygon::new(LineString::from(t.map(|[x, y]| (x, y)).to_vec()), vec![]))
+            .collect::<Vec<_>>();
+        let filled = unary_union(&triangles);
+        let area = triangles.iter().map(Area::unsigned_area).sum::<f64>();
+        assert!((area - filled.unsigned_area()).abs() < 0.01);
+        assert!(filled.xor(&expected).unsigned_area() < 0.01);
+        let perimeter = expected
+            .iter()
+            .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+            .map(|ring| Euclidean.length(ring))
+            .sum::<f64>();
+        let boundary = fill
+            .boundary
+            .iter()
+            .map(|[a, b]| (a[0] - b[0]).hypot(a[1] - b[1]))
+            .sum::<f64>();
+        assert!((boundary - perimeter).abs() < 1e-5);
+    }
+
+    #[test]
     fn load_fill_reuses_geometry_for_camera_and_invalidates_for_holes() {
         use super::*;
         let mut app = App::default();
@@ -1038,7 +1230,7 @@ mod tests {
             .unwrap()
             .clone();
         let first = app.cached_load_fill(&load);
-        assert!(!first.is_empty());
+        assert!(!first.triangles.is_empty());
         app.camera.zoom *= 2.;
         app.camera.center = [123., 456.];
         app.start_load_fill_frame();
@@ -1067,10 +1259,13 @@ mod tests {
         });
         app.building.contour_floors.insert(load.id, 2);
         app.start_load_fill_frame();
-        assert!(app.cached_load_fill(&load).is_empty());
+        assert!(app.cached_load_fill(&load).triangles.is_empty());
         let mut shifted_to_first_floor = load;
         shifted_to_first_floor.placement.slab.offset_mm = -3000.;
-        assert!(!app.cached_load_fill(&shifted_to_first_floor).is_empty());
+        assert!(!app
+            .cached_load_fill(&shifted_to_first_floor)
+            .triangles
+            .is_empty());
     }
     use super::*;
     #[test]

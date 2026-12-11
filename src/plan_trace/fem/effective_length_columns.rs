@@ -441,6 +441,7 @@ mod tests {
             }
             for i in 0..segments {
                 scene.beams.push(BeamGeometry {
+                    end_releases: [0; 2],
                     rigid_offset_mm: [0.; 2],
                     roll_angle_rad: 0.,
                     id,

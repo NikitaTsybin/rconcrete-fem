@@ -1,12 +1,19 @@
 use super::*;
-use crate::plan_trace::underlay::{map_label, Transform};
+use crate::plan_trace::underlay::{map_label, Data, Transform};
 #[derive(Clone)]
 pub(super) struct Change {
     pub id: u64,
     transform: Transform,
     pub(super) history: usize,
-    deleted: Vec<(usize, crate::plan_trace::underlay::Underlay, Option<u64>)>,
+    deleted: Vec<(
+        usize,
+        crate::plan_trace::underlay::Underlay,
+        Option<u64>,
+        Option<f64>,
+        Option<u64>,
+    )>,
     grouped: bool,
+    replaced: Option<(Drawing, BTreeMap<String, LayerStyle>)>,
 }
 pub(super) struct Drag {
     before: Change,
@@ -15,6 +22,54 @@ pub(super) struct Drag {
     bounds: [Point; 4],
 }
 impl App {
+    pub(super) fn replace_cad_underlay(
+        &mut self,
+        id: u64,
+        mut next: Drawing,
+    ) -> Result<(), String> {
+        if self.input_locked || self.underlays_locked || self.underlay_drag.is_some() {
+            return Err("Сначала завершите редактирование и снимите блокировку подложек".into());
+        }
+        let object = self
+            .underlays
+            .iter_mut()
+            .find(|u| u.id == id)
+            .ok_or("Подложка удалена")?;
+        let transform = object.transform();
+        let Data::Dxf(drawing) = &mut object.data else {
+            return Err("Для обновления выберите подложку DXF/DWG".into());
+        };
+        if next.bounds().is_none() {
+            return Err("В файле нет геометрии подложки".into());
+        }
+        let name = object.name.clone();
+        next.name.clone_from(&drawing.name);
+        let prefix = format!("#{id} · ");
+        let styles = self
+            .layers
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, style)| (key.clone(), style.clone()))
+            .collect();
+        for layer in &next.layers {
+            if let Some(style) = self.layers.get_mut(&format!("{prefix}{}", layer.name)) {
+                style.original = layer.color.rgb();
+            }
+        }
+        let before = std::mem::replace(drawing, next);
+        self.underlay_history.push(Change {
+            id,
+            transform,
+            history: self.history.len(),
+            deleted: vec![],
+            grouped: false,
+            replaced: Some((before, styles)),
+        });
+        self.sync_underlays();
+        self.status = format!("Подложка «{name}» обновлена. Ctrl+Z — отменить");
+        Ok(())
+    }
+
     pub(super) fn spatial_underlay_edit(
         &mut self,
         ui: &egui::Ui,
@@ -44,21 +99,14 @@ impl App {
             self.cancel_underlay_drag();
             return false;
         };
-        let z = if self.building.enabled {
-            let floor = self
-                .building
-                .underlay_floors
-                .get(&u.id)
-                .copied()
-                .unwrap_or(self.building.floors[0].id);
-            self.building.floor(floor).elevation_mm
-        } else {
-            0.
-        };
-        let Some(bounds) = u.corners() else {
+        let z = self.underlay_z(u.id);
+        let Some(bounds) = self.underlay_corners(u.id) else {
             return false;
         };
-        let Some(camera) = spatial_edit::plane_camera(project, z) else {
+        let Some(camera) = self.underlay_view_frame(u.id).map_or_else(
+            || spatial_edit::plane_camera(project, z),
+            |f| f.camera_at(project, self.underlay_world(u.id, u.origin)),
+        ) else {
             return false;
         };
         let occlusion = self
@@ -67,7 +115,7 @@ impl App {
             .as_ref()
             .map(|s| spatial_results::Occlusion::new_visible(rect, &s.4, projected, self));
         let visible = |p: Point| {
-            let world = [p[0], p[1], z];
+            let world = self.underlay_world(u.id, p);
             let q = project(world);
             self.sections.contains(world)
                 && rect.contains(q.0)
@@ -79,11 +127,11 @@ impl App {
         let hovered = pointer.filter(|p| {
             let corner = bounds
                 .iter()
-                .find(|&&q| project([q[0], q[1], z]).0.distance(*p) <= 10.);
+                .find(|&&q| project(self.underlay_world(u.id, q)).0.distance(*p) <= 10.);
             visible(corner.copied().unwrap_or_else(|| camera.world(*p, rect)))
         });
         for p in bounds.into_iter().filter(|&p| visible(p)) {
-            let at = project([p[0], p[1], z]).0;
+            let at = project(self.underlay_world(u.id, p)).0;
             let hot = hovered.is_some_and(|p| p.distance(at) <= 10.);
             ui.painter().rect_filled(
                 Rect::from_center_size(at, Vec2::splat(if hot { 11. } else { 8. })),
@@ -94,9 +142,23 @@ impl App {
         if ui.input(|i| i.modifiers.shift || i.modifiers.ctrl) && self.underlay_drag.is_none() {
             return false;
         }
+        let snap = pointer.and_then(|p| {
+            self.spatial_snap_without_underlay(p, project, projected, rect, Some(u.id))
+        });
+        let target = snap.map(|(_, world)| {
+            self.underlay_view_frame(u.id)
+                .map_or([world[0], world[1]], |f| f.coords(world))
+        });
+        if let Some((_, world)) = snap {
+            ui.painter().circle_stroke(
+                project(world).0,
+                5.,
+                Stroke::new(1.7_f32, Color32::from_rgb(70, 235, 225)),
+            );
+        }
         let saved = self.camera;
         self.camera = camera;
-        let handled = self.handle_underlay_drag(ui, response, rect, hovered);
+        let handled = self.handle_underlay_drag(ui, response, rect, hovered, target);
         self.camera = saved;
         if handled {
             self.spatial.lock_edit_camera();
@@ -108,7 +170,8 @@ impl App {
             .underlays
             .iter()
             .find(|u| u.id == id && u.visible && self.show_dxf)?;
-        u.corners()
+        let [x0, y0, x1, y1] = self.cached_underlay_bounds(u)?;
+        Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| u.point(p)))
     }
     pub(super) fn select_underlay(&mut self, id: u64) {
         if self.underlay_corners(id).is_none()
@@ -167,6 +230,13 @@ impl App {
             for label in d.labels.iter_mut().filter(|l| l.layer.starts_with(&prefix)) {
                 map_label(label, point, vector);
             }
+            for line in d
+                .hatch_lines
+                .iter_mut()
+                .filter(|l| l.layer.starts_with(&prefix))
+            {
+                line.points = line.points.map(point);
+            }
         }
     }
     pub(super) fn cancel_underlay_drag(&mut self) {
@@ -194,7 +264,9 @@ impl App {
             .filter_map(|(index, u)| {
                 if ids.contains(&u.id) {
                     let floor = self.building.underlay_floors.get(&u.id).copied();
-                    deleted.push((index, u, floor));
+                    let offset = self.building.underlay_offsets.get(&u.id).copied();
+                    let view = self.building.underlay_views.get(&u.id).copied();
+                    deleted.push((index, u, floor, offset, view));
                     None
                 } else {
                     Some(u)
@@ -211,6 +283,7 @@ impl App {
             history: self.history.len(),
             deleted,
             grouped,
+            replaced: None,
         });
         self.underlay_selection.retain(|id| !ids.contains(id));
         if self.selected_underlay.is_some_and(|id| ids.contains(&id)) {
@@ -238,9 +311,28 @@ impl App {
             return true;
         }
         let previous = self.underlay_history.pop().unwrap();
+        if let Some((drawing, styles)) = previous.replaced {
+            if let Some(u) = self.underlays.iter_mut().find(|u| u.id == previous.id) {
+                u.data = Data::Dxf(drawing);
+                let prefix = format!("#{} · ", previous.id);
+                self.layers.retain(|key, _| !key.starts_with(&prefix));
+                self.layers.extend(styles);
+                self.sync_underlays();
+                self.status = "Обновление подложки отменено".into();
+            }
+            return true;
+        }
         if !previous.deleted.is_empty() {
             let mut ids = vec![];
-            for (index, u, floor) in previous.deleted {
+            for (index, u, floor, offset, view) in previous.deleted {
+                if let Some(view) =
+                    view.filter(|id| self.editing_views.data.items.iter().any(|v| v.id == *id))
+                {
+                    self.building.underlay_views.insert(u.id, view);
+                }
+                if let Some(offset) = offset {
+                    self.building.underlay_offsets.insert(u.id, offset);
+                }
                 if let Some(floor) = floor {
                     self.building.underlay_floors.insert(u.id, floor);
                 }
@@ -265,6 +357,7 @@ impl App {
         response: &egui::Response,
         rect: Rect,
         hovered: Option<Pos2>,
+        snapped: Option<Point>,
     ) -> bool {
         if self.underlays_locked || self.input_locked {
             self.cancel_underlay_drag();
@@ -300,6 +393,7 @@ impl App {
                                     history: self.history.len(),
                                     deleted: vec![],
                                     grouped: false,
+                                    replaced: None,
                                 },
                                 anchor: world,
                                 corner,
@@ -319,7 +413,7 @@ impl App {
             if let (Some(d), Some(p)) =
                 (&self.underlay_drag, ui.input(|i| i.pointer.interact_pos()))
             {
-                let target = self.camera.world(p, rect);
+                let target = snapped.unwrap_or_else(|| self.camera.world(p, rect));
                 let mut transform = d.before.transform;
                 if let Some(corner) = d.corner {
                     let opposite = d.bounds[(corner + 2) % 4];

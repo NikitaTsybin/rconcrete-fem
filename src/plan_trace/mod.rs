@@ -1,13 +1,18 @@
 mod limits;
 pub use mini_fem::geometry;
 mod app;
+mod cad_text;
+mod dwg_import;
 mod import;
+mod pdf_page;
 mod snap;
 #[allow(dead_code)]
 #[path = "../fem_shared/dxf.rs"]
 mod source_dxf;
 #[cfg(not(target_arch = "wasm32"))]
 pub use app::run;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use app::{lir_worker_read, lir_worker_recover};
 #[cfg(target_arch = "wasm32")]
 pub use app::{start_web, stop_web};
 mod platform;

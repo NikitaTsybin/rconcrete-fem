@@ -1,4 +1,5 @@
 //! Pilot plate reinforcement. ML proposes; independent NDM must prove equilibrium.
+pub mod column;
 pub mod ml;
 pub mod ndm;
 use super::{
@@ -68,6 +69,8 @@ pub const STEEL: [(&str, f64, f64, f64); 2] =
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "column::Layout::is_default")]
+    pub column: column::Layout,
     pub concrete: usize,
     pub steel: usize,
     pub asbx: f64,
@@ -87,6 +90,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            column: column::Layout::default(),
             concrete: 2,
             steel: 0,
             asbx: 35.,

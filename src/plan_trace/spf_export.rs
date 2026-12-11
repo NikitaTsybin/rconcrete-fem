@@ -42,6 +42,42 @@ fn native_load(value_kn: f64, axis: usize, gamma: f64) -> (f64, [f64; 3]) {
     direction[axis] = if axis == 2 { -1. } else { 1. };
     (-value_kn / G_STANDARD / gamma, direction)
 }
+fn line_components(
+    mut path: Vec<Point>,
+    closed: bool,
+    direction: Direction,
+    value: f64,
+) -> Vec<(usize, f64, Vec<Point>)> {
+    if path.len() < 2 {
+        return vec![];
+    }
+    if closed && path.last() != path.first() {
+        path.push(path[0]);
+    }
+    if direction != Direction::NormalXoy {
+        // A native free line load can carry a whole polyline. Keep the chain
+        // recovered from LIR rather than creating another object per FE edge.
+        return direction
+            .force(value)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| *v != 0.)
+            .map(|(axis, v)| (axis, v, path.clone()))
+            .collect();
+    }
+    // n(XOY) turns with each segment. A single constant global vector would
+    // change the action at bends, so retain separate vector components here.
+    path.windows(2)
+        .flat_map(|p| {
+            direction
+                .line_force(value, p[0], p[1])
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| *v != 0.)
+                .map(|(axis, v)| (axis, v, p.to_vec()))
+        })
+        .collect()
+}
 struct Zone {
     floor: u64,
     case: u32,
@@ -85,26 +121,27 @@ fn zones_to_loads(mut zones: Vec<Zone>) -> Result<Vec<w::Load>, String> {
             zone.value
         };
         let (value, direction) = native_load(signed, zone.axis, zone.gamma);
-        for (i, p) in saf_export::polygonal_load_parts(shape)?
-            .into_iter()
-            .enumerate()
-        {
+        // Native SPF stores an outer ring and HoleCont rings in one area load.
+        // Keep holes intact; the one-boundary SAF splitter is not needed here.
+        for (i, p) in shape.0.into_iter().enumerate() {
             if p.unsigned_area() < 1e-8 {
                 continue;
             }
-            let points = p
-                .exterior()
-                .0
-                .iter()
-                .take(p.exterior().0.len() - 1)
-                .map(|p| [p.x / 1000., p.y / 1000., zone.z / 1000.])
-                .collect();
+            let ring = |r: &LineString<f64>| {
+                r.0.iter()
+                    .take(r.0.len().saturating_sub(1))
+                    .map(|p| [p.x / 1000., p.y / 1000., zone.z / 1000.])
+                    .collect()
+            };
+            let points = ring(p.exterior());
+            let holes = p.interiors().iter().map(ring).collect();
             loads.push(w::Load {
                 floor: zone.floor,
                 name: format!("{} · {}", zone.name, i + 1),
                 case: zone.case,
                 shape: w::Shape::Area,
                 points,
+                holes,
                 value,
                 direction,
             });
@@ -112,11 +149,12 @@ fn zones_to_loads(mut zones: Vec<Zone>) -> Result<Vec<w::Load>, String> {
     }
     Ok(loads)
 }
-fn prepare(app: &App) -> Result<Prepared, String> {
+fn prepare(app: &mut App) -> Result<Prepared, String> {
     app.building.validate()?;
     if !app.gravity.is_finite() || app.gravity <= 0. {
         return Err("Некорректное g проекта".into());
     }
+    app.sync_slab_cuts();
     let library = app.stiffnesses.for_variant(app.stiffness_variant);
     let title = app
         .project_path
@@ -260,7 +298,7 @@ fn prepare(app: &App) -> Result<Prepared, String> {
         }
         match c.kind {
             Kind::Slab => {
-                let p = c.mesh_boundary(app.mesh_size.max(1.))?;
+                let p = c.mesh_boundary(c.mesh_step(app.mesh_size.max(1.)))?;
                 model::valid(&p)?;
                 slabs.insert(c.id, scene.elements.len());
                 scene.elements.push(w::Element {
@@ -335,7 +373,7 @@ fn prepare(app: &App) -> Result<Prepared, String> {
     }
     for c in &app.contours {
         match c.kind {
-            Kind::Hole if !c.placement.ignore_opening && c.placement.cut_source.is_none() => {
+            Kind::Hole if !c.placement.ignore_opening => {
                 let index = c
                     .parent
                     .and_then(|id| slabs.get(&id))
@@ -343,7 +381,7 @@ fn prepare(app: &App) -> Result<Prepared, String> {
                 if let w::Geometry::Slab { points, holes, .. } =
                     &mut scene.elements[*index].geometry
                 {
-                    let p = c.mesh_boundary(app.mesh_size.max(1.))?;
+                    let p = c.mesh_boundary(c.mesh_step(app.mesh_size.max(1.)))?;
                     model::valid(&p)?;
                     holes.push(
                         p.iter()
@@ -416,6 +454,7 @@ fn prepare(app: &App) -> Result<Prepared, String> {
                             w::Shape::Point
                         },
                         points: vec![meters([p[0], p[1], z])],
+                        holes: vec![],
                         value: raw,
                         direction,
                     });
@@ -426,31 +465,21 @@ fn prepare(app: &App) -> Result<Prepared, String> {
                     return Err("Распределённый момент не поддержан".into());
                 }
                 let path = c.mesh_boundary(app.mesh_size.max(1.))?;
-                let count = if c.closed() {
-                    path.len()
-                } else {
-                    path.len().saturating_sub(1)
-                };
-                for i in 0..count {
-                    let [a, b] = [path[i], path[(i + 1) % path.len()]];
-                    for (axis, v) in data
-                        .direction
-                        .line_force(value, a, b)
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, v)| *v != 0.)
-                    {
-                        let (raw, direction) = native_load(v, axis, gamma);
-                        scene.loads.push(w::Load {
-                            floor,
-                            name: format!("{} · {} {}", label(c), i + 1, ["X", "Y", "Z"][axis]),
-                            case,
-                            shape: w::Shape::Line,
-                            points: vec![meters([a[0], a[1], z]), meters([b[0], b[1], z])],
-                            value: raw,
-                            direction,
-                        });
-                    }
+                for (i, (axis, v, path)) in line_components(path, c.closed(), data.direction, value)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (raw, direction) = native_load(v, axis, gamma);
+                    scene.loads.push(w::Load {
+                        floor,
+                        name: format!("{} · {} {}", label(c), i + 1, ["X", "Y", "Z"][axis]),
+                        case,
+                        shape: w::Shape::Line,
+                        points: path.iter().map(|p| meters([p[0], p[1], z])).collect(),
+                        holes: vec![],
+                        value: raw,
+                        direction,
+                    });
                 }
             }
             Kind::LoadArea => {
@@ -577,6 +606,54 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn line_resultant(components: &[(usize, f64, Vec<Point>)]) -> ([f64; 3], [f64; 3]) {
+        let mut force = [0.; 3];
+        let mut moment = [0.; 3];
+        for (axis, value, path) in components {
+            for p in path.windows(2) {
+                let length = (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]) / 1000.;
+                let r = [(p[0][0] + p[1][0]) / 2000., (p[0][1] + p[1][1]) / 2000., 0.];
+                let mut f = [0.; 3];
+                f[*axis] = value * length;
+                for j in 0..3 {
+                    force[j] += f[j];
+                    moment[j] += r[(j + 1) % 3] * f[(j + 2) % 3] - r[(j + 2) % 3] * f[(j + 1) % 3];
+                }
+            }
+        }
+        (force, moment)
+    }
+    #[test]
+    fn bent_global_line_stays_one_polyline_and_keeps_force_and_moment() {
+        let path = vec![[0., 0.], [3000., 0.], [3000., 4000.]];
+        for (axis, force, moment) in [
+            (Direction::X, [14., 0., 0.], [0., 0., -16.]),
+            (Direction::Y, [0., 14., 0.], [0., 0., 33.]),
+            (Direction::Z, [0., 0., -14.], [-16., 33., 0.]),
+        ] {
+            let parts = line_components(path.clone(), false, axis, 2.);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].2, path);
+            assert_eq!(line_resultant(&parts), (force, moment));
+        }
+    }
+    #[test]
+    fn closed_line_retains_closing_segment_and_normal_load_turns_at_bends() {
+        let square = vec![[0., 0.], [1000., 0.], [1000., 1000.], [0., 1000.]];
+        let parts = line_components(square, true, Direction::Z, 3.);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].2.len(), 5);
+        assert_eq!(parts[0].2.first(), parts[0].2.last());
+        assert_eq!(line_resultant(&parts), ([0., 0., -12.], [-6., 6., 0.]));
+        let parts = line_components(
+            vec![[0., 0.], [3000., 0.], [3000., 4000.]],
+            false,
+            Direction::NormalXoy,
+            2.,
+        );
+        assert_eq!(parts.len(), 2);
+        assert_eq!(line_resultant(&parts), ([-8., 6., 0.], [0., 0., 25.]));
+    }
     #[test]
     fn spf_units_preserve_design_values_for_each_axis() {
         for axis in 0..3 {
@@ -586,6 +663,83 @@ mod tests {
                 assert_eq!(dir[axis], if axis == 2 { -1. } else { 1. });
             }
         }
+    }
+    #[test]
+    fn spf_writes_slab_subtraction_as_a_host_opening_at_the_same_level() {
+        let mut app = App::new_project();
+        app.building.enabled = true;
+        app.building.floors.push(building::Floor {
+            id: 2,
+            name: "Верхний".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        let slab = |id, points| -> Contour {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "Slab", "points": points, "curves": [], "support_open": false
+            }))
+            .unwrap()
+        };
+        let outer = vec![[0., 0.], [4000., 0.], [4000., 4000.], [0., 4000.]];
+        let mut cutter = slab(
+            2,
+            vec![
+                [1100., 1500.],
+                [1500., 1900.],
+                [1900., 1500.],
+                [1500., 1100.],
+            ],
+        );
+        cutter.curves = vec![
+            model::Curve::Arc([[1100., 1500.], [1500., 1900.], [1900., 1500.]]),
+            model::Curve::Arc([[1900., 1500.], [1500., 1100.], [1100., 1500.]]),
+        ];
+        cutter.rebuild().unwrap();
+        cutter.mesh_size_mm = 100.;
+        cutter.placement.cut_other_slabs = true;
+        app.contours = vec![slab(1, outer.clone()), cutter, slab(3, outer)];
+        app.next_id = 4;
+        app.building.contour_floors = BTreeMap::from([(1, 1), (2, 1), (3, 2)]);
+        let stiffness = app.stiffnesses.add_default_section(true);
+        app.stiffnesses.assignments = [1, 2, 3].map(|id| (id, stiffness)).into();
+
+        let prepared = prepare(&mut app).unwrap();
+        let decoded = spf_reader::decode(&w::encode(&prepared.scene).unwrap()).unwrap();
+        assert_eq!(decoded.elements.len(), 3);
+        let geometry = |id| {
+            &decoded
+                .elements
+                .iter()
+                .find(|element| element.name.ends_with(&format!("[FEM {id}]")))
+                .unwrap()
+                .geometry
+        };
+        let spf_reader::Geometry::Slab { holes, .. } = geometry(1) else {
+            panic!()
+        };
+        let spf_reader::Geometry::Slab {
+            outer,
+            holes: cutter_holes,
+            ..
+        } = geometry(2)
+        else {
+            panic!()
+        };
+        let spf_reader::Geometry::Slab {
+            holes: upper_holes, ..
+        } = geometry(3)
+        else {
+            panic!()
+        };
+        assert_eq!(holes.len(), 1);
+        assert!(cutter_holes.is_empty() && upper_holes.is_empty());
+        assert!(outer.len() > 8);
+        let footprint = |points: &[spf_reader::Point3]| {
+            polygon(&points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>()).unwrap()
+        };
+        let hole = footprint(&holes[0]);
+        let insert = footprint(outer);
+        assert!(hole.xor(&insert).unsigned_area() < 1e-9);
     }
     #[test]
     fn spf_overlap_envelope_and_additive_zones_preserve_resultant() {
@@ -625,16 +779,61 @@ mod tests {
         assert!((force - 20.).abs() < 1e-10); // 2*2 + 3*4 + 1*4
     }
     #[test]
+    fn perforated_area_is_one_native_load_without_saf_partitioning() {
+        let outer = polygon(&[[0., 0.], [6000., 0.], [6000., 4000.], [0., 4000.]]).unwrap();
+        let hole = polygon(&[
+            [1000., 1000.],
+            [2000., 1000.],
+            [2000., 2000.],
+            [1000., 2000.],
+        ])
+        .unwrap();
+        let shape = MultiPolygon(vec![outer]).difference(&hole);
+        let loads = zones_to_loads(vec![Zone {
+            floor: 1,
+            case: 1,
+            axis: 2,
+            z: 6600.,
+            value: 2.,
+            gamma: 1.3,
+            additive: false,
+            name: "Hole".into(),
+            shape,
+        }])
+        .unwrap();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].holes.len(), 1);
+        let area = polygon(
+            &loads[0]
+                .points
+                .iter()
+                .map(|p| [p[0], p[1]])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .unsigned_area()
+            - polygon(
+                &loads[0].holes[0]
+                    .iter()
+                    .map(|p| [p[0], p[1]])
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .unsigned_area();
+        assert!((area - 23.).abs() < 1e-10);
+        assert!((area * loads[0].value * 1.3 * G_STANDARD - 46.).abs() < 1e-10);
+    }
+    #[test]
     fn opt_in_spf_actual_project() {
         let Some(input) = std::env::var_os("MINI_FEM_SPF_INPUT") else {
             return;
         };
         let mut app = App::default();
         let input = PathBuf::from(input);
-        if input
+        let is_lir = input
             .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("lir"))
-        {
+            .is_some_and(|s| s.eq_ignore_ascii_case("lir"));
+        if is_lir {
             let recovered = lir_import::recover_for_export_check(&input, app.gravity).unwrap();
             println!("LIR import notes:\n{}", recovered.source.notes.join("\n"));
             app.accept_lir(recovered);
@@ -645,9 +844,10 @@ mod tests {
         } else {
             app.load_project_path(input).unwrap();
         }
-        if let (Some(source), Some(output)) =
-            (&app.lir_source, std::env::var_os("MINI_FEM_SPF_OUTPUT"))
-        {
+        if let (Some(source), Some(output)) = (
+            app.lir_source.as_ref().filter(|_| is_lir),
+            std::env::var_os("MINI_FEM_SPF_OUTPUT"),
+        ) {
             let output = PathBuf::from(output);
             std::fs::write(
                 output.with_extension("lir-import.json"),
@@ -663,7 +863,7 @@ mod tests {
                 app.load_cases.len()
             );
         }
-        let p = prepare(&app).unwrap();
+        let p = prepare(&mut app).unwrap();
         let bytes = w::encode(&p.scene).unwrap();
         let decoded = spf_reader::decode(&bytes).unwrap();
         assert_eq!(decoded.storeys.len(), app.building.floors.len());
@@ -685,7 +885,7 @@ mod tests {
                 "materials":p.scene.materials.iter().map(|m|serde_json::json!({"guid":m.guid,"name":m.name,"e":m.e_mpa,"nu":m.nu,"density":m.density})).collect::<Vec<_>>(),
                 "cases":p.scene.cases.iter().map(|c|serde_json::json!({"id":c.id,"name":c.name,"gamma":c.gamma,"long_factor":c.long_factor,"action":c.action})).collect::<Vec<_>>(),
                 "combinations":p.scene.combinations.iter().map(|c|serde_json::json!({"name":c.name,"factors":c.factors})).collect::<Vec<_>>(),
-                "loads":p.scene.loads.iter().map(|l|serde_json::json!({"name":l.name,"floor":l.floor,"case":l.case,"shape":format!("{:?}",l.shape),"points":l.points,"value":l.value,"direction":l.direction})).collect::<Vec<_>>()
+                "loads":p.scene.loads.iter().map(|l|serde_json::json!({"name":l.name,"floor":l.floor,"case":l.case,"shape":format!("{:?}",l.shape),"points":l.points,"holes":l.holes,"value":l.value,"direction":l.direction})).collect::<Vec<_>>()
             });
             std::fs::write(
                 output.with_extension("expected.json"),

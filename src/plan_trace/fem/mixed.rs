@@ -200,6 +200,61 @@ mod tests {
     }
 
     #[test]
+    fn binary_lira_places_each_physical_quad_span_on_one_node() {
+        use crate::plan_trace::loads::Direction;
+
+        for alternate in [false, true] {
+            let (mesh, mut all, materials) = fixture(alternate);
+            all[2].kind = Kind::LoadLine;
+            all[2].points = vec![[0., 100.], [2000., 900.]];
+            let data = all[2].load.as_mut().unwrap();
+            data.closed = false;
+            data.direction = Direction::NormalXoy;
+            let cases = [LoadCase::new(1)];
+            let run = |projection| {
+                super::lira_model_with_line_projection(
+                    &mesh,
+                    &all,
+                    &materials,
+                    &cases,
+                    10.,
+                    1000.,
+                    &Default::default(),
+                    projection,
+                )
+                .unwrap()
+            };
+            let (scene, loads) = run(LiraLineProjection::NearestNode);
+            let (_, consistent) = run(LiraLineProjection::Consistent);
+            assert!(loads[0].nodal.iter().all(|&force| force == 0.));
+            for (axis, expected) in [(0, 4.), (1, -10.)] {
+                let values = &loads[0].components[axis].nodal;
+                let active = values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, force)| **force != 0.)
+                    .collect::<Vec<_>>();
+                assert_eq!(active.len(), 2);
+                for ((node, value), xy) in active.into_iter().zip([[0., 0.], [1000., 1000.]]) {
+                    assert_eq!(scene.xyz[node][..2], xy);
+                    assert!((*value - expected).abs() < 1e-12);
+                }
+                let distributed = &consistent[0].components[axis].nodal;
+                assert!(
+                    distributed
+                        .iter()
+                        .filter(|force| force.abs() > 1e-10)
+                        .count()
+                        > 2
+                );
+                assert!(
+                    (distributed.iter().sum::<f64>() - values.iter().sum::<f64>()).abs() < 1e-12
+                );
+            }
+        }
+    }
+
+    #[test]
     fn beam_line_export_removes_forest_only_for_complete_member_intervals() {
         let (mesh, mut all, materials) = fixture(false);
         let mut beam = all[1].clone();
@@ -225,24 +280,35 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let (scene, forces) = super::lira_model(
-            &mesh,
-            &all,
-            &materials,
-            &[LoadCase::new(1)],
-            10.,
-            1000.,
-            &settings,
-        )
-        .unwrap();
-        assert_eq!(scene.beams.len(), 2);
-        assert!(forces[0].beam.iter().all(|q| (*q - 10.).abs() < 1e-10));
-        assert!(forces[0].nodal.iter().all(|v| v.abs() < 1e-10));
-        assert!((forces[0].resultant(&scene)[0] + 20.).abs() < 1e-8);
-        line.points = vec![[250., 1000.], [750., 1000.]];
-        let (remaining, q) = beam_line_export(&[line], &scene, 10.);
-        assert!(q.is_empty());
-        assert_eq!(remaining.len(), 1);
+        for projection in [
+            LiraLineProjection::Consistent,
+            LiraLineProjection::NearestNode,
+        ] {
+            let (scene, forces) = super::lira_model_with_line_projection(
+                &mesh,
+                &all,
+                &materials,
+                &[LoadCase::new(1)],
+                10.,
+                1000.,
+                &settings,
+                projection,
+            )
+            .unwrap();
+            assert_eq!(scene.beams.len(), 2);
+            assert!(forces[0].beam.iter().all(|q| (*q - 10.).abs() < 1e-10));
+            assert!(forces[0].nodal.iter().all(|v| v.abs() < 1e-10));
+            assert!((forces[0].resultant(&scene)[0] + 20.).abs() < 1e-8);
+            line.points = vec![[0.0000047, 1000.], [1999.9999879, 1000.]];
+            let output = beam_line_export(std::slice::from_ref(&line), &scene, 10.);
+            assert_eq!(output.uniform[&1], [10., 10.]);
+            assert!(output.sources.is_empty());
+            line.points = vec![[250., 1000.], [600., 1000.]];
+            let output = beam_line_export(std::slice::from_ref(&line), &scene, 10.);
+            assert!(output.uniform.is_empty());
+            assert_eq!(output.sources.len(), 1);
+            assert_eq!(output.sources[0].points, line.points);
+        }
     }
     #[test]
     fn native_beam_slab_coupling_self_weight_and_combination_balance() {
@@ -760,21 +826,24 @@ fn point_optional(
     value: f64,
     f: &mut [f64],
 ) -> Option<()> {
-    for i in candidates(
-        index,
-        owner,
-        [p[0] - 1e-9, p[1] - 1e-9, p[0] + 1e-9, p[1] + 1e-9],
-    ) {
-        if let Some(n) = cells[i].point_weights(p) {
-            super::cut_forces::active(i);
-            for (&node, weight) in cells[i].nodes().iter().zip(n) {
-                f[3 * node] += value * weight;
-                super::cut_forces::load(3 * node, value * weight);
-            }
-            return Some(());
-        }
+    let (i, weights) = point_owner(cells, index, owner, p)?;
+    super::cut_forces::active(i);
+    for (&node, weight) in cells[i].nodes().iter().zip(weights) {
+        f[3 * node] += value * weight;
+        super::cut_forces::load(3 * node, value * weight);
     }
-    None
+    Some(())
+}
+
+fn point_owner(
+    cells: &[Physical<'_>],
+    index: &Index,
+    owner: &[usize],
+    p: Point,
+) -> Option<(usize, Vec<f64>)> {
+    candidates(index, owner, super::line_quadrature::bounds(p, p))
+        .into_iter()
+        .find_map(|i| cells[i].point_weights(p).map(|weights| (i, weights)))
 }
 
 fn loads(
@@ -784,7 +853,7 @@ fn loads(
     all: &[Contour],
     case: u64,
     g: f64,
-    _step: f64,
+    line_projection: super::LiraLineProjection,
     n: usize,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let mut f = vec![0.; n];
@@ -861,10 +930,36 @@ fn loads(
                                 .map(|p| [p.x, p.y])
                                 .collect::<Vec<_>>()
                         });
-                    super::line_quadrature::integrate(a, b, polygons, |p, ds| {
-                        let _ = point_optional(cells, index, owner, p, value * ds, &mut f);
-                        Ok(())
-                    })?;
+                    match line_projection {
+                        super::LiraLineProjection::Consistent => {
+                            super::line_quadrature::integrate(a, b, polygons, |p, ds| {
+                                let _ = point_optional(cells, index, owner, p, value * ds, &mut f);
+                                Ok(())
+                            })?;
+                        }
+                        super::LiraLineProjection::NearestNode => {
+                            super::line_quadrature::quadrature_spans(a, b, polygons, |samples| {
+                                // Use the same in-mesh quadrature points as the consistent
+                                // projection, including on numerically ambiguous edges.
+                                let (mid, _) = samples[2];
+                                let mut resultant = 0.;
+                                let nearest = samples
+                                    .into_iter()
+                                    .filter_map(|(p, ds)| {
+                                        let (i, weights) = point_owner(cells, index, owner, p)?;
+                                        resultant += value * ds * weights.iter().sum::<f64>();
+                                        Some(&cells[i])
+                                    })
+                                    .flat_map(|cell| cell.vertices().iter().zip(cell.nodes()))
+                                    .map(|(p, &node)| (node, (p[0] - mid[0]).hypot(p[1] - mid[1])))
+                                    .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+                                if let Some((node, _)) = nearest {
+                                    f[3 * node] += resultant;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -950,7 +1045,6 @@ pub(super) fn solve(
         .sp_cholesky(Side::Upper)
         .map_err(|e| format!("MITC4/DKT: проверьте закрепления и связность: {e:?}"))?;
     let index = Index::new(geometry, size / 1000.);
-    let step = super::line_load_step_m(all, size);
     let results = super::parallel_cases::map(
         cases,
         free.max(mesh.nodes.len() * 3).max(cells.len() * 12),
@@ -960,7 +1054,16 @@ pub(super) fn solve(
             ));
             crate::plan_trace::fem::progress::check_cancel()?;
             super::cut_forces::begin(all, cells.len());
-            let (mut f, mut pressure) = loads(&cells, &index, &owner, all, id, g, step, ndof)?;
+            let (mut f, mut pressure) = loads(
+                &cells,
+                &index,
+                &owner,
+                all,
+                id,
+                g,
+                super::LiraLineProjection::Consistent,
+                ndof,
+            )?;
             if self_weight.contains(&id) {
                 for (i, cell) in cells.iter().enumerate() {
                     let q = cell.material().self_weight_kn_m2(g);
@@ -1185,17 +1288,18 @@ pub(super) fn export_loads(
     g: f64,
     size: f64,
     scene: &super::shell::Scene,
+    line_projection: super::LiraLineProjection,
 ) -> Result<Vec<super::super::lira_export::CaseLoads>, String> {
     let (cells, owner) = physical_cells(mesh, geometry, g, ElementType::Mindlin)?;
     let index = Index::new(geometry, size / 1000.);
-    let step = super::line_load_step_m(all, size);
     let area_only = all
         .iter()
         .filter(|c| !matches!(c.kind, Kind::LoadPoint | Kind::LoadLine))
         .cloned()
         .collect::<Vec<_>>();
-    let (discrete_source, beam_loads) = beam_line_export(all, scene, g);
-    let discrete_only = discrete_source
+    let beam_projection = beam_line_export(all, scene, g);
+    let discrete_only = beam_projection
+        .sources
         .iter()
         .filter(|c| c.kind != Kind::LoadArea)
         .cloned()
@@ -1211,7 +1315,7 @@ pub(super) fn export_loads(
             &discrete_only,
             case.id,
             g,
-            step,
+            line_projection,
             mesh.nodes.len() * 3,
         )?;
         let (_, mut pressure) = loads(
@@ -1221,7 +1325,7 @@ pub(super) fn export_loads(
             &area_only,
             case.id,
             g,
-            step,
+            line_projection,
             mesh.nodes.len() * 3,
         )?;
         if case.kind == super::super::loads::LoadType::SelfWeight {
@@ -1234,7 +1338,8 @@ pub(super) fn export_loads(
             components: vec![],
             nodal: (0..mesh.nodes.len()).map(|i| f[3 * i]).collect(),
             surface: pressure,
-            beam: beam_loads
+            beam: beam_projection
+                .uniform
                 .get(&case.id)
                 .cloned()
                 .unwrap_or_else(|| vec![0.; scene.beams.len()]),
@@ -1243,18 +1348,20 @@ pub(super) fn export_loads(
     Ok(out)
 }
 
-/// Export only complete physical beam intervals as uniform member loads.
-/// Partial overlaps retain the existing forest-of-forces projection.
-fn beam_line_export(
-    all: &[Contour],
-    scene: &super::shell::Scene,
-    g: f64,
-) -> (Vec<Contour>, std::collections::BTreeMap<u64, Vec<f64>>) {
-    let mut output = vec![];
-    let mut forces = std::collections::BTreeMap::new();
+#[derive(Default)]
+struct BeamLineProjection {
+    sources: Vec<Contour>,
+    uniform: BTreeMap<u64, Vec<f64>>,
+}
+
+/// Loads along each fully covered beam remain uniform member loads.
+/// The remaining parts of the line go through the plate projection.
+fn beam_line_export(all: &[Contour], scene: &super::shell::Scene, g: f64) -> BeamLineProjection {
+    const XY_TOLERANCE_MM: f64 = crate::plan_trace::building_mesh::WELD_TOLERANCE_MM;
+    let mut output = BeamLineProjection::default();
     for c in all {
         if c.kind != Kind::LoadLine || c.load.is_none() {
-            output.push(c.clone());
+            output.sources.push(c.clone());
             continue;
         }
         let data = c.load.as_ref().unwrap();
@@ -1273,6 +1380,10 @@ fn beam_line_export(
             if l2 <= 1e-16 {
                 continue;
             }
+            let length = l2.sqrt();
+            // Ends and lateral alignment must agree with the mesh at the same
+            // physical tolerance, regardless of the source segment length.
+            let end_tolerance = XY_TOLERANCE_MM / length;
             let mut spans = vec![];
             for (i, beam) in scene.beams.iter().enumerate() {
                 let p = beam.nodes.map(|n| scene.xyz[n]);
@@ -1281,24 +1392,24 @@ fn beam_line_export(
                 }
                 let t = p.map(|p| ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2);
                 let distance =
-                    p.map(|p| ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() / l2.sqrt());
+                    p.map(|p| ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() / length);
                 let lo = t[0].min(t[1]);
                 let hi = t[0].max(t[1]);
-                if distance.iter().all(|v| *v <= 1e-4)
-                    && lo >= -1e-9
-                    && hi <= 1. + 1e-9
-                    && hi - lo > 1e-12
-                {
-                    spans.push([lo.max(0.), hi.min(1.)]);
-                    forces
+                let covered = lo >= -end_tolerance
+                    && hi <= 1. + end_tolerance
+                    && hi.min(1.) - lo.max(0.) > 1e-12;
+                if covered && distance.iter().all(|v| *v <= XY_TOLERANCE_MM) {
+                    spans.push((lo.max(0.), hi.min(1.)));
+                    output
+                        .uniform
                         .entry(data.case_id)
                         .or_insert_with(|| vec![0.; scene.beams.len()])[i] += q;
                 }
             }
-            spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut cursor = 0.;
             let mut gaps = vec![];
-            for [lo, hi] in spans {
+            for (lo, hi) in spans {
                 if lo > cursor + 1e-10 {
                     gaps.push([cursor, lo]);
                 }
@@ -1315,9 +1426,9 @@ fn beam_line_export(
                 ];
                 part.curves.clear();
                 part.load.as_mut().unwrap().closed = false;
-                output.push(part);
+                output.sources.push(part);
             }
         }
     }
-    (output, forces)
+    output
 }

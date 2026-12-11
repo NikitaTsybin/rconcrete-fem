@@ -1,5 +1,8 @@
 //! Temporary view state, never a change to the calculation model.
 use super::*;
+#[cfg(test)]
+#[path = "visibility_master_tests.rs"]
+mod master_tests;
 type FeKeys = std::collections::BTreeSet<(u8, usize)>;
 
 #[derive(Default)]
@@ -252,6 +255,19 @@ impl App {
         (active_only && floor != self.building.active) || !self.building.floor_visible(floor)
     }
     pub(super) fn underlay_hidden(&self, id: u64) -> bool {
+        if self.spatial.enabled
+            && self.sections.active()
+            && self
+                .underlay_world_corners(id)
+                .is_some_and(|q| !self.sections.intersects(q))
+        {
+            return true;
+        }
+        if self.building.underlay_views.contains_key(&id) {
+            return self.fe_isolated()
+                || self.underlay_plane_hidden(id)
+                || self.view_visibility.underlays.contains(&id);
+        }
         self.fe_isolated()
             || (self.active_floor_only()
                 && self
@@ -374,7 +390,8 @@ impl App {
             self.spatial.source_revision,
             self.view_visibility.revision,
             self.drawing_visibility.beam as usize
-                | ((self.drawing_visibility.columns as usize) << 1),
+                | ((self.drawing_visibility.columns as usize) << 1)
+                | ((self.drawing_visibility.contours[2] as usize) << 2),
         ];
         if let Some((old, list)) = &*self.view_visibility.draw_list.borrow() {
             if *old == key {
@@ -458,6 +475,9 @@ impl App {
         s: &crate::plan_trace::fem::shell::Surface,
         scene: &crate::plan_trace::fem::shell::Scene,
     ) -> bool {
+        if s.support.is_some() && !self.drawing_visibility.contours[2] {
+            return false;
+        }
         if self.spatial.enabled
             && self.sections.active()
             && !self

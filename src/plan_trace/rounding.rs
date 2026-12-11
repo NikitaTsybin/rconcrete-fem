@@ -512,7 +512,7 @@ impl App {
         );
         Ok(removed)
     }
-    fn round_coordinates(&mut self) -> Result<usize, String> {
+    pub(super) fn round_coordinates(&mut self) -> Result<usize, String> {
         let step = self.rounding_step;
         if !step.is_finite() || step <= 0. {
             return Err("Введите положительный шаг округления в мм".into());

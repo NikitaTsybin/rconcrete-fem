@@ -88,7 +88,7 @@ impl Variant {
         }
     }
 }
-fn components<'a>(
+pub(super) fn components<'a>(
     results: &'a Results,
     weights: &[(u64, f64)],
 ) -> Result<Vec<(&'a CaseResult, f64)>, String> {

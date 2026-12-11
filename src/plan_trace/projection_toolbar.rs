@@ -78,6 +78,20 @@ fn same_angle(a: f64, b: f64) -> bool {
     ((a - b + PI).rem_euclid(2. * PI) - PI).abs() < 1e-6
 }
 impl App {
+    pub(in super::super) fn mobile_projection_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Проекция", |ui| {
+            for preset in presets() {
+                if ui.button(preset.label).clicked() {
+                    self.close_editing_view();
+                    self.spatial.yaw = preset.yaw;
+                    self.spatial.pitch = preset.pitch;
+                    self.spatial.camera_busy_until = 0.;
+                    ui.ctx().request_repaint();
+                    ui.close_menu();
+                }
+            }
+        });
+    }
     pub(super) fn projection_toolbar(&mut self, ctx: &egui::Context, canvas: Rect) -> Rect {
         egui::Area::new(egui::Id::new("spatial_projection_toolbar"))
             .order(egui::Order::Middle)
@@ -110,6 +124,7 @@ impl App {
                                 );
                                 cube_icon(ui.painter(), rect.shrink(3.), preset);
                                 if response.on_hover_text(preset.label).clicked() {
+                                    self.close_editing_view();
                                     self.spatial.yaw = preset.yaw;
                                     self.spatial.pitch = preset.pitch;
                                     self.spatial.camera_busy_until = 0.;

@@ -183,6 +183,7 @@ pub(super) fn scene(
             .clone();
         section.validate()?;
         sc.beams.push(shell::BeamGeometry {
+            end_releases: [0; 2],
             rigid_offset_mm: [0.; 2],
             roll_angle_rad: beam.roll_angle_rad,
             id: beam.id,
@@ -409,6 +410,12 @@ fn merge_wall_surfaces(
             }
         }
         let local = crate::plan_trace::quad_mesh::process(local, options)?;
+        if options.flip_free_diagonals {
+            for (&face, triangle) in g.faces.iter().zip(&local.elements) {
+                let nodes = triangle.nodes.map(|n| global[n]);
+                sc.surfaces[face].nodes.copy_from_slice(&nodes);
+            }
+        }
         for (i, &n) in global.iter().enumerate() {
             if local.constrained_nodes.contains(&i) {
                 continue;
@@ -522,6 +529,8 @@ mod level_tests {
         };
         let data = Data {
             wall_quad_options: Default::default(),
+            joint_alignment: Default::default(),
+            rigid_alignment: Default::default(),
             wall_mesh_step: 0.,
             wall_mesh: None,
             wall_quads: vec![],
@@ -785,6 +794,7 @@ mod wall_quad_regression {
             backend: Default::default(),
             merge: true,
             optimise: true,
+            ..Default::default()
         };
         let mut alone = sc.clone();
         merge_wall_surfaces(&mut alone, 0, options, &BTreeSet::new()).unwrap();
@@ -793,6 +803,61 @@ mod wall_quad_regression {
         sc.surfaces.push(wall(2, vec![4, 5, 6, 7]));
         merge_wall_surfaces(&mut sc, 0, options, &BTreeSet::new()).unwrap();
         assert_eq!(sc.xyz[4], xyz[4]);
+    }
+
+    #[test]
+    fn wall_diagonal_flip_writes_back_the_unpaired_triangle() {
+        let xyz = vec![
+            [15., 0., 0.],
+            [773.333333, 0., 0.],
+            [662.219361, 0., 683.333333],
+            [500., 0., 683.333333],
+            [0., 0., 683.333333],
+        ];
+        let mut scene = shell::Scene {
+            plan: vec![usize::MAX; xyz.len()],
+            xyz,
+            surfaces: [[0, 3, 4], [0, 2, 3], [0, 1, 2]]
+                .map(|nodes| shell::Surface {
+                    nodes: nodes.to_vec(),
+                    material: Material::wall_default(),
+                    rigid_z_mm: 0.,
+                    display: vec![],
+                    support: Some(1),
+                })
+                .to_vec(),
+            fixed: BTreeSet::new(),
+            support_nodes: BTreeMap::new(),
+            fixed_rotations: BTreeSet::new(),
+            beams: vec![],
+        };
+        let boundary = |scene: &shell::Scene| {
+            let mut counts = BTreeMap::<_, usize>::new();
+            for face in &scene.surfaces {
+                let nodes = &face.nodes;
+                for (&a, &b) in nodes.iter().zip(nodes.iter().cycle().skip(1)) {
+                    *counts.entry([a.min(b), a.max(b)]).or_default() += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .filter_map(|(edge, count)| (count == 1).then_some(edge))
+                .collect::<BTreeSet<_>>()
+        };
+        let original = boundary(&scene);
+        merge_wall_surfaces(
+            &mut scene,
+            0,
+            crate::plan_trace::quad_mesh::Options {
+                merge: true,
+                flip_free_diagonals: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(scene.surfaces.len(), 2);
+        assert_eq!(boundary(&scene), original);
     }
 
     #[test]
@@ -837,6 +902,7 @@ mod wall_quad_regression {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
             &BTreeSet::new(),
         )
@@ -854,6 +920,7 @@ mod wall_quad_regression {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
             &BTreeSet::new(),
         )

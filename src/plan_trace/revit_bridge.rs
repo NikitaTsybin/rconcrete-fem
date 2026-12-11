@@ -25,6 +25,27 @@ struct Model {
     columns: Vec<Member>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    #[serde(default)]
+    sync: SyncInfo,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+struct SyncInfo {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    direction: String,
+    #[serde(default)]
+    source_ids: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    deleted: Vec<DeletedLink>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct DeletedLink {
+    kind: String,
+    id: String,
+    revit_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -152,7 +173,29 @@ impl Model {
             beams: vec![],
             columns: vec![],
             warnings: vec![],
+            sync: SyncInfo {
+                version: 1,
+                ..Default::default()
+            },
         };
+        for c in &app.contours {
+            let key = match c.kind {
+                Kind::Slab => "slabs",
+                Kind::Support => "walls",
+                Kind::Hole => "holes",
+                Kind::Beam => "beams",
+                Kind::Column => "columns",
+                _ => continue,
+            };
+            out.sync
+                .source_ids
+                .entry(key.into())
+                .or_default()
+                .push(c.id.to_string());
+        }
+        for key in ["slabs", "walls", "holes", "beams", "columns"] {
+            out.sync.source_ids.entry(key.into()).or_default();
+        }
         let mut skipped = 0;
         let polygon = |c: &Contour| c.points.len() >= 3 && model::valid(&c.points).is_ok();
         let straight = |c: &Contour| c.curves.iter().all(|c| matches!(c, model::Curve::Line(..)));
@@ -257,6 +300,55 @@ impl Model {
             }
         }
         (out, skipped)
+    }
+
+    fn bindings(&self) -> impl Iterator<Item = (&str, Kind, Option<&str>)> {
+        self.slabs
+            .iter()
+            .map(|x| (x.id.as_str(), Kind::Slab, x.revit_id.as_deref()))
+            .chain(
+                self.walls
+                    .iter()
+                    .map(|x| (x.id.as_str(), Kind::Support, x.revit_id.as_deref())),
+            )
+            .chain(
+                self.holes
+                    .iter()
+                    .map(|x| (x.id.as_str(), Kind::Hole, x.revit_id.as_deref())),
+            )
+            .chain(
+                self.beams
+                    .iter()
+                    .map(|x| (x.id.as_str(), Kind::Beam, x.revit_id.as_deref())),
+            )
+            .chain(
+                self.columns
+                    .iter()
+                    .map(|x| (x.id.as_str(), Kind::Column, x.revit_id.as_deref())),
+            )
+    }
+
+    fn without_bindings(&self) -> Self {
+        let mut m = self.clone();
+        m.document_id = None;
+        m.sync = SyncInfo::default();
+        m.warnings.clear();
+        for x in &mut m.slabs {
+            x.revit_id = None;
+        }
+        for x in &mut m.walls {
+            x.revit_id = None;
+        }
+        for x in &mut m.holes {
+            x.revit_id = None;
+        }
+        for x in &mut m.beams {
+            x.revit_id = None;
+        }
+        for x in &mut m.columns {
+            x.revit_id = None;
+        }
+        m
     }
 }
 
@@ -373,6 +465,100 @@ impl App {
             return Err("Проект FEM уже связан с другим документом Revit".into());
         }
         let document_id = incoming.document_id.clone();
+        if !matches!(
+            incoming.sync.direction.as_str(),
+            "" | "fem2revit" | "revit2fem"
+        ) {
+            return Err("Неизвестное направление обмена Revit".into());
+        }
+        if incoming.sync.direction == "fem2revit" {
+            if !incoming.sync.deleted.is_empty()
+                || incoming.without_bindings() != published.without_bindings()
+            {
+                return Err("FEM2Revit: обратное подтверждение может менять только связи, а не геометрию FEM".into());
+            }
+            let mut next = links.clone();
+            let mut seen = std::collections::BTreeSet::new();
+            for (key, _, remote) in incoming.bindings() {
+                let id = key
+                    .parse::<u64>()
+                    .map_err(|_| "Некорректный ID связи Revit")?;
+                if let Some(remote) = remote {
+                    if remote.is_empty() || remote.len() > 128 || !seen.insert(remote) {
+                        return Err("Неоднозначное подтверждение связей Revit".into());
+                    }
+                    next.0.insert(id, remote.into());
+                }
+            }
+            let mut owners = std::collections::BTreeSet::new();
+            if next.0.values().any(|uid| !owners.insert(uid)) {
+                return Err("UniqueId Revit уже принадлежит другому элементу FEM".into());
+            }
+            if incoming.document_id.is_some() {
+                self.revit_identity.document_id = incoming.document_id;
+            }
+            *links = next;
+            return Ok(0);
+        }
+        if !incoming.sync.deleted.is_empty() && incoming.sync.direction != "revit2fem" {
+            return Err("Удаления Revit требуют режима Revit2FEM".into());
+        }
+        let mut removed = std::collections::BTreeSet::new();
+        for deletion in &incoming.sync.deleted {
+            let kind = match deletion.kind.as_str() {
+                "slabs" => Kind::Slab,
+                "walls" => Kind::Support,
+                "holes" => Kind::Hole,
+                "beams" => Kind::Beam,
+                "columns" => Kind::Column,
+                _ => return Err("Неизвестный тип удаляемого элемента Revit".into()),
+            };
+            let id = deletion
+                .id
+                .parse::<u64>()
+                .map_err(|_| "Некорректный ID удаления Revit")?;
+            let record = published
+                .bindings()
+                .find(|(key, k, _)| *key == deletion.id && *k == kind);
+            let expected = record
+                .and_then(|(_, _, uid)| uid)
+                .or_else(|| links.0.get(&id).map(String::as_str));
+            if expected != Some(deletion.revit_id.as_str())
+                || deletion.revit_id.is_empty()
+                || self.contours.iter().any(|c| c.id == id && c.kind != kind)
+            {
+                return Err(format!(
+                    "Удаление FEM {id} не подтверждено сохранённой связью Revit"
+                ));
+            }
+            removed.insert(id);
+        }
+        loop {
+            let extra: Vec<_> = self
+                .contours
+                .iter()
+                .filter(|c| {
+                    c.parent.is_some_and(|p| removed.contains(&p))
+                        || c.placement
+                            .rigid_link_targets
+                            .is_some_and(|targets| targets.iter().any(|id| removed.contains(id)))
+                })
+                .map(|c| c.id)
+                .collect();
+            let before = removed.len();
+            removed.extend(extra);
+            if removed.len() == before {
+                break;
+            }
+        }
+        for c in self.contours.iter().filter(|c| removed.contains(&c.id)) {
+            if self.is_kind_locked(c.kind)
+                || c.placement.movement_locked
+                || self.generator_readonly(c.id)
+            {
+                return Err(format!("Удаление: элемент {} заблокирован в FEM", c.id));
+            }
+        }
         let mut floor_ids = BTreeMap::new();
         for level in incoming.levels {
             if !level.z_mm.is_finite() || level.z_mm.abs() > 1e8 {
@@ -593,6 +779,11 @@ impl App {
             shape,
         } in updates
         {
+            if removed.contains(&id) {
+                return Err(format!(
+                    "Элемент FEM {id} одновременно изменяется и удаляется"
+                ));
+            }
             if points
                 .iter()
                 .flatten()
@@ -680,7 +871,10 @@ impl App {
             {
                 continue;
             }
-            if self.is_kind_locked(kind) || c.placement.movement_locked {
+            if self.is_kind_locked(kind)
+                || c.placement.movement_locked
+                || self.generator_readonly(id)
+            {
                 return Err(format!("Элемент {id} заблокирован в FEM"));
             }
             if let Some(h) = thickness.filter(|_| thickness_changed || width_changed) {
@@ -772,8 +966,27 @@ impl App {
             model::validate_candidate(&contours, &contours[i])
                 .map_err(|e| format!("Элемент {}: {e}", contours[i].id))?;
         }
-        if !changed.is_empty() {
+        let removal_count = contours.iter().filter(|c| removed.contains(&c.id)).count();
+        if removal_count > 0 {
+            contours.retain(|c| !removed.contains(&c.id));
+            building
+                .contour_floors
+                .retain(|id, _| !removed.contains(id));
+            stiffness.assignments.retain(|id, _| !removed.contains(id));
+            stiffness
+                .contour_materials
+                .retain(|id, _| !removed.contains(id));
+            stiffness
+                .contour_designs
+                .retain(|id, _| !removed.contains(id));
+        }
+        // Retain identity tombstones outside geometry Undo. If a receiver-side
+        // Undo restores this FEM ID, the master can reconcile it by the same UID.
+        if !changed.is_empty() || removal_count > 0 {
             self.push_contour_property_undo();
+            if removal_count > 0 {
+                self.select_only(None);
+            }
             self.contours = contours;
             self.building = building;
             self.stiffnesses = stiffness;
@@ -788,13 +1001,116 @@ impl App {
         if document_id.is_some() {
             self.revit_identity.document_id = document_id;
         }
-        Ok(changed.len())
+        Ok(changed.len() + removal_count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn authority_app() -> App {
+        let mut app = App::new_project();
+        app.building.enabled = true;
+        let mut slab = new_contour(1, Kind::Slab);
+        slab.points = rectangle(0., 0., 6000.);
+        let mut hole = new_contour(2, Kind::Hole);
+        hole.parent = Some(1);
+        hole.points = rectangle(200., 200., 500.);
+        let mut wall = new_contour(3, Kind::Support);
+        wall.points = vec![[0., 0.], [6000., 0.]];
+        app.contours = vec![slab, hole, wall];
+        app.next_id = 4;
+        app.sync_stiffness_sources();
+        app
+    }
+
+    #[test]
+    fn authority_ack_changes_only_bindings_and_checks_other_owners() {
+        let mut app = authority_app();
+        let mut links = Links::default();
+        let (published, _) = Model::from_app(&app, &links);
+        let mut ack = published.clone();
+        ack.sync.direction = "fem2revit".into();
+        ack.slabs[0].revit_id = Some("floor-uid".into());
+        assert_eq!(
+            app.merge_revit_geometry(&published, ack.clone(), &mut links),
+            Ok(0)
+        );
+        assert!(app.history.is_empty());
+        ack.slabs[0].points[0][0] += 10.;
+        assert!(app
+            .merge_revit_geometry(&published, ack, &mut links)
+            .is_err());
+        let mut ack = published.clone();
+        ack.sync.direction = "fem2revit".into();
+        ack.slabs[0].revit_id = Some("restored-floor-uid".into());
+        assert_eq!(
+            app.merge_revit_geometry(&published, ack.clone(), &mut links),
+            Ok(0)
+        );
+        links.0.insert(999, "restored-floor-uid".into());
+        assert!(app
+            .merge_revit_geometry(&published, ack, &mut links)
+            .is_err());
+        assert_eq!(app.contours.len(), 3);
+    }
+
+    #[test]
+    fn authority_deletion_is_bound_atomic_undoable_and_keeps_unrelated_wall() {
+        let mut app = authority_app();
+        let mut links = Links::default();
+        links.0.insert(1, "floor-uid".into());
+        links.0.insert(2, "opening-uid".into());
+        let (published, _) = Model::from_app(&app, &links);
+        let mut incoming = published.clone();
+        incoming.sync.direction = "revit2fem".into();
+        incoming.sync.deleted = vec![DeletedLink {
+            kind: "slabs".into(),
+            id: "1".into(),
+            revit_id: "wrong-uid".into(),
+        }];
+        incoming.slabs.clear();
+        incoming.holes.clear();
+        assert!(app
+            .merge_revit_geometry(&published, incoming.clone(), &mut links)
+            .is_err());
+        assert_eq!(app.contours.len(), 3);
+        incoming.sync.deleted[0].revit_id = "floor-uid".into();
+        app.contours[1].placement.movement_locked = true;
+        assert!(app
+            .merge_revit_geometry(&published, incoming.clone(), &mut links)
+            .is_err());
+        assert_eq!(app.contours.len(), 3);
+        app.contours[1].placement.movement_locked = false;
+        let mut legacy = incoming.clone();
+        legacy.sync.direction.clear();
+        assert!(app
+            .merge_revit_geometry(&published, legacy, &mut links)
+            .is_err());
+        assert_eq!(
+            app.merge_revit_geometry(&published, incoming, &mut links),
+            Ok(2)
+        );
+        assert_eq!(
+            app.contours.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(links.0.get(&1).unwrap(), "floor-uid");
+        app.undo();
+        assert_eq!(Model::from_app(&app, &links).0, published);
+    }
+
+    #[test]
+    fn authority_inventory_includes_unsupported_source_geometry() {
+        let mut app = authority_app();
+        app.contours[2].points.push([6000., 4000.]);
+        let (published, skipped) = Model::from_app(&app, &Links::default());
+        assert!(skipped > 0);
+        assert!(published.walls.is_empty());
+        assert_eq!(published.sync.source_ids["walls"], vec!["3"]);
+        assert_eq!(published.sync.version, 1);
+    }
 
     #[test]
     fn bridge_identity_and_links_survive_project_reopen() {

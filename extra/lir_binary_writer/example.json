@@ -1,0 +1,44 @@
+{
+  "nodes_m": [
+    [
+      1,
+      2,
+      3
+    ],
+    [
+      4,
+      2,
+      3
+    ],
+    [
+      7,
+      2,
+      3
+    ]
+  ],
+  "restraint_masks": [
+    63,
+    0,
+    6
+  ],
+  "section": {
+    "e_tf_per_m2": 3000000,
+    "density_tf_per_m3": 2.5,
+    "width_mm": 300,
+    "height_mm": 500
+  },
+  "node2_load": {
+    "direction": 3,
+    "value_tf_or_tf_m": 12
+  },
+  "uniform_loads": [
+    {
+      "direction": 3,
+      "value_tf_per_m": 2
+    },
+    {
+      "direction": 2,
+      "value_tf_per_m": -0.75
+    }
+  ]
+}

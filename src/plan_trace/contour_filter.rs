@@ -66,6 +66,8 @@ enum Criterion {
     IndividualMesh,
     SlabCuts,
     SlabFoundation,
+    ReceivesWind,
+    SpaceType,
     IgnoreOpening,
     WallRigidZones,
     RigidLinkLinked,
@@ -82,7 +84,7 @@ enum Criterion {
 }
 
 impl Criterion {
-    const ALL: [Self; 40] = [
+    const ALL: [Self; 42] = [
         Self::Floor,
         Self::MovementLock,
         Self::LinkedFloors,
@@ -114,6 +116,8 @@ impl Criterion {
         Self::WallRigidZones,
         Self::SlabCuts,
         Self::SlabFoundation,
+        Self::ReceivesWind,
+        Self::SpaceType,
         Self::IgnoreOpening,
         Self::RigidLinkLinked,
         Self::Closed,
@@ -155,6 +159,8 @@ impl Criterion {
             Self::RegionMeshSize => "Размер КЭ области",
             Self::SlabCuts => "Вырезать из других плит",
             Self::SlabFoundation => "Основание C1",
+            Self::ReceivesWind => "Воспринимает ветер",
+            Self::SpaceType => "Тип пространства",
             Self::IgnoreOpening => "Не учитывать отверстие",
             Self::WallRigidZones => "Генерация АЖТ",
             Self::RigidLinkLinked => "Привязка АЖТ",
@@ -172,10 +178,13 @@ impl Criterion {
 
     fn applies(self, kind: Kind) -> bool {
         match self {
+            Self::SpaceType => kind == Kind::Space,
             Self::Floor | Self::LinkedFloors => kind != Kind::Axis,
             Self::MovementLock => true,
             Self::Section | Self::Material | Self::Design => section_family(kind).is_some(),
-            Self::RigidOffset | Self::SlabCuts | Self::SlabFoundation => kind == Kind::Slab,
+            Self::RigidOffset | Self::SlabCuts | Self::SlabFoundation | Self::ReceivesWind => {
+                kind == Kind::Slab
+            }
             Self::BarRigidY | Self::BarRigidZ => matches!(kind, Kind::Beam | Kind::Column),
             Self::LoadMeshConstraint => kind.is_load() && kind != Kind::LoadHole,
             Self::Parent => matches!(
@@ -232,6 +241,7 @@ impl Criterion {
         !matches!(
             self,
             Self::Floor
+                | Self::SpaceType
                 | Self::Section
                 | Self::Material
                 | Self::Design
@@ -260,6 +270,7 @@ impl Criterion {
             })
         };
         match self {
+            Self::SpaceType => space_type_key(app.space_type_name(contour)),
             Self::Floor => app.building.owner(contour.id),
             Self::Section => section().unwrap_or(0),
             Self::Material => library
@@ -329,6 +340,7 @@ impl Criterion {
             Self::RegionMeshSize => offset_key(contour.refinement.as_ref().map_or(0., |r| r.size)),
             Self::SlabCuts => u64::from(contour.placement.cut_other_slabs),
             Self::SlabFoundation => u64::from(contour.use_foundation),
+            Self::ReceivesWind => u64::from(contour.placement.receives_wind),
             Self::IgnoreOpening => u64::from(contour.placement.ignore_opening),
             Self::WallRigidZones => u64::from(contour.placement.wall_rigid_zones),
             Self::RigidLinkLinked => u64::from(contour.placement.rigid_link_targets.is_some()),
@@ -367,10 +379,15 @@ fn section_family(kind: Kind) -> Option<crate::plan_trace::stiffness::Family> {
     use crate::plan_trace::stiffness::Family;
     match kind {
         Kind::Slab | Kind::Support => Some(Family::Slab),
-        Kind::Beam => Some(Family::Beam),
-        Kind::Column => Some(Family::Column),
+        Kind::Beam | Kind::Column => Some(Family::Beam),
         _ => None,
     }
+}
+fn space_type_key(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut state);
+    state.finish()
 }
 
 fn anchor_key(anchor: crate::plan_trace::model::LevelAnchor) -> u64 {
@@ -690,6 +707,26 @@ pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
 
 impl App {
     fn contour_filter_choices(&self, kind: Kind, criterion: Criterion) -> Vec<Choice> {
+        if criterion == Criterion::SpaceType {
+            return self
+                .contours
+                .iter()
+                .filter(|c| c.kind == Kind::Space)
+                .map(|c| self.space_type_name(c).to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|value| {
+                    Choice::named(
+                        space_type_key(&value),
+                        if value.is_empty() {
+                            "Не задан".into()
+                        } else {
+                            value
+                        },
+                    )
+                })
+                .collect();
+        }
         if !criterion.applies(kind) {
             return vec![];
         }
@@ -1439,6 +1476,59 @@ mod tests {
         c
     }
 
+    #[test]
+    fn wind_receiver_filter_combines_with_floor_and_excludes_hidden_slabs() {
+        let mut app = App::default();
+        app.contours = (1..=4).map(|id| rectangle(id, Kind::Slab, 3000.)).collect();
+        app.building.enabled = true;
+        app.building.floors.push(building::Floor {
+            id: 2,
+            name: "Этаж 2".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        app.spatial.enabled = true;
+        app.selection_all_floors = true;
+        for c in &mut app.contours {
+            c.placement.receives_wind = c.id != 2;
+        }
+        app.building.contour_floors.insert(3, 2);
+        app.view_visibility.contours.insert(4);
+        let mut filters = BTreeMap::from([(Criterion::ReceivesWind, ChoiceFilter::Single(1))]);
+        assert_eq!(
+            app.filtered_contour_ids(Kind::Slab, None, &filters),
+            vec![1, 3]
+        );
+        filters.insert(Criterion::Floor, ChoiceFilter::Single(2));
+        assert_eq!(
+            app.filtered_contour_ids(Kind::Slab, None, &filters),
+            vec![3]
+        );
+        assert!(!Criterion::ReceivesWind.applies(Kind::Beam));
+    }
+    #[test]
+    fn space_types_filter_exact_classifications_including_unassigned() {
+        let mut app = App::default();
+        app.contours = (1..=3)
+            .map(|id| rectangle(id, Kind::Space, 3000.))
+            .collect();
+        app.contours[0].placement.space_type = "Помещение".into();
+        app.contours[1].placement.space_type = "Лестница".into();
+        let filters = BTreeMap::from([(
+            Criterion::SpaceType,
+            ChoiceFilter::Single(space_type_key("Помещение")),
+        )]);
+        assert_eq!(
+            app.filtered_contour_ids(Kind::Space, None, &filters),
+            vec![1]
+        );
+        assert_eq!(
+            app.contour_filter_choices(Kind::Space, Criterion::SpaceType)
+                .len(),
+            3
+        );
+        assert!(!Criterion::SpaceType.applies(Kind::Slab));
+    }
     #[test]
     fn structural_families_filter_real_materials_designs_and_bar_offsets() {
         use crate::plan_trace::stiffness::{Design, ElasticMaterial, Family, NamedMaterial};

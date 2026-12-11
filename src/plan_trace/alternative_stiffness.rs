@@ -60,6 +60,10 @@ impl App {
         self.switch_stiffness_variant(next);
     }
     pub(super) fn start_variant_analyses(&mut self, ctx: &egui::Context) {
+        if let Err(error) = self.sync_space_loads() {
+            self.status = error;
+            return;
+        }
         if let Err(error) = self.spf_stiffness_check() {
             self.status = error;
             return;

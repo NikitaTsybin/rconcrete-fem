@@ -292,6 +292,7 @@ fn matched_building_gpu_paths() {
         let t = Instant::now();
         let mut encoder = device.create_command_encoder(&Default::default());
         let draw = WorldDraw {
+            cad: None,
             clips: NO_CLIPS,
             deformation: false,
             edge_scale: 0.,

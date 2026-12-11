@@ -62,6 +62,16 @@ def reconciliation(kind, baseline, local, remote):
     return "conflict"
 
 
+def profile_translation(before, after):
+    if not before or len(before) != len(after):
+        return None
+    delta = [sum(p[i] for p in after) / len(after) - sum(p[i] for p in before) / len(before) for i in range(2)]
+    moved = [[p[i] + delta[i] for i in range(2)] for p in before]
+    if geometry_equal("holes", dict(slab_id="profile", points=moved), dict(slab_id="profile", points=after)):
+        return delta
+    return None
+
+
 def models_equal(a, b):
     if a.get("project_id") != b.get("project_id") or a.get("document_id") != b.get("document_id"):
         return False
@@ -153,7 +163,9 @@ def update_live_element(doc, element, kind, before, after, level, short_curve):
         element.Location.Curve = next(line_segments(after["points"], level.ProjectElevation, short_curve, False))
     elif kind in ("slabs", "holes"):
         # Translation keeps native sketches, hosted objects and UniqueId intact.
-        delta = [after["points"][0][i]-before["points"][0][i] for i in range(2)]
+        delta = profile_translation(before["points"], after["points"])
+        if delta is None:
+            raise BridgeError("Изменение формы отдельного отверстия FEM → Revit пока не поддержано; элемент сохранён.")
         translated = dict(before, points=[[p[i]+delta[i] for i in range(2)] for p in before["points"]])
         target = dict(after)
         if kind == "slabs":
@@ -230,7 +242,7 @@ def save_checkpoint(value):
     os.replace(temp, path)
 
 
-def apply_live_model(doc, model, site, checkpoint=None):
+def apply_live_model(doc, model, site, checkpoint=None, authority=None):
     scope = stable_scope(site, model)
     document_id = str(doc.ProjectInformation.UniqueId)
     if model.get("document_id") not in (None, "", document_id):
@@ -239,11 +251,22 @@ def apply_live_model(doc, model, site, checkpoint=None):
     types = {"slabs": DB.Floor, "walls": DB.Wall, "holes": DB.Opening,
              "beams": DB.FamilyInstance, "columns": DB.FamilyInstance}
     next_checkpoint = copy.deepcopy(checkpoint) if checkpoint is not None else {"records": {}, "known": {}}
+    notices, deletions = [], []
+    sync = model.get("sync", {})
+    inventory = sync.get("source_ids") if authority == "fem2revit" and sync.get("version", 0) >= 1 else None
+    if not isinstance(inventory, dict) or any(not isinstance(inventory.get(k), list) for k in SYNC_KINDS):
+        inventory = None  # Incomplete snapshots never authorize deletions.
     linked = {kind: by_model_id(doc, model[kind], scoped_elements(doc, cls, schema, scope, kind), cls)
               for kind, cls in types.items()}
     for kind in ("beams", "columns"):
         linked[kind] = {id_: x for id_, x in linked[kind].items() if is_member(x[0], kind)}
     registry = registry_read(doc).get(scope, {kind: {} for kind in SYNC_KINDS})
+    removed_floor_uids = set()
+    if inventory is not None:
+        prior_slabs = dict(next_checkpoint["known"].get("slabs", {}))
+        prior_slabs.update(registry.get("slabs", {}))
+        removed_floor_uids = {uid for id_, uid in prior_slabs.items()
+                              if id_ not in inventory["slabs"] and id_ not in {r["id"] for r in model["slabs"]}}
     for kind in SYNC_KINDS:
         for id_, uid in next_checkpoint["known"].get(kind, {}).items():
             registry.setdefault(kind, {}).setdefault(id_, uid)
@@ -256,7 +279,16 @@ def apply_live_model(doc, model, site, checkpoint=None):
             if id_ not in remote_ids:
                 existing = (sketch_hole_record(doc, {"revit_id": uid}) if "#loop:" in uid else doc.GetElement(uid))
                 if existing is not None:
-                    raise BridgeError("Обнаружено удаление FEM. В экспериментальном режиме удаления требуют ручного согласования; копии не создаются.")
+                    if authority != "fem2revit":
+                        raise BridgeError("Обнаружено удаление FEM. В экспериментальном режиме удаления требуют ручного согласования; копии не создаются.")
+                    if inventory is not None and id_ not in inventory.get(kind, []):
+                        if "#loop:" in uid and uid.split("#loop:", 1)[0] not in removed_floor_uids:
+                            raise BridgeError("Удаление отверстия эскиза {} требует удаления его границы в Revit.".format(id_))
+                        deletions.append((kind,id_,uid))
+                    else:
+                        notices.append("{} отсутствует в передаваемой геометрии; копия Revit сохранена.{}".format(
+                            binding_label(kind,id_), " Обновите веб для переноса удалений." if inventory is None else ""))
+                    continue
                 del registry[kind][id_]
                 next_checkpoint["known"].get(kind, {}).pop(id_, None)
                 next_checkpoint["records"].get(kind, {}).pop(id_, None)
@@ -266,7 +298,15 @@ def apply_live_model(doc, model, site, checkpoint=None):
                     raise BridgeError("Связанное отверстие эскиза отсутствует. Автоматическое создание копии остановлено.")
                 continue
             if r["id"] not in linked[kind] and (r.get("revit_id") or r["id"] in registry.get(kind, {})):
-                raise BridgeError("Связанный элемент {} отсутствует в Revit. Автоматическое повторное создание остановлено: проверьте удаление/Undo.".format(r["id"]))
+                if authority != "fem2revit":
+                    raise BridgeError("Связанный элемент {} отсутствует в Revit. Автоматическое повторное создание остановлено: проверьте удаление/Undo.".format(r["id"]))
+                if r.get("revit_id") and model.get("sync", {}).get("version",0)<1:
+                    raise BridgeError("Обновите веб FEM для восстановления отсутствующих объектов Revit.")
+        if authority == "fem2revit":
+            for element, _ in linked[kind].values():
+                owner = any_mark(element, schema)
+                if owner and owner.get("scope") != scope:
+                    raise BridgeError("Объект Revit связан с другим проектом FEM.")
     # Never guess ownership of old session-scoped elements just by matching numbers.
     if not any(linked.values()) and not registry_read(doc).get(scope):
         for kind, cls in types.items():
@@ -278,10 +318,23 @@ def apply_live_model(doc, model, site, checkpoint=None):
                     raise BridgeError("В Revit есть элементы прежнего обмена/другого проекта. Связь неоднозначна: создание остановлено, чтобы не получить дубли.")
     levels = list(collect(doc, DB.Level))
     floor_ids = {str(x[0].UniqueId): id_ for id_, x in linked["slabs"].items()}
-    reader_levels = Levels(model["levels"], [x for items in linked.values() for x in items.values()])
+    reader_levels = Levels(model["levels"], [
+        (id_, element, link)
+        for items in linked.values() for id_, (element, link) in items.items()
+    ])
     creators = dict(slabs=create_floor, walls=create_wall, holes=create_opening, beams=create_beam, columns=create_column)
     count = 0
     with transaction_scope(DB.TransactionGroup(doc, "Синхронизация Rconcrete FEM"), "Не удалось начать синхронизацию.") as group:
+        planned_uids = {uid for _,_,uid in deletions}
+        for kind,id_,uid in sorted(deletions,key=lambda x:(x[0]=="slabs",x[0],x[1])):
+            element = doc.GetElement(uid)
+            if element is not None:
+                run_transaction(doc, lambda: delete_linked_revit(doc,element,schema,scope,planned_uids))
+                count += 1
+            registry.get(kind,{}).pop(id_,None)
+            linked.get(kind,{}).pop(id_,None)
+            next_checkpoint["known"].get(kind,{}).pop(id_,None)
+            next_checkpoint["records"].get(kind,{}).pop(id_,None)
         level_map = {}
         for record in model["levels"]:
             level = next((x for x in levels if abs(mm(x.ProjectElevation)-record["z_mm"]) <= LEVEL_TOLERANCE_MM), None)
@@ -296,7 +349,7 @@ def apply_live_model(doc, model, site, checkpoint=None):
                 if kind == "holes" and "#loop:" in (record.get("revit_id") or ""):
                     local = sketch_hole_record(doc, record)
                     baseline = next_checkpoint["records"].get(kind, {}).get(id_)
-                    action = reconciliation(kind, baseline, local, record)
+                    action = ("same" if geometry_equal(kind,local,record) else "remote") if authority == "fem2revit" else reconciliation(kind, baseline, local, record)
                     if action in ("conflict", "remote"):
                         raise BridgeError("Изменение отверстия в эскизе FEM → Revit пока не поддержано. Правки сохранены, синхронизация остановлена.")
                     if action == "same":
@@ -307,11 +360,11 @@ def apply_live_model(doc, model, site, checkpoint=None):
                     element, link = linked[kind][id_]
                     local = live_read(doc, element, kind, record, reader_levels, floor_ids)
                     baseline = next_checkpoint["records"].get(kind, {}).get(id_, link.get("baseline") if link else None)
-                    action = reconciliation(kind, baseline, local, record)
+                    action = ("same" if geometry_equal(kind,local,record) else "remote") if authority == "fem2revit" else reconciliation(kind, baseline, local, record)
                     if action == "conflict":
                         raise BridgeError("Конфликт: {} {} изменён и в FEM, и в Revit. Ни одна сторона не перезаписана.".format(kind, id_))
                     if action == "remote":
-                        run_transaction(doc, lambda: update_live_element(doc, element, kind, local, record, level, doc.Application.ShortCurveTolerance))
+                        update_live_record(doc, element, kind, local, record, level, doc.Application.ShortCurveTolerance)
                         count += 1
                     if action != "local" and (link is None or link.get("baseline") != record):
                         run_transaction(doc, lambda: live_mark(element, schema, scope, kind, record, level))
@@ -335,6 +388,7 @@ def apply_live_model(doc, model, site, checkpoint=None):
         if group.Assimilate() != DB.TransactionStatus.Committed:
             raise BridgeError("Revit отклонил синхронизацию.")
     if checkpoint is not None:
+        next_checkpoint["notices"] = notices + list(model.get("warnings", []))
         checkpoint.clear()
         checkpoint.update(next_checkpoint)
     return scope, count

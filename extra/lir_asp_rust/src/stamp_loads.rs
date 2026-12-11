@@ -165,6 +165,11 @@ pub fn read(bytes: &[u8]) -> Result<Report> {
         stamps.push(stamp);
         offset = next;
     }
+    // No source stamps need physical attachments. The caller reads physical
+    // loads independently; avoid scanning every FE a second time in this case.
+    if stamps.is_empty() {
+        return Ok(Report { stamps, notes });
+    }
     let probe = super::physical_loads::probe_file(bytes)?;
     notes.extend(probe.diagnostics);
     let mut different_resultants = 0usize;

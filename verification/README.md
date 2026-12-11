@@ -1,5 +1,41 @@
 # Независимые эталонные расчёты
 
+## Средняя составляющая ветра
+
+`python verification/compare_mean_wind.py` выполняет чистые расчётные функции из `extra/wind_load/wind_load.py`, извлекая их через AST без запуска Streamlit (нужен NumPy). Исходный файл не меняется. Результат для H=58,3 м, Lx=40 м, Ly=20 м, район I, местность B, c=1,3 и γf=1,4 записывается в `target/wind-reference/python-oracle.json`. Rust-тест `cargo test --bin slab_contours -- wind::` сверяет равнодействующие с этим независимым результатом; небольшая разница ожидается из-за шага 0,2 м в Python и точного интегрирования в FEM. Интерполяция k между 5 и 10 м отдельно проверяется по СП 20: исходный Python использует здесь старое постоянное значение. Остальные проверки ветра охватывают полосы, направления/проекции, отсутствие дублей, блокировки, Undo, метаданные связанных этажей и Save/Load.
+
+## Отдельная проверка распознавания DXF
+
+`generate_dxf_recognition.py` создаёт DXF 2013 в миллиметрах, эталонные габариты в JSON и изображение самого DXF через ezdxf. В нём 10 колонн (повороты, четыре перемешанных LINE, POLYLINE/LWPOLYLINE, блок, промежуточные вершины и зазор 0,2 мм), 8 прямых/Г-/П-образных стен и 3 некорректных контрольных случая. Нужны Python-пакеты `ezdxf` и `matplotlib`; для обычных численных эталонов ниже они не требуются.
+
+```powershell
+python verification/generate_dxf_recognition.py
+$env:FEM_RECOGNITION_QA = "$PWD\target\dxf-recognition-qa"
+cargo test --locked --bin slab_contours -- dxf_file_recognition --ignored --nocapture
+```
+
+Этот opt-in тест вызывает штатные `import::read`, `append_dxf`, фильтры слоёв и узлы генератора, сверяет реальные сечения/углы и восстановленные границы с заданными, проверяет повторное применение и Save/Load. Контрольные слои исключены из основного графа и отдельно должны дать отказ; при добавлении открытой цепочки к корректным колоннам она пропускается с диагностикой. Результаты: `target/dxf-recognition-qa/recognized.slab.zip` и `recognition-report.json`. Слой `C_POS` подключается к колоннам, `W_POS` — к стенам с распознаванием толщины; подписи не участвуют в распознавании. Эталон C10 задан идеальным прямоугольником, в DXF у него один зазор 0,2 мм; W08 толщиной 199,7 мм округляется до 200 мм.
+
+## Распознавание сети стен по вложенным границам
+
+```powershell
+python verification/generate_dxf_wall_networks.py
+$env:FEM_WALL_NETWORK_QA = "$PWD\target\dxf-wall-networks-qa"
+cargo test --locked --bin slab_contours -- nested_wall_networks_preserve --ignored --nocapture
+```
+
+Наружные стены 200/250/300/400 мм образуют периметр, внутри — одна перегородка, две параллельные или две пересекающиеся перегородки; первый случай без перегородок. DXF содержит внешний прямоугольник и 1–4 внутренних. Проверяются точное число стен (4/5/6/6), толщины и полное покрытие эталонных осей, повторное применение без смены ID и размножения сечений, сохранение и открытие проектов. Отчёт — `network-report.json`, модели — `recognized-N01.slab.zip` … `recognized-N04.slab.zip`. В обычном `cargo test` файловый тест пропущен; модульные проверки сети выполняются командой `cargo test --locked --bin slab_contours -- generator::wall_axes`.
+
+Для проверки тех же сетей с поворотом, перестановкой и обратным направлением отдельных LINE:
+
+```powershell
+python verification/generate_dxf_wall_networks.py --output target/dxf-wall-networks-rotated-qa --rotate 23 --segments
+$env:FEM_WALL_NETWORK_QA = "$PWD\target\dxf-wall-networks-rotated-qa"
+cargo test --locked --bin slab_contours -- nested_wall_networks_preserve --ignored --nocapture
+```
+
+## Численные эталоны
+
 Этот пакет сравнивает фактические результаты Mini FEM с формулами теории упругости. Числа в `oracles.json` получены отдельным Python-скриптом, который не импортирует и не запускает наш решатель. Полное совпадение здесь подтверждает конкретные постановки, а не правильность всех возможностей программы.
 
 Запуск без браузера из корня проекта:

@@ -1,5 +1,20 @@
 use super::*;
+
+#[path = "right_angle_snap.rs"]
+pub(super) mod right_angle;
+
 pub(super) const ANGLES: [f64; 7] = [5., 10., 15., 22.5, 30., 45., 90.];
+const POLAR_DWELL_TIME: f64 = 1.;
+
+#[derive(Clone, Copy)]
+struct ViewHover {
+    view: Option<u64>,
+    point: Point,
+    visibility_revision: usize,
+    since: f64,
+    checked: bool,
+}
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
@@ -8,6 +23,7 @@ pub(super) struct Settings {
     pub nearest: bool,
     pub midpoint: bool,
     pub polar: bool,
+    pub right_angle: bool,
     pub angle_step: f64,
 }
 impl Default for Settings {
@@ -18,6 +34,7 @@ impl Default for Settings {
             nearest: true,
             midpoint: false,
             polar: false,
+            right_angle: false,
             angle_step: 45.,
         }
     }
@@ -52,10 +69,13 @@ impl App {
                 &mut options.nearest,
                 "Ближайшие точки на линиях объектов, DXF и КЭ",
             ),
-            (3, &mut options.polar, "Угловая привязка. ПКМ — шаг угла"),
+            (3, &mut options.polar, "Угловая привязка. ПКМ — настройки"),
         ] {
             let response = icon_button(ui, *value, icon).on_hover_text(if icon == 3 {
-                format!("{hint}: {}°", options.angle_step)
+                format!(
+                    "Угловая привязка · шаг {}°. ПКМ — настройки",
+                    options.angle_step
+                )
             } else {
                 hint.into()
             });
@@ -64,6 +84,9 @@ impl App {
             }
             if icon == 3 {
                 response.context_menu(|ui| {
+                    ui.checkbox(&mut options.right_angle, "Прямой угол в вершине")
+                        .on_hover_text("При перетаскивании вершины привязывает её к положению под 90° между двумя соседними отрезками. Работает независимо от шага угла.");
+                    ui.separator();
                     for angle in ANGLES {
                         if ui
                             .selectable_value(&mut options.angle_step, angle, format!("{angle}°"))
@@ -194,12 +217,17 @@ impl App {
     }
 
     pub(super) fn polar_snap(&self, p: Point) -> Option<snap::Snap> {
-        let point = self
-            .polar_anchors()
-            .into_iter()
-            .filter_map(|anchor| {
-                project(anchor, p, self.snap_settings.angle_step, self.camera.zoom)
-            })
+        self.snap_to_polar_rays(p, self.camera, self.polar_anchors().into_iter())
+    }
+
+    pub(super) fn snap_to_polar_rays(
+        &self,
+        p: Point,
+        camera: Camera,
+        anchors: impl Iterator<Item = Point>,
+    ) -> Option<snap::Snap> {
+        let point = anchors
+            .filter_map(|anchor| project(anchor, p, self.snap_settings.angle_step, camera.zoom))
             .min_by(|a, b| {
                 (a[0] - p[0])
                     .hypot(a[1] - p[1])
@@ -210,6 +238,105 @@ impl App {
             kind: snap::Kind::Angle,
         })
     }
+
+    pub(super) fn track_polar_node(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        camera: Camera,
+        node: Option<Point>,
+    ) {
+        if !self.snap_settings.polar || !self.snap_settings.geometry_nodes {
+            self.dwell_polar_anchor = None;
+            self.dwell_polar_candidate = None;
+            return;
+        }
+        let Some(node) = node else {
+            self.dwell_polar_candidate = None;
+            return;
+        };
+        let now = ui.input(|i| i.time);
+        if let Some((old, since)) = self.dwell_polar_candidate.filter(|(old, _)| {
+            camera
+                .screen(*old, rect)
+                .distance(camera.screen(node, rect))
+                < 1.
+        }) {
+            if now - since >= POLAR_DWELL_TIME {
+                self.dwell_polar_anchor = Some(old);
+                return;
+            }
+        } else {
+            self.dwell_polar_candidate = Some((node, now));
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(30));
+    }
+
+    pub(super) fn paint_view_polar_hover(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        pointer: Option<Pos2>,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        projected: &[(Pos2, f64)],
+    ) {
+        let Some(frame) = self.editing_view_frame() else {
+            return;
+        };
+        let sample_id = egui::Id::new("editing_view_polar_sample");
+        if !self.snap_settings.polar || !self.snap_settings.geometry_nodes {
+            self.dwell_polar_anchor = None;
+            self.dwell_polar_candidate = None;
+            ui.data_mut(|d| d.remove::<ViewHover>(sample_id));
+            return;
+        }
+        let (Some(pointer), Some(camera)) = (pointer, frame.camera(project)) else {
+            ui.data_mut(|d| d.remove::<ViewHover>(sample_id));
+            return;
+        };
+        let raw = camera.world(pointer, rect);
+        let now = ui.input(|i| i.time);
+        let mut hover = ui
+            .data(|d| d.get_temp::<ViewHover>(sample_id))
+            .filter(|old| {
+                old.view == self.editing_views.active
+                    && old.visibility_revision == self.view_visibility.revision
+                    && camera.screen(old.point, rect).distance(pointer) < 1.
+            })
+            .unwrap_or(ViewHover {
+                view: self.editing_views.active,
+                point: raw,
+                visibility_revision: self.view_visibility.revision,
+                since: now,
+                checked: false,
+            });
+        if !hover.checked {
+            let remaining = POLAR_DWELL_TIME - (now - hover.since);
+            if remaining > 0. {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            } else {
+                hover.checked = true;
+                if let Some((_, world)) =
+                    self.spatial_vertex_snap(pointer, project, projected, rect, None)
+                {
+                    self.dwell_polar_anchor = Some(frame.coords(world));
+                }
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(sample_id, hover));
+        if let Some(anchor) = self.dwell_polar_anchor {
+            self.draw_polar_guides_at(
+                &ui.painter().with_clip_rect(rect),
+                rect,
+                camera,
+                raw,
+                false,
+                anchor,
+            );
+        }
+    }
     pub(super) fn draw_polar_guides(
         &self,
         painter: &egui::Painter,
@@ -218,7 +345,7 @@ impl App {
         active: bool,
     ) {
         for a in self.polar_anchors() {
-            self.draw_polar_guides_at(painter, rect, raw, active, a);
+            self.draw_polar_guides_at(painter, rect, self.camera, raw, active, a);
         }
     }
     pub(super) fn polar_anchors(&self) -> Vec<Point> {
@@ -232,15 +359,16 @@ impl App {
         }
         anchors
     }
-    fn draw_polar_guides_at(
+    pub(super) fn draw_polar_guides_at(
         &self,
         painter: &egui::Painter,
         rect: Rect,
+        camera: Camera,
         raw: Point,
         active: bool,
         a: Point,
     ) {
-        let center_mark = self.camera.screen(a, rect);
+        let center_mark = camera.screen(a, rect);
         painter.rect_stroke(
             Rect::from_center_size(center_mark, egui::vec2(7., 7.)),
             0.,
@@ -249,19 +377,16 @@ impl App {
         );
         let step = self.snap_settings.angle_step.to_radians();
         let direction = ((raw[1] - a[1]).atan2(raw[0] - a[0]) / step).round() * step;
-        let center = self.camera.world(rect.center(), rect);
-        let length = (center[0] - a[0]).hypot(center[1] - a[1])
-            + rect.size().length() as f64 / self.camera.zoom;
+        let center = camera.world(rect.center(), rect);
+        let length =
+            (center[0] - a[0]).hypot(center[1] - a[1]) + rect.size().length() as f64 / camera.zoom;
         for i in 0..(360. / self.snap_settings.angle_step).round() as usize {
             let angle = i as f64 * step;
             let highlighted = active
                 && (angle.cos() - direction.cos()).hypot(angle.sin() - direction.sin()) < 1e-8;
             let b = [a[0] + length * angle.cos(), a[1] + length * angle.sin()];
-            if let Some(line) = clip_line(
-                self.camera.screen64(a, rect),
-                self.camera.screen64(b, rect),
-                rect,
-            ) {
+            if let Some(line) = clip_line(camera.screen64(a, rect), camera.screen64(b, rect), rect)
+            {
                 let color = if highlighted {
                     Color32::from_rgb(255, 204, 90)
                 } else {
@@ -277,7 +402,7 @@ impl App {
         }
         if active {
             painter.text(
-                self.camera.screen(raw, rect) + egui::vec2(14., -18.),
+                camera.screen(raw, rect) + egui::vec2(14., -18.),
                 egui::Align2::LEFT_BOTTOM,
                 format!("{:.1}°", direction.to_degrees().rem_euclid(360.)),
                 egui::FontId::proportional(12.),

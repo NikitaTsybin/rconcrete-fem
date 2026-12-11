@@ -18,7 +18,50 @@ fn select_visible_menu(
         }
     });
 }
-use crate::plan_trace::{fem::element::Material, stiffness::Family};
+use crate::plan_trace::stiffness::Family;
+
+fn plate_section_row(
+    ui: &mut egui::Ui,
+    entry: &mut crate::plan_trace::stiffness::Entry,
+    color: &mut [u8; 3],
+    locked: bool,
+    removable: bool,
+) -> (egui::Response, bool) {
+    let mut remove = false;
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.x = 20.;
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.color_edit_button_srgb(color)
+            .on_hover_text("Цвет сечения");
+        ui.add_enabled_ui(!locked, |ui| {
+            let width =
+                (ui.available_width() - 78. - 24. - 2. * ui.spacing().item_spacing.x).max(24.);
+            ui.add_sized(
+                [width, 20.],
+                egui::TextEdit::singleline(&mut entry.name).margin(egui::Margin::symmetric(4, 2)),
+            )
+            .on_hover_text("Имя сечения");
+            ui.add_sized(
+                [78., 20.],
+                egui::DragValue::new(&mut entry.material.thickness_mm)
+                    .prefix("h ")
+                    .suffix(" мм")
+                    .update_while_editing(false)
+                    .range(1. ..=10000.),
+            )
+            .on_hover_text("Толщина пластины");
+            remove = ui
+                .add_enabled(
+                    removable,
+                    egui::Button::new("−").min_size(egui::vec2(24., 20.)),
+                )
+                .on_hover_text("Удалить жёсткость")
+                .on_disabled_hover_text("Жёсткость назначена объекту")
+                .clicked();
+        });
+    });
+    (row.response, remove)
+}
 
 #[derive(Default)]
 pub(super) struct SourceSync {
@@ -63,6 +106,22 @@ fn local_project_removes_materials_referenced_only_by_unused_sections() {
 }
 
 impl App {
+    pub(super) fn used_section_ids(&self) -> std::collections::BTreeSet<u64> {
+        stiffness_contours(&self.contours)
+            .filter_map(|(id, _)| self.stiffnesses.assignments.get(&id).copied())
+            .collect()
+    }
+
+    pub(super) fn unused_section_ids(&self) -> std::collections::BTreeSet<u64> {
+        let used = self.used_section_ids();
+        self.stiffnesses
+            .entries
+            .keys()
+            .copied()
+            .filter(|id| !used.contains(id))
+            .collect()
+    }
+
     pub(super) fn sync_stiffness_sources(&mut self) {
         let synced = &self.stiffness_sources;
         if synced.variant == self.stiffness_variant
@@ -125,7 +184,14 @@ impl App {
         let mut enabled = self.stiffnesses.alternative_enabled;
         let mut select = None;
 
-        let editor = egui::CollapsingHeader::new("Материалы и жёсткости").id_salt("Жёсткости").default_open(false).show(ui,|ui|{
+        let editor = egui::CollapsingHeader::new("Материалы и жёсткости").id_salt("Жёсткости").open(self.smoke_stiffness.then_some(true)).default_open(false).show(ui,|ui|{
+                let unused = self.unused_section_ids();
+                if ui.button("Табличное редактирование").clicked() {
+                    self.stiffness_table.open = true;
+                }
+                if ui.add_enabled(!self.input_locked && !unused.is_empty(), egui::Button::new(format!("Удалить неиспользуемые сечения ({})", unused.len()))).clicked() {
+                    self.remove_unused_sections(&unused);
+                }
                 egui::CollapsingHeader::new("Материалы").show(ui, |ui| {
                     let mut add_material = None;
                     ui.add_enabled_ui(!self.input_locked, |ui| {
@@ -143,12 +209,7 @@ impl App {
                         });
                     });
                     if let Some(concrete) = add_material {
-                        let id=self.stiffnesses.elastic.keys().next_back().copied().unwrap_or(0)+1;
-                        let primary=crate::plan_trace::stiffness::ElasticMaterial {
-                            e_mpa:30000.,nu:0.2,rho:Material::default().weight,
-                        };
-                        let name=if concrete.is_some() { format!("Бетон {id}") } else { format!("Материал {id}") };
-                        self.stiffnesses.elastic.insert(id,crate::plan_trace::stiffness::NamedMaterial { name, primary, alternative:primary, concrete });
+                        self.stiffnesses.add_material(concrete);
                     }
                     let used = self.used_material_ids();
                     if ui.add_enabled(
@@ -167,22 +228,10 @@ impl App {
                         let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(
                             ui.ctx(), collapsible, false,
                         ).show_header(ui, |ui| {
-                            let label = egui::Label::new(material.name.as_str())
-                                .sense(egui::Sense::click()).truncate();
-                            let button_size = egui::vec2(24., 20.);
-                            let title = if unused {
-                                let width = (ui.available_width() - button_size.x - ui.spacing().item_spacing.x).max(1.);
-                                ui.add_sized([width, button_size.y], label)
-                            } else {
-                                ui.add(label)
-                            };
-                            select_visible_menu(&title, StiffnessFilter::Material(id), &mut select);
-                            toggle = title.on_hover_text(material.name.as_str()).clicked();
-                            if unused && ui.add_enabled(!self.input_locked, egui::Button::new("−").min_size(button_size))
-                                .on_hover_text("Удалить материал").clicked()
-                            {
-                                remove = Some(id);
-                            }
+                            let (title,delete)=material_header(ui,&material.name,unused,!self.input_locked);
+                            select_visible_menu(&title,StiffnessFilter::Material(id),&mut select);
+                            toggle=title.on_hover_text(material.name.as_str()).clicked();
+                            if delete {remove=Some(id);}
                         });
                         if toggle {
                             header.toggle();
@@ -241,29 +290,31 @@ impl App {
                 });
             ui.scope(|ui|{
                 let mut remove=None;
-                let base_beam=self.stiffnesses.entries.iter().find(|(_,e)|matches!(e.family,Family::Beam|Family::Column)).map(|(&id,_)|id);
-                let used=self.stiffnesses.assignments.values().copied().collect::<std::collections::BTreeSet<_>>();
-                egui::ScrollArea::vertical().id_salt("stiffness_library_scroll").max_height(320.).show(ui,|ui|{
                     for (label, families) in [
                         ("Жёсткости пластин", [Family::Slab, Family::Wall]),
                         ("Жёсткости стержней", [Family::Beam, Family::Column]),
                     ] {
                     let bar = matches!(families[0], Family::Beam);
-                    egui::CollapsingHeader::new(label).default_open(false).show(ui, |ui| {
+                    egui::CollapsingHeader::new(label).open(self.smoke_stiffness.then_some(true)).default_open(false).show(ui, |ui| {
                     ui.add_enabled_ui(!self.input_locked, |ui| ui.horizontal_wrapped(|ui| {
                         if bar {
-                            if ui.button("+ Колонна").clicked() {
-                                self.stiffnesses.add(Family::Column, crate::plan_trace::stiffness::column_material());
+                            if ui.button("+ Стержень").clicked() {
+                                self.stiffnesses.add_default_section(false);
                             }
-                            if ui.button("+ Балка").clicked() {
-                                self.stiffnesses.add(Family::Beam, crate::plan_trace::stiffness::beam_material());
-                            }
-                        } else if ui.button("+ Сечение").clicked() {
-                            let id = self.stiffnesses.add(Family::Slab, Material::default());
-                            self.stiffnesses.entries.get_mut(&id).unwrap().name = format!("Пластина {id}");
+                        } else if ui.button("+ Пластина").clicked() {
+                            self.stiffnesses.add_default_section(true);
                         }
                     }));
                     for (&id,e) in self.stiffnesses.entries.iter_mut().filter(|(_, e)| families.contains(&e.family)) {
+                        if !bar {
+                            let mut color=self.stiffnesses.colors.get(&id).copied().unwrap_or_else(||e.family.default_color());
+                            let old=color;
+                            let (row,delete)=plate_section_row(ui,e,&mut color,self.input_locked,unused.contains(&id));
+                            if color!=old {self.stiffnesses.colors.insert(id,color);}
+                            select_visible_menu(&row,StiffnessFilter::Section(id),&mut select);
+                            if delete {remove=Some(id);}
+                            continue;
+                        }
                         let state_id = ui.make_persistent_id(egui::Id::new(("stiffness", id)));
                         let mut toggle = false;
                         let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, false).show_header(ui, |ui| {
@@ -275,7 +326,7 @@ impl App {
                             header.toggle();
                         }
                         header.body(|ui| {
-                            let default = stiffness_color_default(e.family);
+                            let default = e.family.default_color();
                             let mut color = self.stiffnesses.colors.get(&id).copied().unwrap_or(default);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().interact_size.x = 20.;
@@ -295,16 +346,16 @@ impl App {
                                     ui.add(egui::DragValue::new(&mut e.material.thickness_mm).prefix("h ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
                                         .on_hover_text("Толщина пластины");
                                 }
-                                if ui.add_enabled(id>2&&Some(id)!=base_beam&&!used.contains(&id), egui::Button::new("−").min_size(delete_size))
+                                if ui.add_enabled(unused.contains(&id), egui::Button::new("−").min_size(delete_size))
                                     .on_hover_text("Удалить жёсткость")
-                                    .on_disabled_hover_text("Базовые жёсткости и наборы, связанные с объектами или их историей, удалить нельзя")
+                                    .on_disabled_hover_text("Жёсткость назначена объекту")
                                     .clicked() { remove=Some(id); }
                                 });
                             });
                             ui.add_enabled_ui(!self.input_locked,|ui|{
                             if bar {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.weak(e.family.label());
+                                    ui.weak("Стержень");
                                     ui.add(egui::DragValue::new(&mut e.width_mm).prefix("b ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
                                         .on_hover_text("Ширина сечения");
                                     ui.add(egui::DragValue::new(&mut e.material.thickness_mm).prefix("h ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
@@ -316,8 +367,7 @@ impl App {
                     }
                     });
                     }
-                });
-                if let Some(id)=remove{self.stiffnesses.entries.remove(&id);self.stiffnesses.alternatives.remove(&id);self.stiffnesses.elastic_assignments.remove(&id);self.stiffnesses.design_assignments.remove(&id);self.stiffnesses.colors.remove(&id);self.stiffnesses.assignments.retain(|_,p|*p!=id);}
+                if let Some(id)=remove{self.remove_unused_sections(&[id].into());}
             });
             egui::CollapsingHeader::new("Параметры конструирования").id_salt("Конструирование пластин").show(ui, |ui| {
                 if ui.add_enabled(!self.input_locked, egui::Button::new("+ Набор параметров")).clicked() {
@@ -330,6 +380,20 @@ impl App {
                     let row = egui::CollapsingHeader::new(&design.name).id_salt(("design",id)).show(ui,|ui| ui.add_enabled_ui(!self.input_locked, |ui| {
                         ui.text_edit_singleline(&mut design.name);
                         reinforcement_ui::property_controls(ui,id,&mut design.settings,200.);
+                    }));
+                    select_visible_menu(&row.header_response, StiffnessFilter::Design(id), &mut select);
+                }
+                ui.separator();
+                if ui.add_enabled(!self.input_locked, egui::Button::new("+ Параметры колонн")).clicked() {
+                    let id=self.stiffnesses.designs.keys().next_back().copied().unwrap_or(0)+1;
+                    self.stiffnesses.designs.insert(id,crate::plan_trace::stiffness::Design {
+                        name:format!("Колонны {id}"),bar:true,settings:Default::default(),
+                    });
+                }
+                for (&id,design) in self.stiffnesses.designs.iter_mut().filter(|(_,d)| d.bar) {
+                    let row = egui::CollapsingHeader::new(&design.name).id_salt(("column_design",id)).show(ui, |ui| ui.add_enabled_ui(!self.input_locked, |ui| {
+                        ui.text_edit_singleline(&mut design.name);
+                        super::column_reinforcement_ui::property_controls(ui, &mut design.settings);
                     }));
                     select_visible_menu(&row.header_response, StiffnessFilter::Design(id), &mut select);
                 }
@@ -477,15 +541,6 @@ impl App {
     }
 }
 
-pub(super) fn stiffness_color_default(family: Family) -> [u8; 3] {
-    match family {
-        Family::Slab => [75, 205, 135],
-        Family::Wall => [85, 180, 255],
-        Family::Beam => [255, 210, 80],
-        Family::Column => [186, 155, 238],
-    }
-}
-
 fn elastic_controls(
     ui: &mut egui::Ui,
     m: &mut crate::plan_trace::stiffness::ElasticMaterial,
@@ -500,16 +555,26 @@ fn elastic_controls(
             "Альтернативный материал"
         });
     }
+    elastic_fields(ui, m, units, gravity, ["E ", "ν ", "ρ "]);
+}
+
+pub(super) fn elastic_fields(
+    ui: &mut egui::Ui,
+    m: &mut crate::plan_trace::stiffness::ElasticMaterial,
+    units: crate::plan_trace::loads::ForceUnits,
+    gravity: f64,
+    labels: [&str; 3],
+) {
     ui.add(
         egui::DragValue::new(&mut m.e_mpa)
-            .prefix("E ")
+            .prefix(labels[0])
             .update_while_editing(false)
             .range(1. ..=1e6),
     )
     .on_hover_text("Модуль упругости, МПа");
     ui.add(
         egui::DragValue::new(&mut m.nu)
-            .prefix("ν ")
+            .prefix(labels[1])
             .update_while_editing(false)
             .range(-0.99..=0.49),
     )
@@ -518,7 +583,7 @@ fn elastic_controls(
     if ui
         .add(
             egui::DragValue::new(&mut rho)
-                .prefix("ρ ")
+                .prefix(labels[2])
                 .update_while_editing(false)
                 .range(0. ..=1e6),
         )
@@ -526,5 +591,77 @@ fn elastic_controls(
         .changed()
     {
         m.rho = crate::plan_trace::loads::Magnitude { value: rho, units };
+    }
+}
+
+fn material_header(
+    ui: &mut egui::Ui,
+    name: &str,
+    unused: bool,
+    enabled: bool,
+) -> (egui::Response, bool) {
+    let size = egui::vec2(24., 20.);
+    let width = (ui.available_width() - size.x - ui.spacing().item_spacing.x).max(1.);
+    let title = ui.add_sized(
+        [width, size.y],
+        egui::Label::new(name)
+            .sense(egui::Sense::click())
+            .truncate()
+            .halign(egui::Align::Min),
+    );
+    let delete = if unused {
+        ui.add_enabled(enabled, egui::Button::new("−").min_size(size))
+            .on_hover_text("Удалить материал")
+            .clicked()
+    } else {
+        ui.allocate_space(size);
+        false
+    };
+    (title, delete)
+}
+#[cfg(test)]
+#[test]
+fn unused_material_header_stays_left_aligned_and_within_sidebar() {
+    for width in [280., 400., 560.] {
+        let ctx = egui::Context::default();
+        let mut positions = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800., 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("materials")
+                        .exact_width(width)
+                        .show(ctx, |ui| {
+                            for (name, unused) in [
+                                ("Material1", false),
+                                ("Material2", false),
+                                ("Material3", true),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    material_header(ui, name, unused, true);
+                                });
+                            }
+                            assert!(ui.min_rect().width() <= width);
+                        });
+                },
+            );
+            positions.clear();
+            for s in output.shapes {
+                if let egui::Shape::Text(t) = s.shape {
+                    if ["Material1", "Material2", "Material3"].contains(&t.galley.job.text.as_str())
+                    {
+                        positions.push(t.pos.x);
+                    }
+                }
+            }
+        }
+        assert_eq!(positions.len(), 3);
+        assert!((positions[0] - positions[2]).abs() < 1., "{positions:?}");
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan_trace::fem::CaseResult;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -79,6 +80,11 @@ fn combine_lines(lines: Vec<([Point; 2], f64)>) -> Vec<Shape> {
 }
 
 impl App {
+    pub(super) fn area_mosaic_value(&self, case: &CaseResult, element: usize) -> Option<f64> {
+        let value = self.result_element_value(case, element) * self.force_result_factor();
+        (value.is_finite() && value != 0.).then_some(value)
+    }
+
     pub(super) fn has_linear_load_results(&self) -> bool {
         self.contours.iter().any(|c| c.kind == Kind::LoadLine)
             || (self
@@ -531,7 +537,7 @@ mod tests {
             .ends_with("0.1250"));
         a.result_field = 8;
         assert!(a.load_mosaic_shapes().is_empty());
-        assert_eq!(a.result_extrema_cached(), Some([0., 0.]));
+        assert_eq!(a.result_extrema_cached(), None);
         a.sync_load_scale();
         assert_eq!(
             serde_json::to_value(a.result_scales[8].state()).unwrap()["discrete"],
@@ -541,7 +547,7 @@ mod tests {
         a.sync_load_scale();
         assert_eq!(
             serde_json::to_value(a.result_scales[7].state()).unwrap()["discrete"],
-            serde_json::json!([0., 0.125])
+            serde_json::json!([0.125])
         );
         a.result_by_combinations = false;
         a.load_units = ForceUnits::KiloNewton;

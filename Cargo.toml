@@ -6,7 +6,10 @@ build = "build.rs"
 default-run = "mini_fem"
 
 [dependencies]
+mini_fem_dwg_reader = { path = "extra/dwg_reader" }
 lir_asp_parser = { path = "extra/lir_asp_rust" }
+lir_binary_writer = { path = "extra/lir_binary_writer" }
+plaxis_offline_writer = { path = "extra/plaxis_offline_writer" }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
 glam = "0.30"
 bytemuck = { version = "1", features = ["derive"] }
@@ -20,12 +23,14 @@ web-time = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 geo = { version = "0.33", default-features = false }
+robust = "1.2"
 
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 spade = "=2.15.1"
 rstar = "0.12"
 hayro = { path = "extra/hayro" }
+lopdf = { version = "=0.38.0", default-features = false, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 faer = { version = "=0.24.4", default-features = false, features = ["std", "sparse-linalg"] }

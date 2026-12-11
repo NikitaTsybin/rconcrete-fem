@@ -61,6 +61,12 @@ mod browser {
             .with(|f| f.borrow().get(path.as_ref()).cloned())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "file not selected"))
     }
+    /// Transfer a one-shot import to a worker without retaining another large file copy.
+    pub fn take_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+        FILES
+            .with(|f| f.borrow_mut().remove(path.as_ref()))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "file not selected"))
+    }
     pub fn ready() -> Vec<PathBuf> {
         READY.with(|q| std::mem::take(&mut *q.borrow_mut()))
     }

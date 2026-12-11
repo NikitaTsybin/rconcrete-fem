@@ -64,6 +64,17 @@ mod tests {
             .unwrap();
         assert_eq!(app.contours.len(), 2);
         assert!(!app.contours.iter().any(|c| c.id == 1));
+        assert!(app.has_linked_floor_copies(&[2]));
+        app.replicate_contours_to_floors(&[2], &BTreeSet::from([2]))
+            .unwrap();
+        assert_eq!(app.linked_instance_floors(&[2]), BTreeSet::from([2]));
+        assert!(!app.has_linked_floor_copies(&[2]));
+        assert!(app
+            .replicate_contours_to_floors(&[2], &BTreeSet::new())
+            .is_err());
+        assert_eq!(app.linked_instance_floors(&[2]), BTreeSet::from([2]));
+        app.undo();
+        assert!(app.has_linked_floor_copies(&[2]));
         app.undo();
         assert_eq!(app.contours, before);
         let history = app.history.len();
@@ -163,6 +174,25 @@ impl App {
             })
             .map(|c| self.building.owner(c.id))
             .collect()
+    }
+
+    pub(super) fn has_linked_floor_copies(&self, ids: &[u64]) -> bool {
+        let groups = ids
+            .iter()
+            .filter_map(|&id| {
+                Some((
+                    self.view_contour(id)?.placement.floor_group?,
+                    self.building.owner(id),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        !groups.is_empty()
+            && self.contours.iter().any(|c| {
+                c.placement
+                    .floor_group
+                    .and_then(|g| groups.get(&g))
+                    .is_some_and(|&floor| self.building.owner(c.id) != floor)
+            })
     }
 
     pub(super) fn replicate_contours_to_floors(
@@ -373,13 +403,21 @@ impl App {
                 }
                 self.status = error;
             } else if changed {
+                let wind_metadata_only = self.contours.iter().zip(&candidate).all(|(a, b)| {
+                    wind::only_receiver_changed(a, b)
+                        || (!a.kind.affects_calculation() && !b.kind.affects_calculation())
+                }) && assignments
+                    .iter()
+                    .all(|(id, values)| current.get(id).is_some_and(|s| s.assignments == *values));
                 self.contours = candidate;
                 for (id, values) in assignments {
                     self.set_instance_assignments(id, values);
                 }
                 self.spatial.cache_reset();
                 self.slab_cache = None;
-                self.clear_mesh();
+                if !wind_metadata_only {
+                    self.clear_mesh();
+                }
             }
         }
         self.building_sync.floor_instances = self
@@ -390,7 +428,7 @@ impl App {
             .collect();
     }
 
-    fn set_instance_assignments(&mut self, id: u64, values: [Option<u64>; 3]) {
+    pub(super) fn set_instance_assignments(&mut self, id: u64, values: [Option<u64>; 3]) {
         for (map, value) in [
             &mut self.stiffnesses.assignments,
             &mut self.stiffnesses.contour_materials,

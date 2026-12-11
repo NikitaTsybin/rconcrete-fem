@@ -1,5 +1,6 @@
 //! Edit linked objects on the storey plane and free beams in world coordinates.
 use super::*;
+use glam::DVec3;
 pub(super) fn plane_camera(project: &impl Fn([f64; 3]) -> (Pos2, f64), z: f64) -> Option<Camera> {
     let o = project([0., 0., z]).0;
     let x = (project([1000., 0., z]).0 - o) / 1000.;
@@ -45,6 +46,18 @@ fn on_view_plane(
     Some(std::array::from_fn(|i| {
         anchor[i] + u * f64::from(axes[i].x) + v * f64::from(axes[i].y)
     }))
+}
+
+fn view_normal(project: &impl Fn([f64; 3]) -> (Pos2, f64), anchor: [f64; 3]) -> Option<DVec3> {
+    let origin = project(anchor).0;
+    let [x, y, z] = std::array::from_fn(|i| {
+        let mut p = anchor;
+        p[i] += 1000.;
+        project(p).0 - origin
+    });
+    DVec3::new(x.x.into(), y.x.into(), z.x.into())
+        .cross(DVec3::new(x.y.into(), y.y.into(), z.y.into()))
+        .try_normalize()
 }
 
 #[cfg(test)]
@@ -342,6 +355,8 @@ impl App {
                         )
                     }))
                     .collect::<Vec<_>>()
+            } else if c.kind == Kind::Column && !self.drawing_visibility.columns {
+                Vec::new()
             } else {
                 let mut vertices = c.handles();
                 if c.kind == Kind::Column && self.drawing_visibility.support_extents {
@@ -411,7 +426,13 @@ impl App {
                 }
             }
         }
-        self.spatial.edit_hit = hit.is_some();
+        let (primary_pressed, selection_modifier) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.modifiers.shift || i.modifiers.ctrl,
+            )
+        });
+        self.spatial.edit_hit = hit.is_some() && !selection_modifier;
         if response.clicked_by(egui::PointerButton::Secondary) {
             self.menu_target = hit.map(|(_, vertex, _, id, index, _, _)| (id, index, vertex));
             self.arc_menu_target = hit.filter(|h| !h.1).map(|h| (h.3, h.4));
@@ -420,11 +441,13 @@ impl App {
                 self.activate_edit_floor(h.3);
             }
         }
+        let body_start = response.drag_started_by(egui::PointerButton::Primary);
         if self.drag.is_none()
             && self.arc_placement.is_none()
-            && ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift && !i.modifiers.ctrl)
+            && !selection_modifier
+            && (primary_pressed || body_start)
         {
-            if let Some((_, vertex, _, id, index, anchor, z)) = hit {
+            if let Some((_, vertex, _, id, index, anchor, z)) = hit.filter(|_| primary_pressed) {
                 if let Some(c) = self.contours.iter().find(|c| c.id == id).cloned() {
                     if c.kind == Kind::Column {
                         self.begin_column_drag_spiders(id);
@@ -448,7 +471,14 @@ impl App {
                         ui.memory_mut(|m| m.surrender_focus(id));
                     }
                 }
-            } else if let (Some(id), Some(pointer)) = (self.selected, pointer) {
+            } else if let (Some(id), Some(pointer)) = (
+                self.selected,
+                ui.input(|i| i.pointer.press_origin()).filter(|p| {
+                    body_start
+                        && rect.contains(*p)
+                        && !self.toolbar_rect.is_some_and(|r| r.contains(*p))
+                }),
+            ) {
                 if let Some(c) = self
                     .contours
                     .iter()
@@ -460,7 +490,14 @@ impl App {
                     })
                     .cloned()
                 {
-                    let anchor = if c.is_free_beam() {
+                    let anchor = if self.editing_views.active.is_some() {
+                        self.editing_view_body_anchor(&c, pointer, project)
+                            .filter(|p| {
+                                occlusion
+                                    .as_ref()
+                                    .is_none_or(|o| o.visible(pointer, project(*p).1))
+                            })
+                    } else if c.is_free_beam() {
                         self.source_beam_path(&c)
                             .windows(2)
                             .filter_map(|edge| {
@@ -522,7 +559,7 @@ impl App {
                 }
             }
         }
-        if self.drag.is_some() && ui.input(|i| i.pointer.primary_pressed()) {
+        if self.drag.is_some() && (primary_pressed || body_start) {
             if let Some(drag) = self.drag.as_ref().filter(|d| d.original.is_free_beam()) {
                 let [x, y] = drag.anchor;
                 let screen = project([x, y, self.spatial.edit_plane_z]).0;
@@ -544,25 +581,146 @@ impl App {
         if editing {
             self.spatial.lock_edit_camera();
             let saved = self.camera;
-            if let Some(drag) = self.drag.as_ref().filter(|d| d.original.is_free_beam()) {
+            let view_frame = self.editing_view_frame();
+            if self.arc_placement.is_some() && view_frame.is_some_and(|f| f.n[2].abs() < 0.5) {
+                self.status = "Изменяйте дуги в плане XY".into();
+                self.arc_placement = None;
+            }
+            if let Some(frame) = view_frame.filter(|_| self.drag.is_some()) {
+                if let (Some(drag), Some(pointer)) =
+                    (self.drag.as_ref(), ui.input(|i| i.pointer.interact_pos()))
+                {
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        || response.drag_stopped_by(egui::PointerButton::Primary)
+                    {
+                        let anchor = [drag.anchor[0], drag.anchor[1], self.spatial.edit_plane_z];
+                        let raw = frame.at(project, anchor, pointer, rect);
+                        let right_angle = raw.and_then(|p| {
+                            self.right_angle_on_view(
+                                p,
+                                pointer,
+                                DVec3::from_array(frame.n),
+                                project,
+                            )
+                        });
+                        let node = self.spatial_vertex_snap(
+                            pointer,
+                            project,
+                            projected,
+                            rect,
+                            Some(drag.id),
+                        );
+                        let snapped = node.map(|s| frame.constrain(anchor, s.1));
+                        let mut polar = None;
+                        if let Some(camera) = frame.camera_at(project, anchor) {
+                            self.track_polar_node(
+                                ui,
+                                rect,
+                                camera,
+                                node.map(|(_, world)| frame.coords(world)),
+                            );
+                            if self.snap_settings.polar {
+                                let primary = frame.coords(anchor);
+                                let secondary = self.dwell_polar_anchor.filter(|a| *a != primary);
+                                let anchors = std::iter::once(primary).chain(secondary);
+                                let aim = camera.world(pointer, rect);
+                                if right_angle.is_none() && snapped.is_none() {
+                                    polar = self
+                                        .snap_to_polar_rays(aim, camera, anchors.clone())
+                                        .map(|s| frame.constrain(anchor, frame.point(s.point)));
+                                }
+                                let painter = ui.painter().with_clip_rect(rect);
+                                for origin in anchors {
+                                    self.draw_polar_guides_at(
+                                        &painter,
+                                        rect,
+                                        camera,
+                                        aim,
+                                        polar.is_some(),
+                                        origin,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(target) = right_angle.or(snapped).or(polar).or(raw) {
+                            let drag = self.drag.as_ref().unwrap();
+                            let delta: [f64; 3] = std::array::from_fn(|i| target[i] - anchor[i]);
+                            let mut c = drag.original.clone();
+                            let moved = if c.is_free_beam() {
+                                let range = if let Some(i) = drag.vertex {
+                                    i..i + 1
+                                } else {
+                                    drag.edge.map_or(0..c.points.len(), |i| i..i + 2)
+                                };
+                                for i in range {
+                                    c.points[i][0] += delta[0];
+                                    c.points[i][1] += delta[1];
+                                    c.placement.beam_z_mm.as_mut().unwrap()[i] += delta[2];
+                                }
+                                Ok(())
+                            } else {
+                                let xy = if let Some(i) = drag.edge {
+                                    c.move_edge(i, [delta[0], delta[1]])
+                                } else if let Some(i) = drag.vertex {
+                                    c.move_handle(
+                                        i,
+                                        [
+                                            c.handles()[i][0] + delta[0],
+                                            c.handles()[i][1] + delta[1],
+                                        ],
+                                    )
+                                } else {
+                                    c.translate([delta[0], delta[1]])
+                                };
+                                xy.and_then(|_| self.shift_editing_view_z(&mut c, delta[2], false))
+                            };
+                            if right_angle.is_some() {
+                                construction_snap::right_angle::marker(
+                                    ui.painter(),
+                                    project(target).0,
+                                );
+                            } else {
+                                builder.marker(project(target), true);
+                            }
+                            self.apply_spatial_drag(c, moved);
+                        }
+                    }
+                }
+            } else if let Some(drag) = self.drag.as_ref().filter(|d| d.original.is_free_beam()) {
                 if response.dragged_by(egui::PointerButton::Primary)
                     || response.drag_stopped_by(egui::PointerButton::Primary)
                 {
                     if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
                         let anchor = [drag.anchor[0], drag.anchor[1], self.spatial.edit_plane_z];
-                        let target = self
-                            .spatial_vertex_snap(pointer, project, projected, rect, Some(drag.id))
-                            .map(|(_, p)| p)
+                        let offset = ui
+                            .data(|data| {
+                                data.get_temp::<egui::Vec2>(egui::Id::new("free_beam_drag_offset"))
+                            })
+                            .unwrap_or_default();
+                        let cursor = pointer - offset;
+                        let raw = || on_view_plane(project, anchor, cursor);
+                        let right_angle = if self.snap_settings.right_angle && drag.vertex.is_some()
+                        {
+                            raw()
+                                .zip(view_normal(project, anchor))
+                                .and_then(|(p, normal)| {
+                                    self.right_angle_on_view(p, cursor, normal, project)
+                                })
+                        } else {
+                            None
+                        };
+                        let target = right_angle
                             .or_else(|| {
-                                let offset = ui
-                                    .data(|data| {
-                                        data.get_temp::<egui::Vec2>(egui::Id::new(
-                                            "free_beam_drag_offset",
-                                        ))
-                                    })
-                                    .unwrap_or_default();
-                                on_view_plane(project, anchor, pointer - offset)
-                            });
+                                self.spatial_vertex_snap(
+                                    pointer,
+                                    project,
+                                    projected,
+                                    rect,
+                                    Some(drag.id),
+                                )
+                                .map(|(_, p)| p)
+                            })
+                            .or_else(raw);
                         if let Some([x, y, z]) = target {
                             let mut c = drag.original.clone();
                             let heights = c.placement.beam_z_mm.as_mut().unwrap();
@@ -576,6 +734,12 @@ impl App {
                                     c.points[i][1] += y - anchor[1];
                                     heights[i] += z - anchor[2];
                                 }
+                            }
+                            if right_angle.is_some() {
+                                construction_snap::right_angle::marker(
+                                    ui.painter(),
+                                    project([x, y, z]).0,
+                                );
                             }
                             self.apply_spatial_drag(c, Ok(()));
                         }
@@ -592,6 +756,7 @@ impl App {
                         .or_else(|| self.arc_placement.as_ref().map(|a| a.original.id));
                     let found = self
                         .locked_vertex_direction(ui, raw)
+                        .or_else(|| self.right_angle_snap(raw, pointer, |p| camera.screen(p, rect)))
                         .or_else(|| {
                             self.snap(raw, exclude)
                                 .filter(|s| camera.screen(s.point, rect).distance(pointer) <= 12.)
@@ -636,6 +801,15 @@ impl App {
                             raw,
                             found.is_some_and(|s| s.kind == snap::Kind::Angle),
                         );
+                    }
+                    if let Some(found) = found {
+                        let position =
+                            project([found.point[0], found.point[1], self.spatial.edit_plane_z]);
+                        if found.kind == snap::Kind::RightAngle {
+                            construction_snap::right_angle::marker(ui.painter(), position.0);
+                        } else {
+                            builder.marker(position, true);
+                        }
                     }
                     if self.arc_placement.is_some() {
                         self.preview_edge_arc(target);

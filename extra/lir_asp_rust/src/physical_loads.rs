@@ -15,7 +15,7 @@ pub fn element_record(bytes: &[u8], offset: usize) -> Result<(Record, usize)> {
     let r = Reader(bytes);
     let tag = r.u16(offset)?;
     let size = match tag {
-        2 | 10 => 20,
+        2 | 10 | 15 => 20,
         12 => 16,
         14 | 28 => 24,
         _ => {
@@ -32,8 +32,8 @@ pub fn element_record(bytes: &[u8], offset: usize) -> Result<(Record, usize)> {
     }
     let compatible = matches!(
         (tag, code / 10),
-        (2, 16) | (10, 15) | (12, 6) | (12, 16) | (14, 7) | (28, 19)
-    );
+        (2, 6) | (2, 16) | (10, 15) | (12, 6) | (12, 16) | (14, 7) | (28, 19)
+    ) || (tag == 15 && code == 880);
     if !compatible {
         return Err(format!("Неподдержанные тип/код нагрузки LIR {tag}/{code}"));
     }
@@ -77,6 +77,118 @@ pub fn nodal_record(bytes: &[u8], offset: usize) -> Result<(Record, usize)> {
 mod tests {
     use super::*;
     #[test]
+    fn terminal_empty_point57_keeps_preceding_bar_loads_and_own_boundary_verified() {
+        let signature = "LIRA-SAPR 2013 software ver.13.0.0.a\0\0";
+        let base = signature.len() + 1;
+        let ns = base + 52;
+        let es = ns + 2 * 28;
+        let mut bytes = vec![0; es + 2 * 38];
+        bytes[0] = signature.len() as u8;
+        bytes[1..base].copy_from_slice(signature.as_bytes());
+        bytes[base + 12..base + 16].copy_from_slice(&2u32.to_le_bytes());
+        bytes[base + 20..base + 24].copy_from_slice(&2u32.to_le_bytes());
+        bytes[es + 4..es + 8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[es + 34..es + 38].copy_from_slice(&1u32.to_le_bytes());
+        bytes[es + 38..es + 42].copy_from_slice(&1u32.to_le_bytes());
+        bytes[es + 72..es + 76].copy_from_slice(&1u32.to_le_bytes());
+        for (id, kind, count) in [(0u32, 10u16, 2u16), (1, 57, 1)] {
+            bytes.extend(0u16.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(count.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.push(0); // CString
+            bytes.extend(1f32.to_le_bytes());
+            bytes.extend(u16::from(id == 0).to_le_bytes());
+            if id == 0 {
+                for v in [2u16, 163, 1, 0] {
+                    bytes.extend(v.to_le_bytes());
+                }
+                for v in [0.5f32, 0., 1.] {
+                    bytes.extend(v.to_le_bytes());
+                }
+                bytes.extend([0; 32]);
+                bytes.extend(0u32.to_le_bytes());
+                bytes.extend(1u32.to_le_bytes());
+            } else {
+                bytes.extend([8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 255, 255, 255, 255]);
+                for v in [1f32, 2., 3.] {
+                    bytes.extend(v.to_le_bytes());
+                }
+                bytes.extend(1u32.to_le_bytes());
+            }
+        }
+        bytes.extend([0; 128]);
+        let probe = probe_file(&bytes).unwrap();
+        assert_eq!(probe.element_headers_verified, 2);
+        assert_eq!(probe.element_loads, 1);
+        assert!(!probe.diagnostics.iter().any(|s| s.contains("пропущены")));
+        let point_node = bytes.len() - 128 - 4;
+        bytes[point_node - 16..point_node - 12].copy_from_slice(&[254, 255, 254, 255]);
+        assert_eq!(probe_file(&bytes).unwrap().element_headers_verified, 2);
+        bytes[point_node..point_node + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(probe_file(&bytes).unwrap().element_headers_verified, 1);
+    }
+    #[test]
+    fn counted_node_attachment_keeps_later_forces_and_full_coordinate_validation() {
+        let signature = "LIRA-SAPR 2013 software ver.13.0.0.a\0\0";
+        let base = signature.len() + 1;
+        let ns = base + 52;
+        let mut bytes = vec![0; ns + 3 * 28 + 38];
+        bytes[0] = signature.len() as u8;
+        bytes[1..base].copy_from_slice(signature.as_bytes());
+        bytes[base + 12..base + 16].copy_from_slice(&3u32.to_le_bytes());
+        bytes[base + 20..base + 24].copy_from_slice(&1u32.to_le_bytes());
+        let points = [[10f64, 20., 30.], [11., 22., 33.], [12., 24., 36.]];
+        for (i, point) in points.iter().enumerate() {
+            for (k, v) in point.iter().enumerate() {
+                bytes[ns + i * 28 + k * 8..][..8].copy_from_slice(&v.to_le_bytes());
+            }
+            bytes[ns + i * 28 + 24..][..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let start = bytes.len();
+        let mut last_xyz = 0;
+        for i in 0..3 {
+            bytes.extend((i as u32).to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            last_xyz = bytes.len();
+            bytes.extend_from_within(ns + i * 28..ns + i * 28 + 24);
+            bytes.extend([0; 6]);
+            bytes.extend(u16::from(i != 1).to_le_bytes());
+            if i != 1 {
+                bytes.extend((if i == 0 { 101u16 } else { 106 }).to_le_bytes());
+                bytes.extend(2u16.to_le_bytes());
+                bytes.extend((-2.5f32).to_le_bytes());
+                bytes.extend(0u16.to_le_bytes());
+            }
+            bytes.extend(0u16.to_le_bytes());
+            bytes.extend(u16::from(i == 1).to_le_bytes());
+            if i == 1 {
+                bytes.extend([0; 28]);
+            }
+            bytes.extend(707u32.to_le_bytes()); // group ID must not extend the object
+        }
+        let probe = probe_file(&bytes).unwrap();
+        assert_eq!(probe.nodal_objects_offset, Some(start));
+        assert_eq!(probe.nodal_objects_end, Some(bytes.len()));
+        assert_eq!(probe.nodal_loads, 2);
+        let report = read_uniform(&bytes).unwrap();
+        assert_eq!(
+            report
+                .records
+                .iter()
+                .map(|r| (r.target_id, r.record.code))
+                .collect::<Vec<_>>(),
+            [(1, 101), (3, 106)]
+        );
+        // Matching the first node is insufficient: a corrupt later coordinate
+        // must discard the whole candidate, including its earlier loads.
+        bytes[last_xyz..][..8].copy_from_slice(&123f64.to_le_bytes());
+        assert_eq!(probe_file(&bytes).unwrap().nodal_objects_end, None);
+        assert!(read_uniform(&bytes).unwrap().records.is_empty());
+    }
+    #[test]
     fn binary_nodal_forces_and_xyz_couples_reach_the_physical_report() {
         let mut report = Report::default();
         for code in 101u16..=106 {
@@ -113,6 +225,57 @@ mod tests {
         b[0..2].copy_from_slice(&99u16.to_le_bytes());
         assert!(element_record(&b, 0).is_err());
         assert!(element_record(&b[..5], 0).is_err());
+    }
+    #[test]
+    fn local_bar_uniform_loads_use_the_same_framing_as_global_bar_loads() {
+        let mut report = Report::default();
+        for code in [61u16, 62, 63, 161, 162, 163] {
+            let mut bytes = vec![];
+            for v in [2u16, code, 18, 0] {
+                bytes.extend(v.to_le_bytes());
+            }
+            for v in [-0.165f32, 0., 1.] {
+                bytes.extend(v.to_le_bytes());
+            }
+            let (record, end) = element_record(&bytes, 0).unwrap();
+            assert_eq!(end, bytes.len());
+            assert_eq!(record.payload, [-0.165, 0., 1.]);
+            record_into(&mut report, TargetKind::Element, 7218, &record);
+        }
+        assert_eq!(report.records.len(), 6);
+        assert!(report.unsupported_counts.is_empty());
+    }
+    #[test]
+    fn framed_thermal_record_keeps_following_physical_loads_readable() {
+        let mut bytes = vec![];
+        for code in [163u16, 880, 163] {
+            let tag = if code == 880 { 15u16 } else { 12 };
+            for v in [tag, code, 1, 0] {
+                bytes.extend(v.to_le_bytes());
+            }
+            let payload: &[f32] = if code == 880 {
+                &[35., 0., 1e-5]
+            } else {
+                &[0.5, 1.]
+            };
+            for v in payload {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        let mut at = 0;
+        let mut report = Report::default();
+        for code in [163, 880, 163] {
+            let (record, next) = element_record(&bytes, at).unwrap();
+            assert_eq!(record.code, code);
+            record_into(&mut report, TargetKind::Element, 43, &record);
+            at = next;
+        }
+        assert_eq!(at, bytes.len());
+        assert_eq!(report.records.len(), 2);
+        assert_eq!(report.unsupported_counts.get(&880), Some(&1));
+        // Framing is known only for this tag/code pair.
+        bytes[18..20].copy_from_slice(&881u16.to_le_bytes());
+        assert!(element_record(&bytes, 16).is_err());
     }
 
     #[test]
@@ -284,7 +447,18 @@ fn probe_impl(bytes: &[u8], mut report: Option<&mut Report>) -> Result<Probe> {
                     }
                     count += 1;
                 }
-                o = at + 8;
+                // Footer: an unsupported first list, a counted list of 28-byte
+                // attachments, then one opaque u32 group ID (NOT another count).
+                // Always verify the next node's ID/flag/XYZ after skipping it.
+                if r.u16(at)? != 0 {
+                    return Err(format!(
+                        "Неподдержанная первая служебная коллекция узла {}",
+                        i + 1
+                    ));
+                }
+                let attachments = r.u16(at + 2)? as usize;
+                r.span(at + 4, attachments * 28 + 4)?;
+                o = at + 8 + attachments * 28;
                 r.span(o, 0)?;
             }
             Ok((o, count))
@@ -321,7 +495,7 @@ fn probe_impl(bytes: &[u8], mut report: Option<&mut Report>) -> Result<Probe> {
             41 => 4,
             42 => 3,
             44 => 4,
-            56 => 1,
+            56 | 57 => 1,
             _ => continue,
         };
         if r.u16(o + 2)? as usize != n {
@@ -360,6 +534,42 @@ fn probe_impl(bytes: &[u8], mut report: Option<&mut Report>) -> Result<Probe> {
         if i + 1 == headers.len() && headers[i].len() == 1 {
             let h = headers[i][0];
             let wanted = r.span(raw, h.n * 4)?;
+            // A terminal type57 object has no following FE header. Verify its
+            // predecessor's ordered topology and the observed empty-load tail:
+            // service marker, three finite coefficients, own one-node list.
+            // This is deliberately restricted to zero physical records.
+            if h.n == 1 && r.u16(h.at + 10)? == 57 && i > 0 {
+                let previous_verified = headers[i - 1].iter().any(|previous| {
+                    previous.at < h.at
+                        && h.at >= previous.n * 4
+                        && bytes.get(h.at - previous.n * 4..h.at)
+                            == bytes.get(es + (i - 1) * 38..es + (i - 1) * 38 + previous.n * 4)
+                });
+                let candidate = (|| -> Result<usize> {
+                    let (_, text_end) = super::sections::text(bytes, h.at + 18)?;
+                    if !previous_verified
+                        || r.float(text_end, false)? != 1.
+                        || r.u16(text_end + 4)? != 0
+                    {
+                        return Err("Unverified empty terminal point".into());
+                    }
+                    let at = text_end + 6;
+                    if r.span(at, 14)? != [8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0]
+                        || !matches!(
+                            r.span(at + 14, 4)?,
+                            [254, 255, 254, 255] | [255, 255, 255, 255]
+                        )
+                        || r.span(at + 30, 4)? != wanted
+                    {
+                        return Err("Unknown terminal point tail".into());
+                    }
+                    r.floats::<3>(at + 18, false)?;
+                    Ok(at + 30)
+                })();
+                if let Ok(bound) = candidate {
+                    pairs.push((h, bound));
+                }
+            }
             for end_nodes in h.at + 18..bytes.len().saturating_sub(h.n * 4 + 100) {
                 if r.span(end_nodes, h.n * 4)? != wanted {
                     continue;

@@ -164,6 +164,8 @@ fn empty_mesh(xyz: Vec<[f64; 3]>, all: &[Contour]) -> Mesh {
             wall_mesh: Some(vec![]),
             wall_quads: vec![],
             wall_quad_options: Default::default(),
+            joint_alignment: Default::default(),
+            rigid_alignment: Default::default(),
             contacts: vec![],
             rigid_links: vec![],
             layout: Layout {

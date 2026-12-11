@@ -2,6 +2,8 @@
 mod alternative_stiffness;
 #[path = "axes.rs"]
 mod axes;
+#[path = "axis_grid.rs"]
+mod axis_grid;
 #[path = "building.rs"]
 mod building;
 #[path = "column_render.rs"]
@@ -12,12 +14,22 @@ mod context_menu;
 mod diagnostics;
 #[path = "fe_properties.rs"]
 mod fe_properties;
+#[path = "floor_transfer.rs"]
+mod floor_transfer;
 #[path = "foundation_ui.rs"]
 mod foundation_ui;
+#[path = "inspector_dock.rs"]
+mod inspector_dock;
 #[path = "intersections_ui.rs"]
 mod intersections_ui;
 #[path = "lir_import.rs"]
 mod lir_import;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use lir_import::{lir_worker_read, lir_worker_recover};
+#[path = "load_table.rs"]
+mod load_table;
+#[path = "mobile_view.rs"]
+mod mobile_view;
 #[path = "object_properties.rs"]
 mod object_properties;
 #[path = "object_visibility.rs"]
@@ -39,6 +51,8 @@ mod soil_prototype_host;
 mod soil_settings;
 #[path = "source_views.rs"]
 mod source_views;
+#[path = "spaces.rs"]
+mod spaces;
 #[path = "spatial_loads.rs"]
 mod spatial_loads;
 #[path = "support_extents.rs"]
@@ -51,24 +65,38 @@ mod vertical_merge;
 mod wall_opening_ui;
 #[path = "wall_source.rs"]
 mod wall_source;
+#[path = "wind.rs"]
+mod wind;
 #[cfg(target_arch = "wasm32")]
 use crate::plan_trace::platform::dialog as rfd;
 use web_time::Instant;
+#[path = "beam_diagrams.rs"]
+mod beam_diagrams;
 #[path = "beam_results.rs"]
 mod beam_results;
+#[path = "cad_underlay.rs"]
+mod cad_underlay;
 #[path = "clipboard.rs"]
 mod clipboard;
+#[path = "column_reinforcement_ui.rs"]
+mod column_reinforcement_ui;
+#[path = "command_line.rs"]
+mod command_line;
 #[path = "construction_snap.rs"]
 mod construction_snap;
 #[cfg(test)]
 #[path = "contour_drag_tests.rs"]
 mod contour_drag_tests;
+#[path = "contour_edit.rs"]
+mod contour_edit;
 #[path = "contour_filter.rs"]
 mod contour_filter;
 #[path = "contour_merge.rs"]
 mod contour_merge;
 #[path = "contour_reuse.rs"]
 mod contour_reuse;
+#[path = "copy_properties.rs"]
+mod copy_properties;
 #[cfg(test)]
 #[path = "current_queue_tests.rs"]
 mod current_queue_tests;
@@ -80,8 +108,14 @@ pub(super) mod drawing_flags;
 mod dxf_contours;
 #[path = "dynamic_input.rs"]
 mod dynamic_input;
+#[path = "editing_views.rs"]
+mod editing_views;
+#[path = "external_editor.rs"]
+mod external_editor;
 #[path = "generator.rs"]
 mod generator;
+#[path = "hinge_markers.rs"]
+mod hinge_markers;
 #[path = "hover_pick.rs"]
 mod hover_pick;
 #[path = "linked_floors.rs"]
@@ -94,6 +128,8 @@ mod load_menu;
 mod load_mosaics;
 #[path = "load_value_edit.rs"]
 mod load_value_edit;
+#[path = "local_axes.rs"]
+mod local_axes;
 #[path = "measurements.rs"]
 mod measurements;
 #[path = "pdf_vector_gpu.rs"]
@@ -142,16 +178,24 @@ mod spf_import;
 mod spf_reader;
 #[path = "spf_writer.rs"]
 mod spf_writer;
+#[path = "underlay_export.rs"]
+mod underlay_export;
+#[path = "view_underlays.rs"]
+mod view_underlays;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use solver_job::worker_run as solver_worker_run;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use solver_job::worker_run_bytes as solver_worker_run_bytes;
 #[path = "boundary_alignment.rs"]
-mod boundary_alignment;
+pub(super) mod boundary_alignment;
 #[path = "mesh_numbers.rs"]
 mod mesh_numbers;
+#[path = "sketch_sections.rs"]
+mod sketch_sections;
 #[path = "spatial_world.rs"]
 mod spatial_world;
+#[path = "stiffness_table.rs"]
+mod stiffness_table;
 #[path = "stiffness_ui.rs"]
 mod stiffness_ui;
 #[path = "support_distance.rs"]
@@ -406,10 +450,17 @@ mod performance;
 mod project_ui;
 #[path = "revit_bridge.rs"]
 mod revit_bridge;
+enum CadImport {
+    Dxf(Drawing),
+    Dwg(super::dwg_import::Imported),
+    Replacement(u64, Drawing),
+}
+
 struct App {
     view_visibility: object_visibility::State,
     building_sync: building::ObjectSync,
     stiffness_sources: stiffness_ui::SourceSync,
+    stiffness_table: stiffness_table::State,
     building: building::Building,
     floor_list: Option<u64>,
     solver_cancel: Option<crate::plan_trace::fem::progress::CancelToken>,
@@ -419,7 +470,9 @@ struct App {
     hover_pick: hover_pick::Hover,
     dxf_menu_target: Option<u64>,
     dxf_contours: Option<dxf_contours::Dialog>,
+    external_editor: external_editor::State,
     stiffnesses: super::stiffness::Library,
+    sketch_sections: sketch_sections::Choices,
     support_height: super::fem::shell::Settings,
     spatial: spatial_ui::View,
     project_path: Option<PathBuf>,
@@ -436,13 +489,19 @@ struct App {
     spf_export: spf_export::State,
     spf_source: Option<spf_import::Source>,
     spf_dialog: Option<spf_import::Dialog>,
+    project_merge: project_ui::merge::State,
     generator: generator::State,
+    wind: wind::State,
+    spaces: spaces::State,
     perf: performance::Perf,
+    ribbon_tab: RibbonTab,
+    load_table: load_table::State,
     schema_analysis: schema_analysis::State,
     mesh_generation: u64,
     result_generation: u64,
     materials: BTreeMap<u64, super::fem::element::Material>,
     reinforcement: reinforcement_ui::State,
+    column_reinforcement: column_reinforcement_ui::State,
     reinforcement_method: super::reinforcement::Method,
     reinforcement_directions: bool,
     reinforcement_area_view: super::reinforcement::AreaView,
@@ -468,6 +527,7 @@ struct App {
     element_type: super::fem::ElementType,
     result_unit_factor: f64,
     iso_efforts: bool,
+    beam_diagrams: beam_diagrams::Options,
     membrane_area: bool,
     iso_displacements: bool,
     point_size: f32,
@@ -493,7 +553,7 @@ struct App {
     combinations: Vec<super::load_combinations::Combination>,
     next_combination: u64,
     input_locked: bool,
-    locks_before_auto: Option<([bool; 3], [bool; 10])>,
+    locks_before_auto: Option<([bool; 3], [bool; 11])>,
     dynamic_length: String,
     dynamic_aim: Option<Point>,
     dynamic_rectangle: [String; 2],
@@ -530,6 +590,7 @@ struct App {
     restraints_locked: bool,
     rigid_links_locked: bool,
     triangulation_grid: triangulation_grid::Grid,
+    axis_grid: axis_grid::State,
     grid_editor: Option<triangulation_grid::Editor>,
     underlays_locked: bool,
     draw_order: draw_order::Order,
@@ -579,6 +640,7 @@ struct App {
     lir_dialog: Option<lir_import::Dialog>,
     transform_snap: Option<snap::Snap>,
     scaling_op: Option<scaling::Operation>,
+    cad_edit: contour_edit::State,
     scaling_history: Vec<scaling::Undo>,
     underlay_drag: Option<underlay_drag::Drag>,
     underlay_history: Vec<underlay_drag::Change>,
@@ -600,18 +662,21 @@ struct App {
     next_region: u64,
     selected: Option<u64>,
     clipboard_op: Option<clipboard::Operation>,
+    command_line: command_line::State,
+    property_copy: Option<copy_properties::Pick>,
     measurements: measurements::Tool,
     rounding_step: f64,
     rounding_options: rounding::Options,
     boundary_alignment: boundary_alignment::State,
     gmsh_exe: String,
     sections: sections::State,
+    editing_views: editing_views::State,
     slab_cuts: slab_cuts::State,
     simplify_tolerance: f64,
     rectify_angle_deg: f64,
     selection_ids: std::collections::BTreeSet<u64>,
     tree_load_selection: std::collections::BTreeSet<u64>,
-    selection_filter: [bool; 16],
+    selection_filter: [bool; 17],
     contour_filter: contour_filter::State,
     fe_selection: selection::FeSelection,
     selection_all_floors: bool,
@@ -629,6 +694,7 @@ struct App {
     slab_color: [u8; 3],
     contour_colors: [[u8; 3]; 3],
     drawing_flags_open: bool,
+    inspector_dock: inspector_dock::State,
     properties: object_properties::State,
     fe_properties: fe_properties::State,
     wall_opening: wall_opening_ui::State,
@@ -648,9 +714,11 @@ struct App {
     history: Vec<Vec<Contour>>,
     diagnostic_points: Vec<[f64; 3]>,
     diagnostics: diagnostics::State,
-    load: Option<mpsc::Receiver<Result<Option<Drawing>, String>>>,
+    load: Option<mpsc::Receiver<Result<Option<CadImport>, String>>>,
     smoke: bool,
     smoke_source_preview: bool,
+    smoke_stiffness: bool,
+    smoke_space_types: bool,
     smoke_section_toggle: bool,
     smoke_show_tools: bool,
     smoke_load_view: Option<usize>,
@@ -664,6 +732,7 @@ impl Default for App {
         Self {
             building_sync: Default::default(),
             stiffness_sources: Default::default(),
+            stiffness_table: Default::default(),
             solver_cancel: None,
             solver_progress: Default::default(),
             #[cfg(target_arch = "wasm32")]
@@ -671,7 +740,9 @@ impl Default for App {
             hover_pick: Default::default(),
             dxf_menu_target: None,
             dxf_contours: None,
+            external_editor: Default::default(),
             stiffnesses: Default::default(),
+            sketch_sections: Default::default(),
             view_visibility: Default::default(),
             building: Default::default(),
             floor_list: None,
@@ -695,13 +766,19 @@ impl Default for App {
             spf_export: spf_export::State::default(),
             spf_source: None,
             spf_dialog: None,
+            project_merge: Default::default(),
             generator: generator::State::default(),
+            wind: wind::State::default(),
+            spaces: spaces::State::default(),
             perf: performance::Perf::default(),
+            ribbon_tab: RibbonTab::Create,
+            load_table: Default::default(),
             schema_analysis: Default::default(),
             mesh_generation: 0,
             result_generation: 0,
             materials: BTreeMap::new(),
             reinforcement: Default::default(),
+            column_reinforcement: Default::default(),
             reinforcement_method: Default::default(),
             reinforcement_directions: false,
             reinforcement_area_view: Default::default(),
@@ -742,6 +819,7 @@ impl Default for App {
             element_type: super::fem::ElementType::Mindlin,
             result_unit_factor: 0.1,
             iso_efforts: false,
+            beam_diagrams: Default::default(),
             membrane_area: false,
             iso_displacements: true,
             point_size: 10.,
@@ -792,6 +870,7 @@ impl Default for App {
             restraints_locked: false,
             rigid_links_locked: false,
             triangulation_grid: triangulation_grid::Grid::default(),
+            axis_grid: Default::default(),
             grid_editor: None,
             underlays_locked: false,
             draw_order: draw_order::Order::default(),
@@ -841,6 +920,7 @@ impl Default for App {
             lir_dialog: None,
             transform_snap: None,
             scaling_op: None,
+            cad_edit: Default::default(),
             scaling_history: vec![],
             underlay_drag: None,
             underlay_history: vec![],
@@ -862,12 +942,15 @@ impl Default for App {
             next_region: 1,
             selected: None,
             clipboard_op: None,
+            command_line: Default::default(),
+            property_copy: None,
             measurements: measurements::Tool::default(),
             rounding_step: rounding::default_step(),
             rounding_options: Default::default(),
             boundary_alignment: Default::default(),
             gmsh_exe: super::mesh_backend::saved_path(),
             sections: Default::default(),
+            editing_views: Default::default(),
             slab_cuts: Default::default(),
             simplify_tolerance: rounding::default_tolerance(),
             rectify_angle_deg: 1.,
@@ -887,10 +970,11 @@ impl Default for App {
             region_parent_choice: false,
             camera: Default::default(),
             fit: true,
-            status: "Импортируйте DXF для обводки. Все высоты проецируются в Z=0.".into(),
+            status: "Импортируйте DXF или DWG для обводки. Все высоты проецируются в Z=0.".into(),
             slab_color: [155; 3],
             contour_colors: drawing_flags::default_contour_colors(),
             drawing_flags_open: false,
+            inspector_dock: Default::default(),
             properties: Default::default(),
             fe_properties: Default::default(),
             wall_opening: Default::default(),
@@ -913,6 +997,8 @@ impl Default for App {
             load: None,
             smoke: false,
             smoke_source_preview: false,
+            smoke_stiffness: false,
+            smoke_space_types: false,
             smoke_section_toggle: false,
             smoke_show_tools: false,
             smoke_load_view: None,
@@ -970,6 +1056,7 @@ impl App {
             snapshot.retain(|c| !belongs(c));
         }
         self.load_cases.retain(|c| c.id != id);
+        self.remove_space_type_case(id);
         for combo in &mut self.combinations {
             combo.coefficients.remove(&id);
         }
@@ -1049,390 +1136,58 @@ impl App {
             self.arc_menu_target = None;
         }
     }
-    fn loads_controls(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Нагрузки")
-            .default_open(false)
-            .show(ui, |ui| {
-                if !self.show_loads {
-                    ui.colored_label(
-                        Color32::from_rgb(70, 160, 255),
-                        "Сначала включите нагрузки во флагах рисования",
-                    );
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Интенсивность (расчетная)");
-                    let mut value = self.new_load.in_units(self.load_units, self.gravity);
-                    if ui
-                        .add_enabled(
-                            !self.input_locked,
-                            egui::DragValue::new(&mut value).speed(0.1),
-                        )
-                        .changed()
-                    {
-                        self.new_load = super::loads::Magnitude {
-                            value,
-                            units: self.load_units,
-                        };
-                    }
-                    let dimension = self
-                        .mode
-                        .filter(|k| k.is_load())
-                        .map_or(0, |k| k.load_dimension());
-                    ui.label(
-                        if self.new_load_moment && self.mode == Some(Kind::LoadPoint) {
-                            format!("{}·м", self.load_units.intensity_label(0))
-                        } else {
-                            self.load_units.intensity_label(dimension)
-                        },
-                    );
-                    let moment = self.new_load_moment && self.mode == Some(Kind::LoadPoint);
-                    egui::ComboBox::from_id_salt("new_load_axis")
-                        .selected_text(self.new_load_direction.label(moment))
-                        .show_ui(ui, |ui| {
-                            for axis in [
-                                crate::plan_trace::loads::Direction::X,
-                                crate::plan_trace::loads::Direction::Y,
-                                crate::plan_trace::loads::Direction::Z,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.new_load_direction,
-                                    axis,
-                                    axis.label(moment),
-                                );
-                            }
-                            if self.mode == Some(Kind::LoadLine) {
-                                use crate::plan_trace::loads::Direction;
-                                ui.selectable_value(
-                                    &mut self.new_load_direction,
-                                    Direction::NormalXoy,
-                                    Direction::NormalXoy.label(false),
-                                )
-                                .on_hover_text(
-                                    "Положительная нагрузка направлена влево по ходу линии",
-                                );
-                            }
-                        });
-                    if !moment {
-                        ui.small("+Z: вниз");
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for (kind, moment) in [
-                        (Kind::LoadPoint, false),
-                        (Kind::LoadLine, false),
-                        (Kind::LoadArea, false),
-                        (Kind::LoadPoint, true),
+    fn new_load_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Интенсивность (расчетная)");
+            let mut value = self.new_load.in_units(self.load_units, self.gravity);
+            if ui
+                .add_enabled(
+                    !self.input_locked,
+                    egui::DragValue::new(&mut value).speed(0.1),
+                )
+                .changed()
+            {
+                self.new_load = super::loads::Magnitude {
+                    value,
+                    units: self.load_units,
+                };
+            }
+            let dimension = self
+                .mode
+                .filter(|k| k.is_load())
+                .map_or(0, |k| k.load_dimension());
+            ui.label(
+                if self.new_load_moment && self.mode == Some(Kind::LoadPoint) {
+                    format!("{}·м", self.load_units.intensity_label(0))
+                } else {
+                    self.load_units.intensity_label(dimension)
+                },
+            );
+            let moment = self.new_load_moment && self.mode == Some(Kind::LoadPoint);
+            egui::ComboBox::from_id_salt("new_load_axis")
+                .selected_text(self.new_load_direction.label(moment))
+                .show_ui(ui, |ui| {
+                    for axis in [
+                        crate::plan_trace::loads::Direction::X,
+                        crate::plan_trace::loads::Direction::Y,
+                        crate::plan_trace::loads::Direction::Z,
                     ] {
-                        if ui
-                            .add_enabled(
-                                self.load.is_none()
-                                    && !self.loads_locked
-                                    && !self.input_locked
-                                    && self.show_loads,
-                                egui::Button::new(if moment {
-                                    "Сосредоточенный момент"
-                                } else {
-                                    kind.label()
-                                })
-                                .selected(
-                                    self.mode == Some(kind) && self.new_load_moment == moment,
-                                ),
-                            )
-                            .clicked()
-                        {
-                            if kind != Kind::LoadLine
-                                && self.new_load_direction == super::loads::Direction::NormalXoy
-                            {
-                                self.new_load_direction = super::loads::Direction::Z;
-                            }
-                            self.begin(kind);
-                            self.new_load_moment = moment && self.mode == Some(Kind::LoadPoint);
-                        }
+                        ui.selectable_value(&mut self.new_load_direction, axis, axis.label(moment));
+                    }
+                    if self.mode == Some(Kind::LoadLine) {
+                        use crate::plan_trace::loads::Direction;
+                        ui.selectable_value(
+                            &mut self.new_load_direction,
+                            Direction::NormalXoy,
+                            Direction::NormalXoy.label(false),
+                        )
+                        .on_hover_text("Положительная нагрузка направлена влево по ходу линии");
                     }
                 });
-                if ui
-                    .add_enabled(
-                        self.selected_load_area().is_some()
-                            && !self.loads_locked
-                            && !self.input_locked,
-                        egui::Button::new("Отверстие нагрузки"),
-                    )
-                    .clicked()
-                {
-                    self.begin(Kind::LoadHole);
-                }
-                let mut select = None;
-                let mut remove = None;
-                let mut load_mesh_edit = None;
-                let mut load_direction_edit = None;
-                let units = self.load_units;
-                let gravity = self.gravity;
-                let active = self.active_load;
-                let locked = self.loads_locked || self.input_locked;
-                let mesh_editable = !locked
-                    && self.mesh_job.is_none()
-                    && self.analysis_job.is_none()
-                    && self.alternative_job.is_none();
-                let display_factor = if self.show_loads {
-                    self.displayed_load_factor(active)
-                } else {
-                    None
-                };
-                let visible = self.show_loads && display_factor.is_some();
-                let mut holes = std::collections::BTreeMap::<u64, Vec<u64>>::new();
-                for hole in self.contours.iter().filter(|c| c.kind == Kind::LoadHole) {
-                    if let Some(parent) = hole.parent {
-                        holes.entry(parent).or_default().push(hole.id);
-                    }
-                }
-                let loads = self
-                    .contours
-                    .iter()
-                    .filter(|c| {
-                        c.kind.is_load()
-                            && c.kind != Kind::LoadHole
-                            && c.load.as_ref().is_some_and(|l| l.case_id == active)
-                    })
-                    .map(|c| c.id)
-                    .collect::<std::collections::BTreeSet<_>>();
-                let groups = if self.building.enabled {
-                    let mut floors = self.building.floors.clone();
-                    floors.sort_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm));
-                    floors
-                        .into_iter()
-                        .filter_map(|floor| {
-                            let ids = loads
-                                .iter()
-                                .copied()
-                                .filter(|id| self.building.owner(*id) == floor.id)
-                                .collect::<std::collections::BTreeSet<_>>();
-                            (!ids.is_empty()).then(|| {
-                                (
-                                    Some(floor.id),
-                                    format!("{} ({})", floor.name, ids.len()),
-                                    ids,
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    vec![(None, String::new(), loads)]
-                };
-                for (floor_id, floor_name, floor_ids) in groups {
-                    let mut table = |ui: &mut egui::Ui| {
-                        egui::Grid::new(("active_case_loads", floor_id))
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for label in ["Нагрузка", "Расчетная", "Направление", "Сетка", ""]
-                                {
-                                    ui.label(label);
-                                }
-                                ui.end_row();
-                                for c in self.contours.iter_mut().filter(|c| {
-                                    floor_ids.contains(&c.id)
-                                        && c.kind.is_load()
-                                        && c.kind != Kind::LoadHole
-                                        && c.load.as_ref().is_some_and(|l| l.case_id == active)
-                                }) {
-                                    if let Some(data) = &mut c.load {
-                                        let label = if data.moment {
-                                            "Сосредоточенный момент"
-                                        } else {
-                                            c.kind.label()
-                                        };
-                                        let name_id = ui.id().with(("load_name", c.id));
-                                        let mut name = if data.name.is_empty()
-                                            && !ui.memory(|m| m.has_focus(name_id))
-                                        {
-                                            format!("{} {}", label, c.id)
-                                        } else {
-                                            data.name.clone()
-                                        };
-                                        let response = ui.add(
-                                            egui::TextEdit::singleline(&mut name)
-                                                .id(name_id)
-                                                .desired_width(150.),
-                                        );
-                                        if response.changed() {
-                                            data.name = name;
-                                        }
-                                        if visible
-                                            && (response.clicked() || response.gained_focus())
-                                        {
-                                            select = Some(c.id);
-                                        }
-                                        response.on_hover_text(format!(
-                                            "{} · {} · ID {}",
-                                            label,
-                                            data.direction.label(data.moment),
-                                            c.id
-                                        ));
-                                        let mut value = data.magnitude.in_units(units, gravity);
-                                        if ui
-                                            .add_enabled(
-                                                !locked,
-                                                egui::DragValue::new(&mut value).speed(0.1).suffix(
-                                                    format!(
-                                                        " {}",
-                                                        units.intensity_label(if data.moment {
-                                                            3
-                                                        } else {
-                                                            c.kind.load_dimension()
-                                                        })
-                                                    ),
-                                                ),
-                                            )
-                                            .changed()
-                                        {
-                                            data.magnitude =
-                                                super::loads::Magnitude { value, units };
-                                        }
-                                        let mut direction = data.direction;
-                                        let response = ui
-                                            .add_enabled_ui(!locked, |ui| {
-                                                use super::loads::Direction;
-                                                egui::ComboBox::from_id_salt((
-                                                    "load_direction",
-                                                    c.id,
-                                                ))
-                                                .selected_text(direction.label(data.moment))
-                                                .show_ui(ui, |ui| {
-                                                    for axis in [
-                                                        Direction::X,
-                                                        Direction::Y,
-                                                        Direction::Z,
-                                                        Direction::NormalXoy,
-                                                    ] {
-                                                        if axis != Direction::NormalXoy
-                                                            || c.kind == Kind::LoadLine
-                                                                && !data.moment
-                                                        {
-                                                            ui.selectable_value(
-                                                                &mut direction,
-                                                                axis,
-                                                                axis.label(data.moment),
-                                                            );
-                                                        }
-                                                    }
-                                                })
-                                                .response
-                                            })
-                                            .inner;
-                                        if direction != data.direction {
-                                            load_direction_edit =
-                                                Some((c.id, direction, response.id));
-                                        }
-                                        let mut mesh_constraint = data.mesh_constraint;
-                                        let response = ui
-                                            .add_enabled(
-                                                mesh_editable,
-                                                egui::Checkbox::without_text(&mut mesh_constraint),
-                                            )
-                                            .on_hover_text(super::loads::MESH_CONSTRAINT_HELP);
-                                        if response.changed() {
-                                            load_mesh_edit =
-                                                Some((c.id, mesh_constraint, response.id));
-                                        }
-                                        if ui
-                                            .add_enabled(!locked, egui::Button::new("−").small())
-                                            .on_hover_text("Удалить нагрузку")
-                                            .clicked()
-                                        {
-                                            remove = Some(c.id);
-                                        }
-                                        ui.end_row();
-                                        if let Some(children) = holes.get(&c.id) {
-                                            egui::CollapsingHeader::new(format!(
-                                                "Отверстия ({})",
-                                                children.len()
-                                            ))
-                                            .id_salt(("load_holes", c.id))
-                                            .show(
-                                                ui,
-                                                |ui| {
-                                                    for &id in children {
-                                                        ui.horizontal(|ui| {
-                                                            if ui
-                                                                .add_enabled(
-                                                                    visible,
-                                                                    egui::Button::new(format!(
-                                                                        "Отверстие {id}"
-                                                                    ))
-                                                                    .selected(
-                                                                        self.selected == Some(id)
-                                                                            || self
-                                                                                .selection_ids
-                                                                                .contains(&id),
-                                                                    ),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                select = Some(id);
-                                                            }
-                                                            if ui
-                                                                .add_enabled(
-                                                                    !locked,
-                                                                    egui::Button::new("−").small(),
-                                                                )
-                                                                .on_hover_text(
-                                                                    "Удалить отверстие нагрузки",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                remove = Some(id);
-                                                            }
-                                                        });
-                                                    }
-                                                },
-                                            );
-                                            ui.label("");
-                                            ui.label("");
-                                            ui.label("");
-                                            ui.end_row();
-                                        }
-                                    }
-                                }
-                            });
-                    };
-                    if let Some(id) = floor_id {
-                        egui::CollapsingHeader::new(floor_name)
-                            .id_salt(("load_floor", id))
-                            .default_open(false)
-                            .show(ui, |ui| table(ui));
-                    } else {
-                        table(ui);
-                    }
-                }
-                if let Some(id) = select {
-                    if self.building.enabled {
-                        self.change_floor(self.building.owner(id));
-                    }
-                    self.cancel();
-                    self.select_only(Some(id));
-                }
-                if let Some(id) = remove {
-                    if self.building.enabled {
-                        self.change_floor(self.building.owner(id));
-                    }
-                    self.select_only(Some(id));
-                    self.remove();
-                }
-                if let Some((id, direction, widget)) = load_direction_edit {
-                    self.property_apply(
-                        &[object_properties::Item::Contour(id)],
-                        object_properties::Change::LoadDirection(direction),
-                        widget,
-                    );
-                }
-                if let Some((id, enabled, widget)) = load_mesh_edit {
-                    self.property_apply(
-                        &[object_properties::Item::Contour(id)],
-                        object_properties::Change::LoadMeshConstraint(enabled),
-                        widget,
-                    );
-                }
-            });
-        self.sync_result_units();
+            if !moment {
+                ui.small("+Z: вниз");
+            }
+        });
     }
     fn load_caption(&self, painter: &egui::Painter, center: Pos2, text: String) -> Rect {
         let color = self.display_text.ink();
@@ -1482,9 +1237,10 @@ impl App {
                 let mut area = slab.clone();
                 area.kind = Kind::LoadArea;
                 area.load = None;
-                let triangles = self.cached_load_fill(&area);
+                let fill_geometry = self.cached_load_fill(&area);
+                let triangles = &fill_geometry.triangles;
                 let mut mesh = egui::Mesh::default();
-                for &triangle in triangles.iter() {
+                for &triangle in triangles {
                     append_triangle(&mut mesh, triangle, camera, rect, fill);
                 }
                 if !mesh.is_empty() {
@@ -1669,9 +1425,8 @@ impl App {
                 let horizontal =
                     !load.moment && load.direction.index() != 2 && c.kind != Kind::LoadHole;
                 let vertical_line = c.kind == Kind::LoadLine && !horizontal;
-                let fill = self
-                    .contour_color(c.kind)
-                    .gamma_multiply(self.drawing_visibility.load_opacity);
+                let line = (c.kind == Kind::LoadLine).then(|| self.line_load_display(c));
+                let fill = color.gamma_multiply(self.drawing_visibility.load_opacity);
                 let origin = camera.screen([0., 0.], rect);
                 let arrow = |p: Point, point_load: bool, segment: Option<[Point; 2]>| {
                     let Some(value) = value.filter(|v| *v != 0.) else {
@@ -1721,23 +1476,23 @@ impl App {
                     }
                 } else {
                     if c.kind == Kind::LoadArea {
-                        let triangles = self.cached_load_fill(c);
+                        let fill_geometry = self.cached_load_fill(c);
                         let mut mesh = egui::Mesh::default();
-                        let ink = self.contour_color(Kind::LoadArea);
+                        let ink = color;
                         let color = Color32::from_rgba_unmultiplied(
                             ink.r(),
                             ink.g(),
                             ink.b(),
                             (self.drawing_visibility.load_opacity * 255.).round() as u8,
                         );
-                        for &t in triangles.iter() {
+                        for &t in &fill_geometry.triangles {
                             append_triangle(&mut mesh, t, camera, rect, color);
                         }
                         if !mesh.is_empty() {
                             painter.add(egui::Shape::mesh(mesh));
                         }
                     }
-                    if !vertical_line {
+                    if !vertical_line && line.as_ref().is_none_or(|line| !line.clipped) {
                         draw_path(
                             painter,
                             &c.points,
@@ -1747,8 +1502,8 @@ impl App {
                             Stroke::new(if self.is_selected(c.id) { 3_f32 } else { 2_f32 }, color),
                         );
                     }
-                    if c.kind == Kind::LoadLine {
-                        for edge in self.spatial_line_load_path(c).windows(2) {
+                    if let Some(line) = &line {
+                        for edge in &line.edges {
                             let a = [edge[0][0], edge[0][1]];
                             let b = [edge[1][0], edge[1][1]];
                             let pa = camera.screen(a, rect);
@@ -1759,6 +1514,15 @@ impl App {
                             }
                             if vertical_line {
                                 continue;
+                            }
+                            if line.clipped {
+                                painter.line_segment(
+                                    [pa, pb],
+                                    Stroke::new(
+                                        if self.is_selected(c.id) { 3_f32 } else { 2_f32 },
+                                        color,
+                                    ),
+                                );
                             }
                             let offset = egui::vec2(-tangent.y, tangent.x).normalized() * 18.;
                             painter.add(egui::Shape::convex_polygon(
@@ -1793,7 +1557,8 @@ impl App {
                     } else if horizontal {
                         let mut positions = c.load_label_positions();
                         if c.kind == Kind::LoadArea {
-                            let triangles = self.cached_load_fill(c);
+                            let fill_geometry = self.cached_load_fill(c);
+                            let triangles = &fill_geometry.triangles;
                             positions.retain(|&p| triangles.iter().any(|t| geometry::inside(p, t)));
                             if positions.is_empty() {
                                 if let Some(t) = triangles.iter().max_by(|a, b| {
@@ -1816,7 +1581,7 @@ impl App {
                                 self.display_text.number(value),
                                 self.load_units.intensity_label(c.load_dimension())
                             );
-                            for p in c.load_label_positions() {
+                            for p in self.displayed_load_label_positions(c) {
                                 let q = camera.screen(p, rect) + c.load_caption_offset_2d();
                                 if rect.contains(q) {
                                     self.load_caption(painter, q, text.clone());
@@ -1844,7 +1609,7 @@ impl App {
                     }
                 }
                 if vertical_line {
-                    for edge in self.spatial_line_load_path(c).windows(2) {
+                    for edge in &line.as_ref().unwrap().edges {
                         crate::plan_trace::loads::paint_plan_z_line(
                             painter,
                             camera.screen([edge[0][0], edge[0][1]], rect),
@@ -1880,6 +1645,31 @@ impl App {
     fn hit_contour(&self, c: &Contour, p: Point, zoom: f64) -> bool {
         if !self.selectable(c) {
             return false;
+        }
+        if c.kind == Kind::LoadLine {
+            let line = self.line_load_display(c);
+            if line.clipped {
+                return line.edges.iter().any(|&[a, b]| {
+                    let at_cursor = |q: [f64; 3]| {
+                        egui::pos2(((q[0] - p[0]) * zoom) as f32, ((q[1] - p[1]) * zoom) as f32)
+                    };
+                    selection::fe_segment_distance(egui::Pos2::ZERO, at_cursor(a), at_cursor(b))
+                        <= 8.
+                });
+            }
+        }
+        if let Some([a, b]) = axes::display_segment(c) {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l2 = d[0] * d[0] + d[1] * d[1];
+            let t = if l2 > 1e-12 {
+                (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0., 1.)
+            } else {
+                0.
+            };
+            return (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1]) * zoom <= 8.
+                || [a, b]
+                    .iter()
+                    .any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) * zoom <= 12.);
         }
         if c.kind == Kind::Column {
             let handles = self.plan_edit_handles(c);
@@ -1937,6 +1727,9 @@ impl App {
                 && geometry::inside(p, &c.points))
     }
     fn contour_visible(&self, c: &Contour) -> bool {
+        if c.kind == Kind::WallOpening && !self.drawing_visibility.contours[2] {
+            return false;
+        }
         if c.kind == Kind::RigidLink && !self.building.enabled {
             return false;
         }
@@ -1984,6 +1777,7 @@ impl App {
             Kind::Restraint | Kind::PointRestraint => 6,
             Kind::RigidLink => 7,
             Kind::Axis => 8,
+            Kind::Space => 9,
         }
     }
     fn is_kind_locked(&self, kind: Kind) -> bool {
@@ -1995,6 +1789,9 @@ impl App {
         }
         if kind == Kind::Axis {
             return self.drawing_visibility.axes_locked;
+        }
+        if kind == Kind::Space {
+            return self.drawing_visibility.spaces_locked;
         }
         if kind == Kind::Foundation {
             return self.foundation_locked;
@@ -2021,6 +1818,9 @@ impl App {
         }
     }
     fn contour_editable(&self, id: u64) -> bool {
+        if self.generator_readonly(id) {
+            return false;
+        }
         self.contours.iter().find(|c| c.id == id).is_some_and(|c| {
             c.placement.cut_source.is_none()
                 && c.placement.rigid_link_targets.is_none()
@@ -2029,10 +1829,18 @@ impl App {
         })
     }
     pub(super) fn movement_locked_contours(&self) -> std::collections::BTreeSet<u64> {
+        self.movement_locks(true)
+    }
+    pub(super) fn user_movement_locked_contours(&self) -> std::collections::BTreeSet<u64> {
+        self.movement_locks(false)
+    }
+    fn movement_locks(&self, include_generated: bool) -> std::collections::BTreeSet<u64> {
         let mut pending = self
             .contours
             .iter()
-            .filter(|c| c.placement.movement_locked)
+            .filter(|c| {
+                c.placement.movement_locked || include_generated && self.generator_readonly(c.id)
+            })
             .map(|c| c.id)
             .collect::<Vec<_>>();
         let mut locked = std::collections::BTreeSet::new();
@@ -2060,6 +1868,10 @@ impl App {
         self.contour_editable(id) && !self.movement_locked_contours().contains(&id)
     }
     fn movement_blocked(&mut self, id: u64) -> bool {
+        if self.generator_readonly(id) {
+            self.status = "Элемент создан генератором. Измените исходный узел.".into();
+            return true;
+        }
         if self.movement_locked_contours().contains(&id) {
             self.status = "У объекта заблокировано перемещение.".into();
             true
@@ -2068,6 +1880,9 @@ impl App {
         }
     }
     fn contour_removable(&self, id: u64) -> bool {
+        if self.generator_readonly(id) {
+            return false;
+        }
         self.contours.iter().find(|c| c.id == id).is_some_and(|c| {
             c.placement.cut_source.is_none()
                 && self.contour_visible(c)
@@ -2132,6 +1947,8 @@ impl App {
         }
         if kind == Kind::Axis {
             self.drawing_visibility.axes_locked = locked;
+        } else if kind == Kind::Space {
+            self.drawing_visibility.spaces_locked = locked;
         } else if kind == Kind::Foundation {
             self.foundation_locked = locked;
         } else if kind == Kind::Column {
@@ -2157,7 +1974,8 @@ impl App {
             && self.triangulation_locked
             && self.restraints_locked
             && self.rigid_links_locked
-            && self.foundation_locked;
+            && self.foundation_locked
+            && self.drawing_visibility.spaces_locked;
         self.menu_target = None;
         self.arc_menu_target = None;
     }
@@ -2457,6 +2275,7 @@ impl App {
                     self.underlays_locked,
                     self.contours_locked,
                     self.drawing_visibility.axes_locked,
+                    self.drawing_visibility.spaces_locked,
                 ],
             ));
         }
@@ -2464,7 +2283,7 @@ impl App {
     fn restore_manual_locks(&mut self) {
         if let Some((
             contours,
-            [loads, columns, beams, tri, restraints, rigid_links, foundation, underlays, all, axes],
+            [loads, columns, beams, tri, restraints, rigid_links, foundation, underlays, all, axes, spaces],
         )) = self.locks_before_auto.take()
         {
             self.contour_locks = contours;
@@ -2478,6 +2297,7 @@ impl App {
             self.underlays_locked = underlays;
             self.contours_locked = all;
             self.drawing_visibility.axes_locked = axes;
+            self.drawing_visibility.spaces_locked = spaces;
         }
     }
     fn set_contour_lock(&mut self, locked: bool) {
@@ -2494,6 +2314,7 @@ impl App {
             Kind::RigidLink,
             Kind::Foundation,
             Kind::Axis,
+            Kind::Space,
         ] {
             self.set_kind_lock(kind, locked);
         }
@@ -2516,7 +2337,8 @@ impl App {
             && self.triangulation_locked
             && self.restraints_locked
             && self.rigid_links_locked
-            && self.foundation_locked;
+            && self.foundation_locked
+            && self.drawing_visibility.spaces_locked;
     }
     fn editing_blocked(&mut self) -> bool {
         let locked = self.input_locked
@@ -2541,197 +2363,125 @@ impl App {
             "contour_lock_panel"
         });
         let panel = if self.right_open {
-            panel
-                .default_width(390.)
-                .min_width(340.)
-                .max_width((ctx.available_rect().width() - reserved_canvas_width(ctx)).max(0.))
+            panel.default_width(390.).min_width(340.).max_width(
+                (ctx.available_rect().width()
+                    - reserved_canvas_width(ctx)
+                    - self.inspector_dock.column_reserve)
+                    .max(0.),
+            )
         } else {
             panel.exact_width(36.).resizable(false)
         };
-        panel.show(ctx, |ui| {
-            if ui
-                .button(if self.right_open { ">" } else { "<" })
-                .on_hover_text(if self.right_open {
-                    "Свернуть правую панель"
-                } else {
-                    "Раскрыть правую панель"
-                })
-                .clicked()
-            {
-                self.right_open = !self.right_open;
-            }
-            if !self.right_open {
-                return;
-            }
-            if !compact {
-                self.appearance_controls(ui);
-                ui.separator();
-            }
-            egui::ScrollArea::new([compact, true])
-                .id_salt("right_controls")
-                .max_height(ui.available_height().max(0.))
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(if compact {
-                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                } else {
-                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                })
-                .show(ui, |ui| {
-                    if compact {
-                        self.appearance_controls(ui);
-                        ui.separator();
-                    }
-                    if self.analysis.is_some()
-                        || self.fe_mesh.is_some()
-                        || self.schema_analysis.mode.is_some()
-                    {
-                        self.result_scale_controls(ui);
-                    }
-                    self.section_controls(ui);
-                    egui::CollapsingHeader::new("Блокировка объектов")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let mut all = self.contours_locked;
-                            let partial = !all
-                                && (self.loads_locked
-                                    || self.triangulation_locked
-                                    || self.restraints_locked
-                                    || self.rigid_links_locked
-                                    || self.beams_locked
-                                    || self.columns_locked
-                                    || self.underlays_locked
-                                    || self.contour_locks.iter().any(|v| *v));
-                            if ui
-                                .add(
-                                    egui::Checkbox::new(&mut all, "Блокировать объекты")
-                                        .indeterminate(partial),
-                                )
-                                .changed()
-                            {
-                                self.set_contour_lock(all);
-                            }
-                            for (kind, label) in [
-                                (Kind::Slab, "Блокировать плиты"),
-                                (Kind::Hole, "Блокировать отверстия"),
-                                (Kind::Support, "Блокировать стены"),
-                                (Kind::LoadLine, "Блокировать нагрузки"),
-                                (Kind::Column, "Блокировать колонны"),
-                                (Kind::Beam, "Блокировать балки"),
-                                (Kind::Triangulation, "Блокировать ограничения триангуляции"),
-                                (Kind::Restraint, "Блокировать опоры"),
-                                (Kind::RigidLink, "Блокировать АЖТ"),
-                                (Kind::Foundation, "Блокировать основания"),
-                                (Kind::Axis, "Блокировать оси"),
-                            ] {
-                                if kind == Kind::RigidLink && !self.building.enabled {
-                                    continue;
+        let rect = panel
+            .show(ctx, |ui| {
+                if ui
+                    .button(if self.right_open { ">" } else { "<" })
+                    .on_hover_text(if self.right_open {
+                        "Свернуть правую панель"
+                    } else {
+                        "Раскрыть правую панель"
+                    })
+                    .clicked()
+                {
+                    self.right_open = !self.right_open;
+                }
+                if !self.right_open {
+                    return;
+                }
+                self.below_inspectors(ui, inspector_dock::Side::Right);
+                if !compact {
+                    self.appearance_controls(ui);
+                    ui.separator();
+                }
+                egui::ScrollArea::new([compact, true])
+                    .id_salt("right_controls")
+                    .max_height(ui.available_height().max(0.))
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(if compact {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    })
+                    .show(ui, |ui| {
+                        if compact {
+                            self.appearance_controls(ui);
+                            ui.separator();
+                        }
+                        if self.analysis.is_some()
+                            || self.fe_mesh.is_some()
+                            || self.schema_analysis.mode.is_some()
+                        {
+                            self.result_scale_controls(ui);
+                        }
+                        self.section_controls(ui);
+                        egui::CollapsingHeader::new("Блокировка объектов")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                let mut all = self.contours_locked;
+                                let partial = !all
+                                    && (self.loads_locked
+                                        || self.triangulation_locked
+                                        || self.restraints_locked
+                                        || self.rigid_links_locked
+                                        || self.beams_locked
+                                        || self.columns_locked
+                                        || self.underlays_locked
+                                        || self.drawing_visibility.spaces_locked
+                                        || self.contour_locks.iter().any(|v| *v));
+                                if ui
+                                    .add(
+                                        egui::Checkbox::new(&mut all, "Блокировать объекты")
+                                            .indeterminate(partial),
+                                    )
+                                    .changed()
+                                {
+                                    self.set_contour_lock(all);
                                 }
-                                let mut locked = self.is_kind_locked(kind);
-                                if ui.checkbox(&mut locked, label).changed() {
-                                    self.set_kind_lock(kind, locked);
-                                }
-                            }
-                            let mut locked = self.underlays_locked;
-                            if ui.checkbox(&mut locked, "Блокировать PDF / DXF").changed()
-                            {
-                                self.set_underlay_lock(locked);
-                            }
-                        });
-                    self.selection_controls(ui);
-                    egui::CollapsingHeader::new("Загружения")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            if self.input_locked {
-                                ui.disable();
-                            }
-                            if ui.button("Добавить").clicked() {
-                                self.load_cases
-                                    .push(super::loads::LoadCase::new(self.next_load));
-                                self.next_load += 1;
-                            }
-                            let mut remove_case = None;
-                            let can_remove = self.load_cases.len() > 1;
-                            let locked = self.loads_locked || self.input_locked;
-                            let occupied = self
-                                .contours
-                                .iter()
-                                .filter_map(|c| c.load.as_ref().map(|l| l.case_id))
-                                .collect::<std::collections::BTreeSet<_>>();
-                            egui::Grid::new("load_case_table")
-                                .striped(true)
-                                .spacing([5., 5.])
-                                .show(ui, |ui| {
-                                    ui.label("Имя");
-                                    ui.label("Тип");
-                                    ui.label("γf");
-                                    ui.label("γl");
-                                    ui.label("");
-                                    ui.end_row();
-                                    for case in &mut self.load_cases {
-                                        ui.add_sized(
-                                            [110., 22.],
-                                            egui::TextEdit::singleline(&mut case.name),
-                                        );
-                                        egui::ComboBox::from_id_salt(("load_type", case.id))
-                                            .width(100.)
-                                            .selected_text(case.kind.label())
-                                            .show_ui(ui, |ui| {
-                                                for kind in super::loads::LoadType::ALL {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut case.kind,
-                                                            kind,
-                                                            kind.label(),
-                                                        )
-                                                        .changed()
-                                                        && kind
-                                                            == super::loads::LoadType::SelfWeight
-                                                    {
-                                                        case.gamma_l = 1.;
-                                                    }
-                                                }
-                                            });
-                                        ui.add(
-                                            egui::DragValue::new(&mut case.gamma_f)
-                                                .range(0.0..=100.)
-                                                .speed(0.05)
-                                                .max_decimals(3),
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(&mut case.gamma_l)
-                                                .range(0.0..=100.)
-                                                .speed(0.05)
-                                                .max_decimals(3),
-                                        );
-                                        if ui
-                                            .add_enabled(
-                                                can_remove
-                                                    && (!locked || !occupied.contains(&case.id)),
-                                                egui::Button::new("−"),
-                                            )
-                                            .on_hover_text(if !can_remove {
-                                                "Должно остаться хотя бы одно загружение"
-                                            } else if locked && occupied.contains(&case.id) {
-                                                "Снимите блокировку нагрузок"
-                                            } else {
-                                                "Удалить загружение"
-                                            })
-                                            .clicked()
-                                        {
-                                            remove_case = Some(case.id);
-                                        }
-                                        ui.end_row();
+                                for (kind, label) in [
+                                    (Kind::Slab, "Блокировать плиты"),
+                                    (Kind::Hole, "Блокировать отверстия"),
+                                    (Kind::Support, "Блокировать стены"),
+                                    (Kind::LoadLine, "Блокировать нагрузки"),
+                                    (Kind::Column, "Блокировать колонны"),
+                                    (Kind::Beam, "Блокировать балки"),
+                                    (Kind::Triangulation, "Блокировать ограничения триангуляции"),
+                                    (Kind::Restraint, "Блокировать опоры"),
+                                    (Kind::RigidLink, "Блокировать АЖТ"),
+                                    (Kind::Foundation, "Блокировать основания"),
+                                    (Kind::Axis, "Блокировать оси"),
+                                    (Kind::Space, "Блокировать пространства"),
+                                ] {
+                                    if kind == Kind::RigidLink && !self.building.enabled {
+                                        continue;
                                     }
-                                });
-                            if let Some(id) = remove_case {
-                                self.request_delete_load_case(id);
-                            }
-                        });
-                    self.loads_controls(ui);
-                    self.combination_controls(ui);
-                    self.draw_order_controls(ui);
-                });
-        });
+                                    let mut locked = self.is_kind_locked(kind);
+                                    if ui.checkbox(&mut locked, label).changed() {
+                                        self.set_kind_lock(kind, locked);
+                                    }
+                                }
+                                let mut locked = self.underlays_locked;
+                                if ui
+                                    .checkbox(&mut locked, "Блокировать PDF / DXF / DWG")
+                                    .changed()
+                                {
+                                    self.set_underlay_lock(locked);
+                                }
+                            });
+                        self.selection_controls(ui);
+                        egui::CollapsingHeader::new("Загружения")
+                            .default_open(false)
+                            .show(ui, |ui| self.load_case_table(ui, 110., 100., false));
+                        self.sync_result_units();
+                        self.combination_controls(ui);
+                        self.draw_order_controls(ui);
+                    });
+            })
+            .response
+            .rect;
+        if self.right_open {
+            self.inspector_dock
+                .sidebar(inspector_dock::Side::Right, rect);
+        }
     }
     fn rectangle_seed(&self) -> Option<Point> {
         let p = self
@@ -2805,9 +2555,10 @@ impl App {
     fn sketch_toolbar(&mut self, ui: &mut egui::Ui) {
         self.toolbar_rect = None;
         if self.mode.is_none()
+            || self.axis_grid.open
             || matches!(
                 self.mode,
-                Some(Kind::LoadPoint | Kind::Column | Kind::PointRestraint | Kind::RigidLink)
+                Some(Kind::LoadPoint | Kind::PointRestraint | Kind::RigidLink)
             )
         {
             return;
@@ -2819,6 +2570,15 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_max_width(460.);
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if self.mode == Some(Kind::Column) {
+                        self.sketch_section_controls(ui);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.repeat_sketch, "Не прерывать операцию");
+                            if ui.button("Отмена").clicked() { self.cancel(); }
+                        });
+                        ui.small("Укажите точку привязки колонны.");
+                        return;
+                    }
                     ui.horizontal(|ui| {
                         for tool in Tool::ALL {
                             let enabled = self.can_choose_tool(tool);
@@ -2828,6 +2588,7 @@ impl App {
                                 .inner;
                             if clicked {
                                 self.triangulation_grid.active = false;
+                                self.axis_grid.active=false;self.axis_grid.placing=false;self.axis_grid.open=false;
                                 self.choose_tool(tool);
                             }
                         }
@@ -2842,9 +2603,11 @@ impl App {
                             self.cancel();
                         }
                     });
+                    self.sketch_section_controls(ui);
                     if self.mode == Some(Kind::Triangulation) {
                         self.triangulation_grid_controls(ui);
                     }
+                    if self.mode==Some(Kind::Axis) {self.axis_grid_controls(ui);}
                     if self.tool == Tool::Arc && !self.triangulation_grid.active {
                         let before = self.arc_end_radius;
                         ui.horizontal(|ui| {
@@ -2868,7 +2631,7 @@ impl App {
                         ui.add(egui::Label::new(self.tool.hint()).wrap());
                         if self.tool==Tool::Line {ui.small("Длина: введите число в мм и Enter. Направление — курсором.");}
                         if self.tool==Tool::Rectangle {ui.small("b / h в мм: Tab — переключить, Enter — подтвердить; сторона — курсором.");}
-                        if matches!(self.mode,Some(Kind::LoadLine|Kind::Support|Kind::Auxiliary|Kind::Axis|Kind::Beam|Kind::Triangulation|Kind::Restraint)){ui.small("Enter или двойной щелчок — закончить открытую линию; первая точка — замкнуть.");}
+                        if matches!(self.mode,Some(Kind::LoadLine|Kind::Support|Kind::Auxiliary|Kind::Axis|Kind::Beam|Kind::Triangulation|Kind::Restraint)) && !(self.mode==Some(Kind::Axis)&&self.axis_grid.active){ui.small("Enter или двойной щелчок — закончить открытую линию; первая точка — замкнуть.");}
                     }
                 });
             });
@@ -3005,6 +2768,17 @@ impl App {
         curves
     }
     fn sketch_click(&mut self, p: Point, closes: bool) {
+        if self.mode.is_some() {
+            self.command_point_log("Точка", p);
+        }
+        if self.mode == Some(Kind::Axis) && self.axis_grid.active {
+            if self.axis_grid.placing && !self.axis_grid.open {
+                if let Err(error) = self.create_axis_grid(p) {
+                    self.status = error;
+                }
+            }
+            return;
+        }
         if self.mode == Some(Kind::WallOpening) {
             self.wall_opening_click(p);
             return;
@@ -3303,6 +3077,11 @@ impl App {
             .collect()
     }
     fn start_mesh(&mut self, ctx: &egui::Context) {
+        self.migrate_space_types();
+        if let Err(error) = self.sync_space_loads() {
+            self.status = error;
+            return;
+        }
         if let Err(error) = self.spf_stiffness_check() {
             self.status = error;
             return;
@@ -3338,12 +3117,6 @@ impl App {
             .then(|| scoped.iter().map(|c| c.id).collect());
         let mut layout = self.building_layout();
         self.sync_stiffness_sources();
-        let prepared = crate::plan_trace::columns::meshing_sources_with_step(
-            &scoped,
-            &self.support_height,
-            &mut layout,
-            self.mesh_size,
-        );
         let physical_contacts = if self.intersections.current {
             self.intersections
                 .graph
@@ -3402,35 +3175,68 @@ impl App {
             }
             let result = std::panic::catch_unwind(|| {
                 super::mesh_backend::configured(gmsh_exe, options.merge, options.optimise, || {
-                    if let Some(layout) = layout {
-                        if physical_contacts.is_empty() {
-                            super::building_mesh::generate(&prepared, size, layout, options)
-                        } else {
-                            super::building_mesh::generate_with_intersections(
-                                &prepared,
-                                size,
-                                layout,
-                                options,
-                                &physical_contacts,
-                            )
+                    let alignment = match &layout {
+                        Some(layout) if options.align_joints => {
+                            boundary_alignment::prepare_for_mesh(&scoped, layout, size)?
                         }
+                        _ => Default::default(),
+                    };
+                    let sources = alignment.sources(&scoped)?;
+                    let front = options.backend.advancing_front();
+                    let mut front_columns = Vec::new();
+                    let (prepared, rigid_alignment) =
+                        crate::plan_trace::columns::meshing_sources_with_rigid_snap(
+                            &sources,
+                            &column_settings,
+                            &mut layout,
+                            size,
+                            options.align_joints,
+                            front.then_some(&mut front_columns),
+                        )?;
+                    let mut mesh = if let Some(layout) = layout {
+                        let contacts = (!options.align_joints && !physical_contacts.is_empty())
+                            .then_some(physical_contacts.as_slice());
+                        super::building_mesh::generate_with_front_columns(
+                            &prepared,
+                            size,
+                            layout,
+                            options,
+                            contacts,
+                            &front_columns,
+                        )
                     } else {
-                        super::meshing::generate_backend(&prepared, size, options.backend)
-                            .and_then(|mesh| super::quad_mesh::process(mesh, options))
-                            .and_then(|mut mesh| {
-                                super::mesh_pack::pack(&mut mesh)?;
-                                Ok(mesh)
-                            })
+                        super::meshing::generate_with_contacts_and_pins(
+                            &prepared,
+                            size,
+                            &[],
+                            &[],
+                            options.backend,
+                            false,
+                            super::meshing::FrontSources {
+                                columns: &front_columns,
+                                ..Default::default()
+                            },
+                        )
+                        .and_then(|mesh| super::quad_mesh::process(mesh, options))
+                        .and_then(|mut mesh| {
+                            super::mesh_pack::pack(&mut mesh)?;
+                            Ok(mesh)
+                        })
+                    }?;
+                    crate::plan_trace::columns::tag_mesh(&mut mesh, &sources, &column_settings);
+                    if let Some(data) = &mut mesh.building {
+                        data.joint_alignment = alignment;
+                        data.rigid_alignment = rigid_alignment;
                     }
+                    Ok(mesh)
                 })
             })
             .unwrap_or_else(|_| Err("Ошибка генератора: проверьте геометрию объектов".into()));
-            let result = result.and_then(|mut mesh| {
+            let result = result.and_then(|mesh| {
                 progress::check_cancel()?;
                 if tracked {
                     progress::stage("Подготовка сетки для просмотра");
                 }
-                crate::plan_trace::columns::tag_mesh(&mut mesh, &scoped, &column_settings);
                 let foundation_view = source_views::FoundationView::prepare(&mesh, &all, gravity);
                 Ok((mesh, foundation_view))
             });
@@ -3486,6 +3292,13 @@ impl App {
                             mesh.nodes.len(),
                             mesh.elements.len() - mesh.quads.len()
                         );
+                        if let Some(data) = mesh
+                            .building
+                            .as_ref()
+                            .filter(|d| !d.joint_alignment.is_empty())
+                        {
+                            self.status.push_str(&data.joint_alignment.summary());
+                        }
                         self.mesh_generation = self.mesh_generation.wrapping_add(1);
                         self.fe_snap_index = Index::mesh_floor(
                             &mesh,
@@ -3535,29 +3348,37 @@ impl App {
         egui::CollapsingHeader::new("Экспорт").default_open(self.smoke).show(ui, |ui| {
             self.spf_export_controls(ui);
             ui.add_enabled_ui(self.contours.iter().any(|c|matches!(c.kind,Kind::Slab|Kind::Support|Kind::Beam|Kind::Column)), |ui| {
-                ui.menu_button("Экспорт в Plaxis 3D", |ui| {
-                    if ui.button("Команды *.TXT").on_hover_text("Вставить в Commands Plaxis. Плиты с отверстиями разбиваются на односвязные поверхности.").clicked() {
-                        ui.close_menu(); self.export_plaxis_txt();
-                    }
-                    if ui.button("Python-скрипт *.PY").on_hover_text("Запустить через PLAXIS Remote Scripting. Отверстия создаются пересечением поверхностей; результат проверяется перед удалением внутренних частей.").clicked() {
-                        ui.close_menu(); self.export_plaxis_python();
-                    }
-                }).response.on_hover_text("Геометрия, жёсткости и нагрузки выбранного загружения или сочетания. Единицы Plaxis: м, кН.");
+                if ui.button("Экспорт в PLAXIS 3D · проект").on_hover_text("Записывает P3D и папку P3DAT в ZIP. Выгружает исходную геометрию, материалы и выбранные нагрузки без КЭ-сетки.").clicked() {
+                    self.export_plaxis_project();
+                }
+                if ui.button("Экспорт в Plaxis 3D · Python").on_hover_text("Геометрия, жёсткости и нагрузки выбранного загружения или сочетания через PLAXIS Remote Scripting. Единицы: м, кН. Отверстия проверяются перед удалением внутренних частей. Обновление интерфейса PLAXIS не отключается.").clicked() {
+                    self.export_plaxis_python();
+                }
             });
+            if self.fe_mesh.is_some() {
+                let enabled = self.mesh_job.is_none()
+                    && self.analysis_job.is_none()
+                    && self.alternative_job.is_none()
+                    && self.lira_export_job.is_none();
+                ui.horizontal_wrapped(|ui| {
+                    for (binary, label, hint) in [
+                        (false, "Экспорт ЛИРА *.TXT", "Текстовая расчётная схема с комментариями жёсткостей в ALD. Единицы: м, тс; сечения: см."),
+                        (true, "Экспорт ЛИРА *.LIR", "Бинарная расчётная схема для ЛИРА 2021. Выгружаются узлы, КЭ, жёсткости, АЖТ, закрепления и загружения."),
+                    ] {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text(hint).clicked() {
+                            self.export_lira(ui.ctx(), binary);
+                        }
+                    }
+                });
+            }
         });
+        self.lira_export_progress(ui);
     }
     fn mesh_controls(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         egui::CollapsingHeader::new("Триангуляция")
             .default_open(true)
             .show(ui, |ui| self.triangulation_controls(ui));
-        ui.horizontal_wrapped(|ui| {
-        if self.fe_mesh.is_some() && ui.add_enabled(self.mesh_job.is_none()&&self.analysis_job.is_none()&&self.alternative_job.is_none()&&self.lira_export_job.is_none(),egui::Button::new("Экспорт ЛИРА *.TXT"))
-            .on_hover_text("Узлы, КЭ42/44, стержни10, жёсткости, закрепления, АЖТ и загружения. Распределённые нагрузки — по площади КЭ, собственный вес балок — по длине, линейные — узловыми вертикальными силами. Единицы: м, тс; сечения см. РСН и результаты не экспортируются.").clicked() {
-            self.export_lira_txt(ui.ctx());
-        }
-        });
-        self.lira_export_progress(ui);
     }
     fn triangulation_controls(&mut self, ui: &mut egui::Ui) {
         let enabled = self.arc_placement.is_none()
@@ -3584,6 +3405,12 @@ impl App {
             ui.add_enabled_ui(self.mesh_job.is_none() && !self.input_locked, |ui| {
                 egui::ComboBox::from_id_salt("mesh_backend").selected_text(self.mesh_options.backend.label()).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.mesh_options.backend, super::meshing::Backend::Spade, "Spade");
+                    ui.selectable_value(&mut self.mesh_options.backend, super::meshing::Backend::SpadeRegular, super::meshing::Backend::SpadeRegular.label())
+                        .on_hover_text("Регулярные узлы в пролёте плиты, обязательные рёбра и приоритет прямоугольных КЭ. Экспериментальный режим.");
+                    ui.selectable_value(&mut self.mesh_options.backend, super::meshing::Backend::SpadeFront, super::meshing::Backend::SpadeFront.label())
+                        .on_hover_text("Регулярные ряды растут от стен, колонн и свободных кромок. На стыках и у проёмов строятся переходные КЭ. Экспериментальный режим.");
+                    ui.selectable_value(&mut self.mesh_options.backend, super::meshing::Backend::SpadeSupports, super::meshing::Backend::SpadeSupports.label())
+                        .on_hover_text("Регулярные ряды растут от пересечений плиты со стенами и колоннами. Остальные участки заполняются переходными КЭ.");
                     ui.add_enabled_ui(super::mesh_backend::available(), |ui| {
                         ui.selectable_value(&mut self.mesh_options.backend, super::meshing::Backend::Gmsh, "Gmsh")
                             .on_hover_text("Нативный Gmsh. Использует общие узлы и линии пересечений. В web недоступен.");
@@ -3616,11 +3443,23 @@ impl App {
                     if ui.button("Обзор…").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Gmsh",&["exe"]).pick_file(){self.gmsh_exe=path.to_string_lossy().into();super::mesh_backend::save_path(&self.gmsh_exe);}}
                 });
             }
-            ui.add_enabled(self.mesh_job.is_none(), egui::Checkbox::new(&mut self.mesh_options.merge, "Объединять в четырёхугольники"))
-                .on_hover_text("Четырёхузловые КЭ. Формулировка MITC4 или DKQ определяется в настройках расчёта.");
-            ui.add_enabled(self.mesh_options.merge && self.mesh_job.is_none(), egui::Checkbox::new(&mut self.mesh_options.optimise, "Оптимизировать четырёхугольники"))
+            ui.add_enabled(self.building.enabled && self.mesh_job.is_none(), egui::Checkbox::new(&mut self.mesh_options.align_joints, "Согласовать стыки"))
+                .on_hover_text(format!("Перед построением сетки согласует прямолинейные балки и периферию АЖТ колонн с границами и пересечениями на той же отметке. Допуск {} мм. Проектная геометрия сохраняется.", boundary_alignment::MESH_TOLERANCE_MM));
+            let experimental = self.mesh_options.backend.experimental_quads();
+            let mut merge = self.mesh_options.merge_quads();
+            if ui.add_enabled(!experimental && self.mesh_job.is_none(), egui::Checkbox::new(&mut merge, "Объединять в четырёхугольники"))
+                .on_hover_text("Четырёхузловые КЭ. Формулировка MITC4 или DKQ определяется в настройках расчёта.").changed() {
+                self.mesh_options.merge = merge;
+            }
+            ui.add_enabled(merge && self.mesh_job.is_none(), egui::Checkbox::new(&mut self.mesh_options.optimise, "Оптимизировать четырёхугольники"))
                 .on_hover_text("Улучшать форму перемещением внутренних узлов; узлы объектов остаются неподвижными.");
-            if !self.mesh_options.merge { self.mesh_options.optimise = false; }
+            let spade = self.mesh_options.backend != super::meshing::Backend::Gmsh;
+            let can_improve = spade && merge && self.mesh_job.is_none();
+            ui.add_enabled(can_improve && self.mesh_options.optimise, egui::Checkbox::new(&mut self.mesh_options.adaptive_smoothing, "Подбор шага сглаживания"))
+                .on_hover_text("Если первый сдвиг внутреннего узла ухудшает соседние КЭ, проверить меньшие шаги.");
+            ui.add_enabled(can_improve, egui::Checkbox::new(&mut self.mesh_options.flip_free_diagonals, "Переворот свободных диагоналей"))
+                .on_hover_text("Проверить другую диагональ между оставшимися треугольниками для улучшения формы КЭ или образования нового четырёхугольника.");
+            if !merge { self.mesh_options.optimise = false; }
             if previous != self.mesh_options { self.clear_mesh(); }
         });
         if let Some(feedback) = &self.mesh_feedback {
@@ -3838,13 +3677,35 @@ impl App {
         self.status = "Отдельная область триангуляции удалена.".into();
     }
     fn rebuild_index(&mut self) {
+        // A layer's visibility can inspect the whole CAD bounding box when a
+        // view is active. Resolve it once per layer, never once per CAD vertex.
+        let visibility = self.drawing.as_ref().map(|d| {
+            d.layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .chain(d.node_layers.iter().map(String::as_str))
+                .chain(d.paths.iter().map(|p| p.layer.as_str()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|name| {
+                    (
+                        name,
+                        self.floor_layer_visible(name)
+                            && self.layers.get(name).is_none_or(|l| l.visible),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        });
         self.index = if self.show_dxf {
             self.drawing
                 .as_ref()
                 .map(|d| {
                     Index::visible(d, |name| {
-                        self.floor_layer_visible(name)
-                            && self.layers.get(name).is_none_or(|l| l.visible)
+                        visibility
+                            .as_ref()
+                            .and_then(|v| v.get(name))
+                            .copied()
+                            .unwrap_or(true)
                     })
                 })
                 .unwrap_or_default()
@@ -3862,7 +3723,9 @@ impl App {
                     LayerStyle {
                         visible: l.visible,
                         color: None,
-                        original: l.color.rgb(),
+                        original: l
+                            .color
+                            .rgb_for_background(self.drawing_visibility.canvas_background),
                         width: 1.,
                     },
                 )
@@ -3883,9 +3746,15 @@ impl App {
             Some(Ok(r)) => {
                 self.load = None;
                 match r {
-                    Ok(Some(d)) => self.append_dxf(d),
+                    Ok(Some(CadImport::Dxf(d))) => self.append_dxf(d),
+                    Ok(Some(CadImport::Dwg(d))) => self.accept_dwg(d),
+                    Ok(Some(CadImport::Replacement(id, drawing))) => {
+                        if let Err(e) = self.replace_cad_underlay(id, drawing) {
+                            self.status = format!("Обновление подложки: {e}");
+                        }
+                    }
                     Ok(None) => self.status = "Выбор файла отменён".into(),
-                    Err(e) => self.status = format!("DXF: {e}"),
+                    Err(e) => self.status = format!("Импорт: {e}"),
                 }
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
@@ -3896,22 +3765,113 @@ impl App {
         }
     }
     fn open(&mut self, ctx: &egui::Context) {
+        self.open_cad(ctx, false);
+    }
+    fn open_dwg(&mut self, ctx: &egui::Context) {
+        self.open_cad(ctx, true);
+    }
+    pub(super) fn accept_dwg(&mut self, imported: super::dwg_import::Imported) {
+        self.append_dxf(imported.drawing);
+        self.status = imported.summary;
+    }
+    fn open_cad(&mut self, ctx: &egui::Context, dwg: bool) {
+        self.pick_cad(ctx, Some(dwg), None);
+    }
+    fn reload_cad_underlay(&mut self, ctx: &egui::Context, id: u64) {
+        self.pick_cad(ctx, None, Some(id));
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn cad_import_from_browser(
+        bytes: &[u8],
+        name: &str,
+        replacement: Option<u64>,
+    ) -> Result<CadImport, String> {
+        let extension = std::path::Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if extension.eq_ignore_ascii_case("dwg") {
+            let imported = super::dwg_import::from_bytes(bytes, name)?;
+            Ok(match replacement {
+                Some(id) => CadImport::Replacement(id, imported.drawing),
+                None => CadImport::Dwg(imported),
+            })
+        } else if extension.eq_ignore_ascii_case("dxf") {
+            let drawing = import::from_bytes(bytes, name)?;
+            Ok(match replacement {
+                Some(id) => CadImport::Replacement(id, drawing),
+                None => CadImport::Dxf(drawing),
+            })
+        } else {
+            Err("Выберите файл DXF или DWG".into())
+        }
+    }
+
+    fn pick_cad(&mut self, ctx: &egui::Context, kind: Option<bool>, replacement: Option<u64>) {
         if self.load.is_some() || self.pdf_busy() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.load = Some(rx);
-        self.status = "Выбор DXF…".into();
+        self.status = match kind {
+            Some(true) => "Выбор DWG…",
+            Some(false) => "Выбор DXF…",
+            None => "Обновление подложки DXF/DWG…",
+        }
+        .into();
         let ctx = ctx.clone();
+        let (label, extensions): (_, &[_]) = match kind {
+            Some(true) => ("DWG", &["dwg"]),
+            Some(false) => ("DXF", &["dxf"]),
+            None => ("DXF / DWG", &["dxf", "dwg"]),
+        };
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            // The generic browser file queue carries a filename only. Use
+            // this dialog's result so the replacement ID stays with its file.
+            let file = ::rfd::AsyncFileDialog::new()
+                .add_filter(label, extensions)
+                .pick_file()
+                .await;
+            let result = match file {
+                Some(file) => {
+                    let name = file.file_name();
+                    let bytes = file.read().await;
+                    Self::cad_import_from_browser(&bytes, &name, replacement).map(Some)
+                }
+                None => Ok(None),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         crate::plan_trace::platform::spawn(move || {
             let result = (|| {
                 let Some(path) = rfd::FileDialog::new()
-                    .add_filter("DXF", &["dxf"])
+                    .add_filter(label, extensions)
                     .pick_file()
                 else {
                     return Ok(None);
                 };
-                import::read(&path).map(Some)
+                if let Some(id) = replacement {
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    let drawing = if ext.eq_ignore_ascii_case("dwg") {
+                        super::dwg_import::read(&path)?.drawing
+                    } else if ext.eq_ignore_ascii_case("dxf") {
+                        import::read(&path)?
+                    } else {
+                        return Err("Выберите файл DXF или DWG".into());
+                    };
+                    Ok(Some(CadImport::Replacement(id, drawing)))
+                } else if kind == Some(true) {
+                    super::dwg_import::read(&path).map(|d| Some(CadImport::Dwg(d)))
+                } else {
+                    import::read(&path).map(|d| Some(CadImport::Dxf(d)))
+                }
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -3944,7 +3904,17 @@ impl App {
         for p in &mut d.nodes {
             scale(p);
         }
+        for h in &mut d.hatch_lines {
+            for p in &mut h.points {
+                scale(p);
+            }
+        }
         for l in &mut d.labels {
+            if let Some(axes) = &mut l.axes {
+                for p in axes {
+                    scale(p);
+                }
+            }
             scale(&mut l.point);
             l.height *= factor;
         }
@@ -4017,6 +3987,21 @@ impl App {
             })
     }
     fn begin(&mut self, kind: Kind) {
+        self.begin_with_moment(kind, false);
+    }
+    fn begin_with_moment(&mut self, kind: Kind, moment: bool) {
+        if self.editing_views.active.is_some() {
+            self.status="Для создания элементов закройте вид. Виды используются для редактирования существующих элементов".into();
+            return;
+        }
+        self.axis_grid.active = false;
+        self.axis_grid.open = false;
+        self.axis_grid.placing = false;
+        self.cad_edit.operation = None;
+        self.cancel_command();
+        if self.command_move_base().is_some() {
+            self.scaling_op = None;
+        }
         if kind == Kind::Axis {
             self.drawing_visibility.axes = true;
         }
@@ -4048,9 +4033,21 @@ impl App {
             None
         };
         if matches!(kind, Kind::Hole | Kind::MeshRegion | Kind::LoadHole) && parent.is_none() {
-            self.status = "Сначала выберите плиту для вложенного объекта".into();
+            self.status = if kind == Kind::LoadHole {
+                "Сначала выберите площадную нагрузку для отверстия"
+            } else {
+                "Сначала выберите плиту для вложенного объекта"
+            }
+            .into();
             return;
         }
+        if kind.is_load()
+            && kind != Kind::LoadLine
+            && self.new_load_direction == super::loads::Direction::NormalXoy
+        {
+            self.new_load_direction = super::loads::Direction::Z;
+        }
+        self.new_load_moment = moment;
         self.mode = Some(kind);
         self.draft_load_case = if kind == Kind::LoadHole {
             self.contours
@@ -4074,6 +4071,7 @@ impl App {
             Kind::Column => "Укажите центр сечения колонны.",
             Kind::RigidLink => "Укажите две точки в плане. Низ и верх АЖТ задаются в свойствах.",
             Kind::WallOpening => "Укажите две точки ширины на одном прямом участке стены. Высота задаётся в свойствах.",
+            Kind::LoadPoint if moment => "Укажите точку сосредоточенного момента.",
             Kind::LoadPoint => "Укажите точку сосредоточенной нагрузки.",
             Kind::LoadLine
             | Kind::Support
@@ -4085,6 +4083,7 @@ impl App {
             _ => "Укажите вершины. Первая точка или Enter — замкнуть.",
         }
         .into();
+        self.note_sketch_command(kind, moment);
     }
     fn finish(&mut self) {
         let Some(kind) = self.mode else {
@@ -4096,6 +4095,7 @@ impl App {
         let points = match self.completed_sketch() {
             Ok(p) => p,
             Err(e) => {
+                self.command_log(&e);
                 self.status = e;
                 return;
             }
@@ -4224,6 +4224,7 @@ impl App {
                     }
                 }
                 self.contours.push(c);
+                self.assign_sketch_section(kind, id);
                 if kind == Kind::WallOpening {
                     self.fe_selection.items.clear();
                     self.properties.open = true;
@@ -4249,11 +4250,22 @@ impl App {
                     "Объект сохранён. Вершины можно перетаскивать."
                 }
                 .into();
+                self.command_log(self.status.clone());
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.command_log(&e);
+                self.status = e;
+            }
         }
     }
     fn cancel(&mut self) {
+        self.cancel_command();
+        self.editing_views.pick_origin = None;
+        self.editing_views.copy_delta = None;
+        self.axis_grid.active = false;
+        self.axis_grid.open = false;
+        self.axis_grid.placing = false;
+        self.cad_edit.operation = None;
         self.wall_opening.segment = None;
         self.grid_pick_origin = false;
         self.section_pick_origin = None;
@@ -4301,6 +4313,12 @@ impl App {
         let mut underlays = self.underlay_selection.clone();
         underlays.extend(self.selected_underlay);
         if ids.is_empty() && dimensions.is_empty() && underlays.is_empty() {
+            return;
+        }
+        if ids.iter().any(|id| self.generator_readonly(*id)) {
+            self.status =
+                "Созданные генератором элементы удаляются через отключение или удаление узла."
+                    .into();
             return;
         }
         if ids.iter().any(|id| !self.contour_removable(*id)) {
@@ -4355,6 +4373,11 @@ impl App {
     }
 
     fn undo(&mut self) {
+        if self.property_copy.is_some() {
+            self.cancel_command();
+            return;
+        }
+        self.cad_edit.operation = None;
         if self.measurements.active {
             self.measurements.spatial_draft.pop();
             if self.measurements.second.take().is_none() {
@@ -4556,6 +4579,18 @@ impl App {
             .contours
             .iter()
             .filter(|c| self.contour_visible(c))
+            .flat_map(|c| axes::display_segment(c).into_iter().flatten())
+        {
+            let q = b.get_or_insert([p[0], p[1], p[0], p[1]]);
+            q[0] = q[0].min(p[0]);
+            q[1] = q[1].min(p[1]);
+            q[2] = q[2].max(p[0]);
+            q[3] = q[3].max(p[1]);
+        }
+        for p in self
+            .contours
+            .iter()
+            .filter(|c| self.contour_visible(c))
             .flat_map(|c| &c.points)
             .chain(&self.draft)
             .chain(&self.curve_controls)
@@ -4752,6 +4787,9 @@ impl App {
         if geometry.is_some_and(|s| s.kind == snap::Kind::Node) {
             return geometry;
         }
+        if self.measurements.active && geometry.is_some() {
+            return geometry;
+        }
         modes
             .grid_nodes
             .then(|| self.construction_grid.snap(p, self.camera.zoom))
@@ -4762,20 +4800,33 @@ impl App {
             })
             .or(geometry)
     }
-    fn creation_ribbon(&mut self, ctx: &egui::Context) {
+    fn ribbon(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("fem_ribbon").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let _ = ui.selectable_label(true, "Создание");
-                if ui
-                    .button("Генератор")
-                    .on_hover_text("Визуальный граф создания модели · прототип")
-                    .clicked()
-                {
-                    self.cancel();
-                    self.generator.open = true;
+                for (tab, label) in [
+                    (RibbonTab::Create, "Создание"),
+                    (RibbonTab::Edit, "Редактирование"),
+                    (RibbonTab::Loads, "Нагрузки"),
+                    (RibbonTab::Analysis, "Анализ"),
+                ] {
+                    if ui.selectable_label(self.ribbon_tab == tab, label).clicked()
+                        && self.ribbon_tab != tab
+                    {
+                        if self.mode.is_some() {
+                            self.cancel();
+                        }
+                        self.cad_edit.operation = None;
+                        self.ribbon_tab = tab;
+                    }
                 }
             });
             ui.separator();
+            match self.ribbon_tab {
+                RibbonTab::Create => {}
+                RibbonTab::Edit => return self.cad_edit_controls(ui),
+                RibbonTab::Loads => return self.load_ribbon(ui),
+                RibbonTab::Analysis => return self.schema_analysis_ribbon(ui),
+            }
             ui.horizontal_wrapped(|ui| {
                 for kind in Kind::ALL {
                     let needs_parent = (kind == Kind::Hole && self.selected_slab().is_none())
@@ -4788,6 +4839,8 @@ impl App {
                         self.foundation_button(ui, enabled)
                     } else if kind == Kind::Axis {
                         self.axis_button(ui, enabled)
+                    } else if kind == Kind::Space {
+                        self.space_button(ui, enabled)
                     } else {
                         let icon = Self::contour_icon(ui, kind).selected(self.mode == Some(kind));
                         ui.add_enabled(enabled, icon)
@@ -4941,7 +4994,9 @@ impl App {
             "trace_controls"
         });
         let panel = if self.left_open {
-            let sidebar_space = ctx.available_rect().width() - reserved_canvas_width(ctx);
+            let sidebar_space = ctx.available_rect().width()
+                - reserved_canvas_width(ctx)
+                - self.inspector_dock.column_reserve;
             let max_width = match (compact, self.right_open) {
                 (true, true) => sidebar_space / 2.,
                 (false, true) => sidebar_space - 340.,
@@ -4954,30 +5009,47 @@ impl App {
         } else {
             panel.exact_width(36.).resizable(false)
         };
-        panel.show(ctx,|ui|{
+        let rect = panel.show(ctx,|ui|{
   if ui.button(if self.left_open { "<" } else { ">" }).on_hover_text(if self.left_open { "Свернуть левую панель" } else { "Раскрыть левую панель" }).clicked() { self.left_open = !self.left_open; }
   if !self.left_open { return; }
+  self.below_inspectors(ui, inspector_dock::Side::Left);
   ui.separator();
   egui::ScrollArea::new([compact, true]).show(ui,|ui|{
    self.project_controls(ui);
    egui::CollapsingHeader::new("Импорт").default_open(self.smoke).show(ui, |ui| {
        ui.horizontal_wrapped(|ui| {
            if ui.add_enabled(self.load.is_none() && !self.pdf_busy(), egui::Button::new("Импорт *.DXF")).clicked() { self.open(ctx); }
+           if ui.add_enabled(self.load.is_none() && !self.pdf_busy(), egui::Button::new("Импорт *.DWG")).on_hover_text("Собственный DWG-reader: подмножество R2000/R2007–2018, до 32 МиБ. LINE, ARC, CIRCLE, полилинии и INSERT; проекция XY, диагностика пропусков. R2004 пока не поддержан.").clicked() { self.open_dwg(ctx); }
            self.underlay_controls(ui);
            self.lir_import_button(ui);
            self.spf_import_button(ui);
+           self.project_merge_button(ui);
        });
        if self.load.is_some() { ui.spinner(); }
    });
    self.export_controls(ui);
+   self.external_editor_controls(ui);
    self.spf_source_controls(ui);
-   if let Some(d)=&self.drawing{ui.add(egui::Label::new(&d.name).wrap());if !d.skipped.is_empty(){egui::CollapsingHeader::new("Диагностика импорта").show(ui,|ui|{for(k,v)in &d.skipped{ui.add(egui::Label::new(format!("{k}: {v}")).wrap());}});}}
-   if self.underlays.is_empty(){ if let Some(d)=&self.drawing{let old=d.unit_mm;let mut unit=old;egui::ComboBox::from_label("Единицы DXF").selected_text(match old{1.=>"мм".into(),10.=>"см".into(),1000.=>"м".into(),25.4=>"дюймы".into(),304.8=>"футы".into(),_=>format!("{old} мм/ед.")}).show_ui(ui,|ui|{for(label,value)in[("мм",1.),("см",10.),("м",1000.),("дюймы",25.4),("футы",304.8)]{ui.selectable_value(&mut unit,value,label);}});if unit!=old{self.set_units(unit);}} }
+   if self.underlays.is_empty() {
+       if let Some(d)=&self.drawing {if !d.name.is_empty(){ui.add(egui::Label::new(&d.name).wrap());}}
+   }
+   if self.underlays.iter().any(|u|matches!(&u.data,super::underlay::Data::Dxf(d) if !d.skipped.is_empty())) {
+       egui::CollapsingHeader::new("Диагностика импорта").show(ui,|ui|{
+           for u in &self.underlays {if let super::underlay::Data::Dxf(d)=&u.data {if !d.skipped.is_empty(){
+               egui::CollapsingHeader::new(&u.name).id_salt(("import_diagnostics",u.id)).show(ui,|ui|{for(k,v)in &d.skipped{ui.add(egui::Label::new(format!("{k}: {v}")).wrap());}});
+           }}}
+       });
+   }
+   if self.underlays.is_empty(){ if let Some(d)=&self.drawing{let old=d.unit_mm;let mut unit=old;egui::ComboBox::from_label("Единицы DXF / DWG").selected_text(match old{1.=>"мм".into(),10.=>"см".into(),1000.=>"м".into(),25.4=>"дюймы".into(),304.8=>"футы".into(),_=>format!("{old} мм/ед.")}).show_ui(ui,|ui|{for(label,value)in[("мм",1.),("см",10.),("м",1000.),("дюймы",25.4),("футы",304.8)]{ui.selectable_value(&mut unit,value,label);}});if unit!=old{self.set_units(unit);}} }
    ui.separator();
-   self.floor_controls(ui);self.contour_list_controls(ui);self.schema_analysis_controls(ui);
+   self.floor_controls(ui);self.contour_list_controls(ui);
    self.stiffness_controls(ui);self.mesh_controls(ui);self.analysis_controls(ui);self.results_controls(ui);ui.separator();self.status_message(ui);ui.separator();ui.small("ЛКМ — выбор / вершина. Маркеры выделенного объекта — перетаскивание. ПКМ у вершины/ребра — добавить или удалить. Enter — замкнуть, Esc — отменить, Ctrl+Z — отмена. Колесо — масштаб, средняя кнопка — панорама. Вращение ПКМ доступно только в 3D.");self.calculation_settings(ui);self.technical_information(ui);
   });
- });
+ }).response.rect;
+        if self.left_open {
+            self.inspector_dock
+                .sidebar(inspector_dock::Side::Left, rect);
+        }
     }
     fn canvas(&mut self, ui: &mut egui::Ui) {
         // Rigid zones may be the only visible part of a column. Prepare their
@@ -4997,6 +5069,7 @@ impl App {
         self.prune_selection();
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        self.note_command_canvas(response.id);
         if self.snap_settings.polar
             && (self.mode.is_some() || self.selected.is_some() || self.drag.is_some())
         {
@@ -5106,6 +5179,10 @@ impl App {
                 && ui.rect_contains_pointer(rect)
                 && !self.toolbar_rect.is_some_and(|r| r.contains(*p))
         });
+        let cad_pointer = hovered;
+        let copy_properties = self.property_copy.is_some();
+        let cad_active = self.cad_edit.operation.is_some() || copy_properties;
+        let hovered = hovered.filter(|_| !cad_active);
         let picking_grid_origin = self.grid_pick_origin;
         let grid_pointer = hovered.filter(|_| picking_grid_origin);
         let grid_snap = grid_pointer.and_then(|p| self.snap(camera.world(p, rect), None));
@@ -5138,17 +5215,20 @@ impl App {
             && hovered.is_some_and(|p| self.measurement_hit(&painter, p, rect).is_some());
         let underlay_busy = dimension_busy
             || if (!over_dimension && !over_selected_vertex) || self.underlay_drag.is_some() {
-                self.handle_underlay_drag(ui, &response, rect, hovered)
+                self.handle_underlay_drag(ui, &response, rect, hovered, None)
             } else {
                 false
             };
         self.update_contour_hover(
-            if over_dimension || underlay_busy {
+            if copy_properties {
+                cad_pointer
+            } else if over_dimension || underlay_busy {
                 None
             } else {
                 hovered
             },
             rect,
+            ui.input(|i| i.modifiers.ctrl),
         );
         let copying = self.clipboard_op.is_some() || self.scaling_op.is_some();
         let measuring = self.measurements.active;
@@ -5253,6 +5333,7 @@ impl App {
             let raw = camera.world(p, rect);
             let found = self
                 .locked_vertex_direction(ui, raw)
+                .or_else(|| self.right_angle_snap(raw, p, &screen))
                 .or_else(|| self.snap(raw, Some(drag.id)))
                 .or_else(|| self.polar_snap(raw));
             self.draw_polar_guides(
@@ -5351,10 +5432,15 @@ impl App {
                     }
                     let ink = self.layers.get(layer).map_or_else(
                         || {
-                            let c = color.rgb();
+                            let c =
+                                color.rgb_for_background(self.drawing_visibility.canvas_background);
                             Color32::from_rgb(c[0], c[1], c[2])
                         },
-                        |l| l.ink(color.rgb()),
+                        |l| {
+                            l.ink(
+                                color.rgb_for_background(self.drawing_visibility.canvas_background),
+                            )
+                        },
                     );
                     let ink = self.underlay_ink(layer, ink);
                     for &t in triangles {
@@ -5433,7 +5519,9 @@ impl App {
                     if !self.floor_layer_visible(&path.layer) || style.is_some_and(|s| !s.visible) {
                         continue;
                     }
-                    let c = path.color.rgb();
+                    let c = path
+                        .color
+                        .rgb_for_background(self.drawing_visibility.canvas_background);
                     let ink = style.map_or(Color32::from_rgb(c[0], c[1], c[2]), |s| s.ink(c));
                     let ink = self.underlay_ink(&path.layer, ink);
                     draw_path(
@@ -5445,6 +5533,25 @@ impl App {
                         Stroke::new(style.map_or(1., |s| s.width), ink),
                     );
                 }
+                for line in &d.hatch_lines {
+                    let style = self.layers.get(&line.layer);
+                    if !self.floor_layer_visible(&line.layer) || style.is_some_and(|s| !s.visible) {
+                        continue;
+                    }
+                    let rgb = line
+                        .color
+                        .rgb_for_background(self.drawing_visibility.canvas_background);
+                    let ink =
+                        style.map_or(Color32::from_rgb(rgb[0], rgb[1], rgb[2]), |s| s.ink(rgb));
+                    let points = line.points.map(&screen);
+                    let width = style.map_or(1., |s| s.width);
+                    let ink = self.underlay_ink(&line.layer, ink);
+                    if points[0].distance(points[1]) < 1e-5 {
+                        painter.circle_filled(points[0], width.max(1.) * 0.5, ink);
+                    } else {
+                        painter.line_segment(points, Stroke::new(width, ink));
+                    }
+                }
                 if self.show_text {
                     for label in &d.labels {
                         let style = self.layers.get(&label.layer);
@@ -5453,9 +5560,9 @@ impl App {
                         {
                             continue;
                         }
-                        let size = (label.height * camera.zoom) as f32;
-                        let size = size.clamp(7., 120.);
-                        let rgb = label.color.rgb();
+                        let rgb = label
+                            .color
+                            .rgb_for_background(self.drawing_visibility.canvas_background);
                         let mut ink =
                             style.map_or(Color32::from_rgb(rgb[0], rgb[1], rgb[2]), |s| s.ink(rgb));
                         if self.contrast_text
@@ -5465,30 +5572,7 @@ impl App {
                             ink = Color32::from_gray(225);
                         }
                         ink = self.underlay_ink(&label.layer, ink);
-                        let galley = painter.layout_no_wrap(
-                            label.text.clone(),
-                            egui::FontId::proportional(size),
-                            ink,
-                        );
-                        let offset = egui::vec2(
-                            galley.size().x * label.anchor[0],
-                            galley.size().y * label.anchor[1],
-                        );
-                        let angle = -(label.angle + camera.angle) as f32;
-                        let rotated = egui::vec2(
-                            angle.cos() * offset.x - angle.sin() * offset.y,
-                            angle.sin() * offset.x + angle.cos() * offset.y,
-                        );
-                        let position = screen(label.point) - rotated;
-                        if Rect::from_min_size(position, galley.size() * label.width_factor as f32)
-                            .expand(galley.size().length())
-                            .intersects(rect)
-                        {
-                            painter.add(
-                                egui::epaint::TextShape::new(position, galley, ink)
-                                    .with_angle(angle),
-                            );
-                        }
+                        super::cad_text::paint(&painter, rect, label, ink, &screen);
                     }
                 }
             }
@@ -5780,6 +5864,8 @@ impl App {
         }
         self.paint_result_annotations(&painter, rect, if measuring { None } else { hovered });
         self.paint_mesh_numbers_2d(&painter, rect, camera);
+        local_axes::paint_plan(self, &painter, rect, camera);
+        hinge_markers::paint_plan(self, &painter, rect, camera);
         if let Some((index, range)) = self.length_mosaic(&painter, rect, None, None, |p| {
             (camera.screen([p[0], p[1]], rect), 0.)
         }) {
@@ -5851,7 +5937,9 @@ impl App {
         if let Some(s) = marker {
             let p = screen(s.point);
             let color = Color32::from_rgb(70, 235, 225);
-            if s.kind == snap::Kind::Node {
+            if s.kind == snap::Kind::RightAngle {
+                construction_snap::right_angle::marker(&painter, p);
+            } else if s.kind == snap::Kind::Node {
                 painter.circle_stroke(p, 5., Stroke::new(1.7_f32, color));
             } else {
                 painter.rect_stroke(
@@ -5864,7 +5952,14 @@ impl App {
         }
         if let Some(kind) = self.mode {
             self.draw_dynamic_length(&painter, rect, target);
-            let p = if kind == Kind::Triangulation && self.triangulation_grid.active {
+            let p = if kind == Kind::Axis && self.axis_grid.active {
+                if let Some(origin) = target {
+                    self.paint_axis_grid_preview(&painter, rect, origin, &|p| {
+                        (camera.screen(p, rect), 0.)
+                    });
+                }
+                vec![]
+            } else if kind == Kind::Triangulation && self.triangulation_grid.active {
                 target
                     .and_then(|origin| self.triangulation_grid.points(origin).ok())
                     .unwrap_or_default()
@@ -5890,6 +5985,22 @@ impl App {
             });
         }
         self.paint_intersections(&painter, rect, camera);
+        if copy_properties {
+            self.property_pick_canvas(&response, self.hover_pick.current());
+            return;
+        }
+        if cad_active {
+            self.cad_canvas(
+                ui,
+                &response,
+                rect,
+                cad_pointer,
+                &|p| (camera.screen([p[0], p[1]], rect), 0.),
+                &|p, _| Some(camera.world(p, rect)),
+                None,
+            );
+            return;
+        }
         if picking_grid_origin {
             self.paint_fe_selection_2d(&painter, camera, rect);
             return;
@@ -6114,6 +6225,14 @@ impl App {
 }
 pub(crate) const ICON_BUTTON_SIZE: f32 = 34.;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RibbonTab {
+    Create,
+    Edit,
+    Loads,
+    Analysis,
+}
+
 fn result_values_icon(ui: &mut egui::Ui, selected: bool) -> egui::Response {
     let (r, response) =
         ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
@@ -6248,8 +6367,16 @@ fn load_visibility_icon(ui: &mut egui::Ui, selected: bool, values: bool) -> egui
     response
 }
 fn tool_icon(ui: &mut egui::Ui, tool: Tool, selected: bool) -> bool {
+    let caption = (tool == Tool::Spline).then(|| {
+        ui.painter().layout_no_wrap(
+            tool.name().into(),
+            egui::FontId::proportional(13.),
+            ui.visuals().text_color(),
+        )
+    });
+    let width = ICON_BUTTON_SIZE + caption.as_ref().map_or(0., |text| text.size().x + 8.);
     let (r, response) =
-        ui.allocate_exact_size(egui::Vec2::splat(ICON_BUTTON_SIZE), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width, ICON_BUTTON_SIZE), egui::Sense::click());
     let fill = if selected {
         ui.visuals().selection.bg_fill
     } else if response.hovered() {
@@ -6324,13 +6451,25 @@ fn tool_icon(ui: &mut egui::Ui, tool: Tool, selected: bool) -> bool {
             ui.visuals().selection.stroke.color,
         );
     }
+    if let Some(caption) = caption {
+        let at = egui::pos2(
+            r.left() + ICON_BUTTON_SIZE,
+            r.center().y - caption.size().y * 0.5,
+        );
+        let color = if selected {
+            ui.visuals().selection.stroke.color
+        } else {
+            ui.visuals().text_color()
+        };
+        painter.galley(at, caption, color);
+    }
     response
         .on_hover_text(format!("{}\n{}", tool.name(), tool.hint()))
         .clicked()
 }
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if !self.soil_view.open {
+        if !self.soil_view.open && !mobile_view::compact(ctx) {
             self.rectangle_raw_input(ctx, input);
             self.contour_hover_raw_input(ctx, input);
         }
@@ -6371,6 +6510,9 @@ impl eframe::App for App {
         self.sync_building_objects();
         self.apply_appearance(ctx);
         self.sync_stiffness_sources();
+        if let Err(error) = self.sync_space_loads() {
+            self.status = format!("Нагрузки пространств: {error}");
+        }
         #[cfg(target_arch = "wasm32")]
         self.poll_revit_bridge(ctx);
         self.project_close_guard(ctx);
@@ -6382,6 +6524,8 @@ impl eframe::App for App {
         self.poll_load();
         self.poll_pdf();
         self.poll_mesh();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.orbit_smoke_pose(ctx);
         self.poll_intersections(ctx);
         if !self.poll_solver_cancellation() {
             self.poll_analysis();
@@ -6411,33 +6555,41 @@ impl eframe::App for App {
             self.set_contour_lock(false);
             self.begin(Kind::Slab);
         }
+        let mobile_compact = self.prepare_mobile_view(ctx);
         if !self.soil_view.open {
             let choosing_pdf = self.pdf_choice.is_some();
             self.pdf_page_dialog(ctx);
             self.lir_import_window(ctx);
             self.spf_import_window(ctx);
+            self.project_merge_window(ctx);
             self.dxf_contours_dialog(ctx);
+            self.external_editor_window(ctx);
             self.measurement_window(ctx);
             self.scaling_dialog(ctx);
+            self.editing_view_properties(ctx);
             self.load_value_dialog(ctx);
             self.foundation_value_dialog(ctx);
             self.wall_restraint_dialog(ctx);
             self.automatic_restraint_dialog(ctx);
-            if !choosing_pdf && self.scaling_op.is_none() {
+            if !mobile_compact
+                && !choosing_pdf
+                && !self.generator.open
+                && self.scaling_op.is_none()
+                && self.cad_edit.operation.is_none()
+                && self.property_copy.is_none()
+            {
                 self.clipboard_keys(ctx);
                 if !self.spatial.enabled {
                     self.dynamic_input(ctx);
                 }
             }
-            if !choosing_pdf
+            if !mobile_compact
+                && !choosing_pdf
+                && !self.generator.open
                 && !ctx.wants_keyboard_input()
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
-                if self.schema_analysis.mode.take().is_some() {
-                    self.slab_cache = None;
-                    self.invalidate_scene_buffers();
-                    self.spatial.cache_reset();
-                }
+                self.set_schema_analysis_mode(None);
                 self.fe_selection.items.clear();
                 self.show_results = false;
                 self.punching_view = None;
@@ -6454,19 +6606,28 @@ impl eframe::App for App {
             let editing_text = ctx
                 .memory(|m| m.focused())
                 .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
-            if !choosing_pdf && !editing_text {
+            if !mobile_compact && !choosing_pdf && !self.generator.open && !editing_text {
+                self.command_keys(ctx);
                 self.handle_undo_shortcut(ctx);
             }
-            if !choosing_pdf
+            if !mobile_compact
+                && !choosing_pdf
+                && !self.generator.open
                 && !editing_text
                 && self.clipboard_op.is_none()
                 && self.scaling_op.is_none()
+                && self.cad_edit.operation.is_none()
+                && self.property_copy.is_none()
                 && !self.measurements.active
                 && ctx.input(|i| i.key_pressed(egui::Key::Delete))
             {
                 self.remove();
             }
-            if !choosing_pdf && !ctx.wants_keyboard_input() {
+            if !mobile_compact
+                && !choosing_pdf
+                && !self.generator.open
+                && !ctx.wants_keyboard_input()
+            {
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.cancel();
                 }
@@ -6477,33 +6638,68 @@ impl eframe::App for App {
                     && self.scaling_op.is_none()
                     && ctx.input(|i| i.key_pressed(egui::Key::Enter))
                 {
-                    self.finish();
+                    if self.cad_edit.operation.take().is_none() {
+                        self.finish();
+                    }
                 }
                 if !spatial_dynamic && ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
                     self.sketch_back();
                 }
             }
-            self.creation_ribbon(ctx);
-            self.bottom_bar(ctx);
-            self.sync_source_view();
-            self.sidebar(ctx);
-            self.sync_source_view();
-            self.schema_refresh();
-            self.right_sidebar(ctx);
-            self.drawing_flags_window(ctx);
-            self.contour_filter_window(ctx);
-            self.object_properties_window(ctx);
-            self.fe_properties_windows(ctx);
-            self.diagnostics_window(ctx);
-            self.soil_pressure_window(ctx);
+            if mobile_compact {
+                self.mobile_view_bar(ctx);
+                self.sync_source_view();
+                self.drawing_flags_window(ctx);
+            } else {
+                if self.show_results {
+                    self.set_schema_analysis_mode(None);
+                }
+                self.ribbon(ctx);
+                self.bottom_bar(ctx);
+                if self.properties.open && !self.fe_selection.items.is_empty() {
+                    self.open_properties_window();
+                }
+                self.prepare_inspector_docks(ctx);
+                self.sync_source_view();
+                self.sidebar(ctx);
+                self.stiffness_table_window(ctx);
+                self.sync_source_view();
+                self.schema_refresh();
+                self.right_sidebar(ctx);
+                self.inspector_columns(ctx);
+                self.drawing_flags_window(ctx);
+                self.contour_filter_window(ctx);
+                self.object_properties_window(ctx);
+                self.load_table_window(ctx);
+                self.load_manager_windows(ctx);
+                self.column_reinforcement_window(ctx);
+                self.inspector_dock.finish(ctx);
+                self.fe_properties_windows(ctx);
+                self.diagnostics_window(ctx);
+                self.soil_pressure_window(ctx);
+            }
         } else {
             self.soil_editor_sidebars(ctx);
         }
         self.saf_export_window(ctx);
         self.spf_export_window(ctx);
         self.generator_window(ctx);
+        self.wind_window(ctx);
+        self.axis_grid_window(ctx);
         self.boundary_alignment_window(ctx);
-        let can_view_3d = self.support_height.enabled
+        if self.mode.is_some()
+            || self.scaling_op.is_some()
+            || self.clipboard_op.is_some()
+            || self.measurements.active
+            || self.grid_pick_origin
+            || self.arc_placement.is_some()
+        {
+            self.cad_edit.operation = None;
+            self.property_copy = None;
+        }
+        let can_view_3d = mobile_compact
+            || self.editing_views.active.is_some()
+            || self.support_height.enabled
             || self.building.enabled
             || self
                 .analysis
@@ -6515,6 +6711,9 @@ impl eframe::App for App {
         }
         self.sync_load_scale();
         self.sync_variant_scale();
+        if !mobile_compact && !self.soil_view.open {
+            self.command_line_panel(ctx);
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             let name = if self.soil_view.open {
                 String::new()
@@ -6539,11 +6738,19 @@ impl eframe::App for App {
                 self.result_caption()
             };
             ui.horizontal(|ui| {
+                if mobile_compact {
+                    ui.add(egui::Label::new(&name).truncate());
+                    return;
+                }
+                if ui.input(|i| i.has_touch_screen()) && ui.button("Просмотр").clicked() {
+                    mobile_view::choose(ctx, true);
+                }
                 let before = self.spatial.enabled;
                 if ui
                     .selectable_label(!self.soil_view.open && !self.spatial.enabled, "2D")
                     .clicked()
                 {
+                    self.close_editing_view();
                     self.spatial.enabled = false;
                     self.soil_view.open = false;
                 }
@@ -6552,6 +6759,7 @@ impl eframe::App for App {
                         .selectable_label(!self.soil_view.open && self.spatial.enabled, "3D")
                         .clicked()
                     {
+                        self.close_editing_view();
                         self.spatial.enabled = true;
                         self.soil_view.open = false;
                     }
@@ -6559,6 +6767,16 @@ impl eframe::App for App {
                 .response
                 .on_disabled_hover_text("Включите учёт высоты опор");
                 self.soil_editor_tab(ui);
+                if let Some(view) = self.active_editing_view() {
+                    let title = format!("{} · закрыть", view.plane.name);
+                    if ui
+                        .button(title)
+                        .on_hover_text("Вернуться к обычному виду")
+                        .clicked()
+                    {
+                        self.close_editing_view();
+                    }
+                }
                 if before != self.spatial.enabled {
                     self.cancel();
                 }
@@ -6578,11 +6796,17 @@ impl eframe::App for App {
             if self.soil_view.open {
                 self.soil_editor_canvas(ui);
             } else {
-                self.sketch_toolbar(ui);
+                if !mobile_compact {
+                    self.sketch_toolbar(ui);
+                }
                 self.canvas(ui);
             }
         });
         self.soil_editor_prompt(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.finish_orbit_smoke_frame(ctx) {
+            return;
+        }
         if self.smoke {
             self.frames += 1;
             for event in ctx.input(|i| i.events.clone()) {
@@ -6599,6 +6823,7 @@ impl eframe::App for App {
             }
             if !self.capture_requested
                 && self.frames >= 20
+                && self.mesh_job.is_none()
                 && !self.pdf_vectors.borrow().busy()
                 && self.started.elapsed() > Duration::from_millis(1200)
             {
@@ -6748,29 +6973,77 @@ pub fn run() -> eframe::Result {
         return Ok(());
     }
 
+    let smoke_mobile = args.iter().any(|v| v == "--smoke-mobile");
+    let smoke_view_underlay = args
+        .iter()
+        .any(|v| v == "--smoke-view-underlay" || v == "--smoke-view-underlay-back");
+    let smoke_views = smoke_view_underlay
+        || args.iter().any(|v| {
+            v == "--smoke-editing-view"
+                || v == "--smoke-editing-view-back"
+                || v == "--smoke-editing-view-empty"
+        });
+    let smoke_views_empty = args.iter().any(|v| v == "--smoke-editing-view-empty");
+    let smoke_views_back = args
+        .iter()
+        .any(|v| v == "--smoke-editing-view-back" || v == "--smoke-view-underlay-back");
+    let smoke_lir_progress = args.iter().any(|v| v == "--smoke-lir-progress");
+    let smoke_axes = args.iter().any(|v| {
+        v == "--smoke-axis-grid"
+            || v == "--smoke-axis-grid-dialog"
+            || v == "--smoke-axis-grid-2d"
+            || v == "--smoke-axis-grid-properties"
+    });
+    let smoke_axes_dialog = args.iter().any(|v| v == "--smoke-axis-grid-dialog");
+    let smoke_axes_plan = args.iter().any(|v| v == "--smoke-axis-grid-2d");
+    let smoke_axes_properties = args.iter().any(|v| v == "--smoke-axis-grid-properties");
     let smoke_tools = args.iter().any(|v| v == "--smoke-tools");
-    let smoke_measurements = args.iter().any(|v| v == "--smoke-measurements");
+    let smoke_measurements = args
+        .iter()
+        .any(|v| v == "--smoke-measurements" || v == "--smoke-measurement-locks");
     let smoke_properties = args.iter().any(|v| v == "--smoke-properties");
     let smoke_building = smoke_properties || args.iter().any(|v| v == "--smoke-building");
     let smoke_section_toggle = args.iter().any(|v| v == "--smoke-sections");
     let smoke_soil_editor = args.iter().any(|v| v == "--smoke-soil-editor");
     let smoke_generator = args.iter().any(|v| v == "--smoke-generator");
-    let smoke_source = smoke_generator
+    let smoke_editing = args.iter().any(|v| v == "--smoke-editing");
+    let smoke_analysis = args.iter().any(|v| v == "--smoke-analysis");
+    let smoke_wind = args.iter().any(|v| v == "--smoke-wind");
+    let smoke_space_types = args.iter().any(|v| v == "--smoke-space-types");
+    let smoke_spaces = smoke_space_types || args.iter().any(|v| v == "--smoke-spaces");
+    let smoke_stiffness_table = args.iter().any(|v| v == "--smoke-stiffness-table");
+    let smoke_load_table = args.iter().any(|v| v == "--smoke-load-table");
+    let smoke_stiffness = smoke_stiffness_table || args.iter().any(|v| v == "--smoke-stiffness");
+    let smoke_source = smoke_mobile
+        || (smoke_views && !smoke_views_empty)
+        || smoke_lir_progress
+        || smoke_axes
+        || smoke_editing
+        || smoke_analysis
+        || smoke_wind
+        || smoke_spaces
+        || smoke_stiffness
+        || smoke_generator
         || smoke_soil_editor
         || smoke_section_toggle
         || smoke_building
         || args.iter().any(|v| v == "--smoke-source-3d");
-    let smoke_spatial = smoke_source || args.iter().any(|v| v == "--smoke-3d");
+    let smoke_deformation_iso = args.iter().any(|v| v == "--smoke-deformation-iso");
+    let smoke_deformation =
+        smoke_deformation_iso || args.iter().any(|v| v == "--smoke-deformation");
+    let smoke_spatial = smoke_source || smoke_deformation || args.iter().any(|v| v == "--smoke-3d");
     let smoke_load_view = args
         .iter()
         .position(|v| v == "--smoke-load-view" || v == "--smoke-result-view")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.to_string_lossy().parse::<usize>().ok())
-        .filter(|n| (0..33).contains(n));
+        .filter(|n| (0..33).contains(n))
+        .or(smoke_deformation.then_some(0));
     let smoke_loads = args.iter().any(|v| v == "--smoke-loads") || smoke_load_view.is_some();
     let smoke_grid = args.iter().any(|v| v == "--smoke-grid");
     let smoke_curves = args.iter().any(|v| v == "--smoke-curves") || smoke_grid;
     let smoke = args.iter().any(|v| v == "--smoke-test")
+        || smoke_load_table
         || smoke_tools
         || smoke_curves
         || smoke_loads
@@ -6784,6 +7057,11 @@ pub fn run() -> eframe::Result {
     let path = args
         .iter()
         .position(|v| v == "--dxf")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    let dwg_path = args
+        .iter()
+        .position(|v| v == "--dwg")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
     let pdf_path = args
@@ -6813,13 +7091,42 @@ pub fn run() -> eframe::Result {
         }
         return Ok(());
     }
-    let fixture = path.is_none() && pdf_path.is_none() && project_path.is_none();
+    if let Some(i) = args.iter().position(|s| s == "--external-dxf") {
+        let result = (|| -> Result<(), String> {
+            let source = project_path
+                .as_ref()
+                .ok_or("Укажите --project перед экспортом DXF")?;
+            let output = PathBuf::from(
+                args.get(i + 1)
+                    .ok_or("Укажите файл DXF после --external-dxf")?,
+            );
+            let mut app = App::new_project();
+            app.load_project_path(source.clone())?;
+            external_editor::save_project_dxf(&app, &output)
+        })();
+        if let Err(e) = result {
+            eprintln!("Внешний редактор: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let fixture = path.is_none()
+        && dwg_path.is_none()
+        && pdf_path.is_none()
+        && project_path.is_none()
+        && !smoke_views_empty;
     let options = eframe::NativeOptions {
         vsync: true,
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: 24,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400., 900.])
+            .with_inner_size(if smoke_mobile {
+                [390., 844.]
+            } else if smoke_load_table {
+                [1420., 780.]
+            } else {
+                [1400., 900.]
+            })
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!(
                     "../../assets/rconcrete/rconcrete-icon.png"
@@ -6840,6 +7147,9 @@ pub fn run() -> eframe::Result {
             spatial_depth::install(cc);
             result_gpu::install(cc);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            if smoke_mobile {
+                mobile_view::choose(&cc.egui_ctx, true);
+            }
             let mut app = App {
                 smoke,
                 smoke_show_tools: smoke_tools,
@@ -6852,6 +7162,13 @@ pub fn run() -> eframe::Result {
                     App::new_project()
                 }
             };
+            if smoke_deformation {
+                app.iso_displacements = smoke_deformation_iso;
+                cc.egui_ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("static_deformation"), (true, 30_f64));
+                    d.insert_temp(egui::Id::new("deformation_only"), true);
+                });
+            }
             if let Some(path) = project_path {
                 if let Err(e) = app.load_project_path(path) {
                     app.status = format!("Проект: {e}");
@@ -6860,7 +7177,7 @@ pub fn run() -> eframe::Result {
                     }
                 }
                 app.smoke = smoke;
-                app.smoke_source_preview = smoke_source;
+                app.smoke_source_preview = smoke_source || smoke_load_table;
                 app.smoke_section_toggle = smoke_section_toggle;
                 if smoke_section_toggle {
                     app.drawing_visibility.structure_edges = true;
@@ -6873,7 +7190,7 @@ pub fn run() -> eframe::Result {
                 }
                 if smoke && smoke_soil_editor {
                     app.smoke_open_ground_editor(&cc.egui_ctx);
-                } else if smoke && !smoke_source {
+                } else if smoke && !smoke_source && !smoke_load_table {
                     app.start_mesh(&cc.egui_ctx);
                 }
             } else if let Some(path) = path {
@@ -6881,12 +7198,25 @@ pub fn run() -> eframe::Result {
                     Ok(d) => app.append_dxf(d),
                     Err(e) => app.status = e,
                 }
+            } else if let Some(path) = dwg_path {
+                match super::dwg_import::read(&path) {
+                    Ok(imported) => {
+                        eprintln!("{}", imported.summary);
+                        app.accept_dwg(imported);
+                    }
+                    Err(error) => {
+                        app.status = error;
+                        if smoke {
+                            panic!("{}", app.status);
+                        }
+                    }
+                }
             } else if let Some(path) = pdf_path {
                 match underlay_ui::read_pdf_input(&path) {
                     Ok(result) => app.accept_pdf_import(result),
                     Err(e) => app.status = e,
                 }
-            } else if smoke {
+            } else if smoke && !smoke_views_empty {
                 let d=import::from_bytes(b"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n62\n7\n70\n1\n10\n0\n20\n0\n10\n10000\n20\n0\n10\n10000\n20\n6000\n10\n0\n20\n6000\n0\nCIRCLE\n62\n3\n10\n3000\n20\n3000\n30\n500\n40\n800\n0\nENDSEC\n0\nEOF\n","Проверка DXF").unwrap();
                 app.loaded(d);
             }
@@ -7076,6 +7406,10 @@ pub fn run() -> eframe::Result {
                         true,
                     );
                     app.measurements.open = true;
+                    if args.iter().any(|v| v == "--smoke-measurement-locks") {
+                        app.measurements.locks.set(0, true);
+                        app.measurements.locks.set(2, true);
+                    }
                 }
                 if smoke_spatial {
                     app.support_height.enabled = true;
@@ -7143,8 +7477,112 @@ pub fn run() -> eframe::Result {
                     .map(|c| c.id)
                     .collect();
             }
+            if smoke_spatial {
+                app.support_height.enabled = true;
+                app.support_height.direction = super::fem::shell::Direction::Both;
+                app.spatial.enabled = true;
+                app.fit = true;
+            }
             if smoke_generator {
                 app.smoke_generator();
+            }
+            if smoke_views {
+                app.smoke_editing_views(smoke_views_back, !smoke_views_empty && !smoke_views_back);
+                if smoke_measurements {
+                    app.smoke_view_measurements();
+                }
+                if smoke_view_underlay {
+                    for u in &app.underlays {
+                        app.building
+                            .underlay_views
+                            .insert(u.id, if smoke_views_back { 2 } else { 1 });
+                        app.building.underlay_offsets.insert(u.id, 0.);
+                    }
+                    app.selected_underlay = app.underlays.first().map(|u| u.id);
+                    app.properties.open = true;
+                    if let Some(id) = app.selected_underlay {
+                        app.building.underlay_offsets.insert(id, 11000.);
+                        assert!(
+                            app.underlay_hidden(id),
+                            "Underlay outside view depth remains visible"
+                        );
+                        app.building.underlay_offsets.insert(id, 0.);
+                        assert!(!app.underlay_hidden(id), "Underlay in view plane is hidden");
+                    }
+                    if args.iter().any(|v| v == "--underlay-free-3d") {
+                        app.close_editing_view();
+                        app.spatial.enabled = true;
+                        app.spatial.yaw = 0.3;
+                        app.spatial.pitch = -0.4;
+                        app.spatial.fit_view();
+                    }
+                }
+            }
+            if args.iter().any(|v| v == "--hide-walls") {
+                app.drawing_visibility.contours[2] = false;
+            }
+            if args.iter().any(|v| v == "--hide-columns") {
+                app.drawing_visibility.support_extents = true;
+                app.drawing_visibility.columns = false;
+                app.support_height.rigid_columns = true;
+            }
+            if smoke_lir_progress {
+                app.lir_dialog = Some(lir_import::Dialog::smoke());
+            }
+            if smoke_wind {
+                app.smoke_wind();
+            }
+            if smoke_spaces {
+                app.smoke_spaces();
+                app.smoke_space_types = smoke_space_types;
+                if smoke_space_types {
+                    app.properties.open = false;
+                }
+            }
+            if smoke_axes {
+                app.smoke_axis_grid(smoke_axes_dialog);
+                if smoke_axes_plan {
+                    app.spatial.enabled = false;
+                }
+                if smoke_axes_properties {
+                    let id = app
+                        .contours
+                        .iter()
+                        .find(|c| c.kind == Kind::Axis)
+                        .map(|c| c.id);
+                    app.select_only(id);
+                    app.properties.open = true;
+                }
+            }
+            if smoke_stiffness {
+                app.smoke_stiffness = true;
+                app.smoke_sections();
+                app.stiffness_table.open = smoke_stiffness_table;
+            }
+            if smoke_editing {
+                app.spatial.enabled = false;
+                app.ribbon_tab = RibbonTab::Edit;
+                app.select_ids(
+                    app.contours.iter().map(|c| c.id).collect::<Vec<_>>(),
+                    egui::Modifiers::NONE,
+                );
+                app.fit = true;
+            }
+            if smoke_analysis {
+                app.ribbon_tab = RibbonTab::Analysis;
+                app.set_schema_analysis_mode(Some(schema_analysis::Mode::Materials));
+            }
+            if smoke_load_table {
+                app.ribbon_tab = RibbonTab::Loads;
+                app.load_table.open = true;
+                app.result_by_combinations = app.combinations.iter().any(|c| c.id == 1);
+                if app.result_by_combinations {
+                    app.active_combination = 1;
+                    app.combination_variant = super::load_combinations::Variant::Design;
+                }
+            }
+            if smoke && smoke_spatial && !smoke_source && !fixture {
+                app.init_orbit_smoke();
             }
             Ok(Box::new(app))
         }),
@@ -7319,7 +7757,7 @@ mod tests {
         assert!(app.contours.is_empty());
         app.undo();
         assert_eq!(app.contours.len(), 2);
-        app.selection_filter = [false; 16];
+        app.selection_filter = [false; 17];
         app.select_only(None);
         app.set_kind_lock(Kind::Slab, true);
         app.remove_region(2);
@@ -8406,7 +8844,7 @@ mod responsive_layout_tests {
             );
             assert!(
                 output.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Text(text) if text.galley.job.text == "Балка"
+                    egui::Shape::Text(text) if text.galley.job.text == "Стержень"
                 )),
                 "the section editor must be visible"
             );

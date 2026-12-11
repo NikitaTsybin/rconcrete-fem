@@ -21,6 +21,50 @@ pub struct Label {
     pub height: f64,
     pub angle: f64,
     pub color: Color,
+    /// World vectors for one font em, preserving shear and mirrored text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<[Point; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_em: Option<f64>,
+}
+impl Label {
+    pub fn axes(&self) -> [Point; 2] {
+        self.axes.unwrap_or_else(|| {
+            let (s, c) = self.angle.sin_cos();
+            [
+                [
+                    c * self.height * self.width_factor,
+                    s * self.height * self.width_factor,
+                ],
+                [-s * self.height, c * self.height],
+            ]
+        })
+    }
+    pub fn bounds(&self) -> [Point; 4] {
+        let lines = self.text.split('\n').collect::<Vec<_>>();
+        let longest = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as f64 * 0.85;
+        let width = self.wrap_em.unwrap_or(longest).max(1.);
+        let count = lines
+            .iter()
+            .map(|s| (s.chars().count() as f64 * 0.85 / width).ceil().max(1.))
+            .sum::<f64>();
+        let height = (count * 1.6).max(1.6);
+        let [x, y] = self.axes();
+        [[0., 0.], [width, 0.], [width, height], [0., height]].map(|[u, v]| {
+            let u = u - width * self.anchor[0] as f64;
+            let v = v - height * self.anchor[1] as f64;
+            [
+                self.point[0] + x[0] * u - y[0] * v,
+                self.point[1] + x[1] * u - y[1] * v,
+            ]
+        })
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct HatchLine {
+    pub points: [Point; 2],
+    pub color: Color,
+    pub layer: String,
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Layer {
@@ -30,17 +74,65 @@ pub struct Layer {
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct Drawing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<Original>,
     pub paths: Vec<Path2>,
+    /// Path index to the specific block insertion that contributed the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_blocks: Option<BTreeMap<usize, usize>>,
     pub fills: Vec<(Vec<[Point; 3]>, Color, String)>,
     pub layers: Vec<Layer>,
     pub node_layers: Vec<String>,
     pub labels: Vec<Label>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hatch_lines: Vec<HatchLine>,
     pub nodes: Vec<Point>,
     pub skipped: BTreeMap<String, usize>,
     pub unit_mm: f64,
     pub name: String,
 }
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct Original {
+    pub name: String,
+    #[serde(with = "super::underlay::original_bytes")]
+    pub bytes: std::sync::Arc<Vec<u8>>,
+}
+impl Original {
+    pub fn new(name: &str, bytes: &[u8]) -> Self {
+        Self {
+            name: name.into(),
+            bytes: std::sync::Arc::new(bytes.to_vec()),
+        }
+    }
+}
 impl Drawing {
+    pub(super) fn recover_path_blocks(&self) -> Option<BTreeMap<usize, usize>> {
+        let source = self.original.as_ref()?;
+        let is_dwg = std::path::Path::new(&source.name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dwg"));
+        let read = if is_dwg {
+            super::dwg_import::from_bytes(&source.bytes, &source.name)
+                .ok()?
+                .drawing
+        } else {
+            from_bytes(&source.bytes, &source.name).ok()?
+        };
+        // Source indices only correspond when the stored paths match the reimport.
+        (read.paths.len() == self.paths.len()
+            && read.paths.iter().zip(&self.paths).all(|(a, b)| {
+                a.layer == b.layer
+                    && a.closed == b.closed
+                    && a.points.len() == b.points.len()
+                    && a.points
+                        .iter()
+                        .zip(&b.points)
+                        .all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) <= 1e-6)
+            }))
+        .then_some(read.path_blocks)
+        .flatten()
+    }
+
     pub fn bounds(&self) -> Option<[f64; 4]> {
         let mut b = [
             f64::INFINITY,
@@ -52,9 +144,16 @@ impl Drawing {
             .paths
             .iter()
             .flat_map(|r| r.points.iter())
-            .chain(self.labels.iter().map(|t| &t.point))
             .chain(&self.nodes)
+            .chain(self.fills.iter().flat_map(|(t, _, _)| t.iter().flatten()))
+            .chain(self.hatch_lines.iter().flat_map(|l| l.points.iter()))
         {
+            b[0] = b[0].min(p[0]);
+            b[1] = b[1].min(p[1]);
+            b[2] = b[2].max(p[0]);
+            b[3] = b[3].max(p[1]);
+        }
+        for p in self.labels.iter().flat_map(Label::bounds) {
             b[0] = b[0].min(p[0]);
             b[1] = b[1].min(p[1]);
             b[2] = b[2].max(p[0]);
@@ -96,6 +195,7 @@ struct Reader {
     layers: HashMap<String, (Color, bool)>,
     drawing: Drawing,
     count: usize,
+    block_instance: Option<usize>,
 }
 fn ocs(r: &Record) -> DMat4 {
     let n = DVec3::new(r.n(210, 0.), r.n(220, 0.), r.n(230, 1.)).normalize_or_zero();
@@ -197,6 +297,12 @@ impl Reader {
             self.drawing
                 .node_layers
                 .extend(std::iter::repeat_n(self.current_layer.clone(), p.len()));
+        }
+        if let Some(instance) = self.block_instance {
+            self.drawing
+                .path_blocks
+                .get_or_insert_with(BTreeMap::new)
+                .insert(self.drawing.paths.len(), instance);
         }
         self.drawing.paths.push(Path2 {
             layer: self.current_layer.clone(),
@@ -401,8 +507,14 @@ impl Reader {
                     if rows * cols > 10000 {
                         return Err("Слишком большой массив блоков DXF".into());
                     }
+                    let parent_instance = self.block_instance;
                     for row in 0..rows {
                         for col in 0..cols {
+                            self.count += 1;
+                            if self.count > LIMIT {
+                                return Err("Превышен лимит раскрытия блоков DXF".into());
+                            }
+                            self.block_instance = Some(self.count);
                             let m = matrix
                                 * ocs(r)
                                 * DMat4::from_translation(r.point(10))
@@ -421,6 +533,7 @@ impl Reader {
                             self.expand(&children, m, layer, color, depth + 1)?;
                         }
                     }
+                    self.block_instance = parent_instance;
                 }
                 "LINE" => self.add(vec![r.point(10), r.point(11)], matrix, color, false, true)?,
                 "POINT" => self.node(r.point(10), matrix),
@@ -569,6 +682,12 @@ impl Reader {
                         ]
                     };
                     self.drawing.labels.push(Label {
+                        axes: None,
+                        wrap_em: if is_mtext && r.n(41, 0.) > 0. {
+                            Some(r.n(41, 0.) / r.n(40, 2.5))
+                        } else {
+                            None
+                        },
                         layer: self.current_layer.clone(),
                         anchor,
                         width_factor: if is_mtext { 1. } else { r.n(41, 1.).max(0.01) },
@@ -638,6 +757,9 @@ pub fn read(path: &std::path::Path) -> Result<Drawing, String> {
     from_bytes(&b, &path.file_name().unwrap_or_default().to_string_lossy())
 }
 pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Drawing, String> {
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("DXF превышает 64 МиБ".into());
+    }
     if bytes.starts_with(b"AutoCAD Binary DXF") {
         return Err("Нужен текстовый DXF; бинарный DXF пока не поддержан".into());
     }
@@ -697,11 +819,13 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Drawing, String> {
         blocks: HashMap::new(),
         layers: HashMap::new(),
         drawing: Drawing {
+            path_blocks: Some(BTreeMap::new()),
             unit_mm,
             name: name.into(),
             ..Default::default()
         },
         count: 0,
+        block_instance: None,
     };
     let mut section = String::new();
     let mut model = Vec::new();
@@ -780,6 +904,7 @@ pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Drawing, String> {
             }
         })
         .collect();
+    reader.drawing.original = Some(Original::new(name, bytes));
     Ok(reader.drawing)
 }
 #[cfg(test)]

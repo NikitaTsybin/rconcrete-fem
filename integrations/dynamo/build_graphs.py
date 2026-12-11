@@ -48,7 +48,8 @@ def build(stem, script, operation, live=False):
     ]
     if live:
         inputs = [("exchange-code", "Код обмена", ""),
-                  ("realtime", "Синхронизация в реальном времени", False)]
+                  ("realtime", "Синхронизация в реальном времени", False),
+                  ("revit-primary", "Revit2FEM (True) / FEM2Revit (False)", False)]
     nodes = []
     views = []
     for index, (key, label, default) in enumerate(inputs):
@@ -109,7 +110,10 @@ def build(stem, script, operation, live=False):
             "NodeViews": views,
             "Notes": [{
                 "Id": identifier("instructions"),
-                "Text": ("Dynamo Player: код обмена и realtime. Запуск — штатная кнопка ▶.\n"
+                "Text": ("Граф 2026.12.01.7: выбор основной модели.\n"
+                         "FEM2Revit=False: основная FEM; Revit2FEM=True: основной Revit.\n"
+                         "Переносятся удаления только связанных объектов.\n"
+                         "Dynamo Player: код, realtime и основная модель. Запуск — штатная кнопка ▶.\n"
                          "Для остановки снимите realtime и запустите граф.\n"
                          "Сохраните FEM и Revit, чтобы сохранить связи после перезапуска." if live else
                     "Вставьте код из FEM и нажмите Run.\n"
@@ -138,13 +142,15 @@ def main():
     else:
         path.write_text(json.dumps(graph, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(path.name)
-    live_sources = sources + ("realtime.py",)
+    live_sources = sources + ("clr_callbacks.py", "floor_sketch.py", "directional.py", "realtime.py")
     live_entry = '''
 FEM_SYNC_NODE_ID = "__FEM_SYNC_NODE_ID__"
+FEM_SYNC_BUILD = "2026.12.01.7"
 try:
-    OUT = synchronize_models(IN[0], IN[1])
+    OUT = synchronize_models(IN[0], IN[1], IN[2] if len(IN)>2 else False)
 except Exception as error:
     OUT = show_error(error)
+OUT = "{}\\nВерсия графа: {}".format(OUT, FEM_SYNC_BUILD)
 '''
     live_script = "\n\n".join((ROOT / name).read_text(encoding="utf-8") for name in live_sources) + live_entry
     compile(live_script, "Revit_FEM_Sync", "exec")

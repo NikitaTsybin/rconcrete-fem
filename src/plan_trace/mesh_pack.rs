@@ -302,6 +302,8 @@ mod tests {
                 wall_mesh: None,
                 wall_quads: vec![],
                 wall_quad_options: Default::default(),
+                joint_alignment: Default::default(),
+                rigid_alignment: Default::default(),
                 contacts: vec![],
                 rigid_links: vec![],
                 layout: Layout {

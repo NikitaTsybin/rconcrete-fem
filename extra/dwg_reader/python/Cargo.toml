@@ -1,0 +1,16 @@
+[package]
+name = "rconcretedwg"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "Read DWG geometry with the Rconcrete FEM Rust reader"
+
+[workspace]
+
+[lib]
+name = "rconcretedwg"
+crate-type = ["cdylib"]
+
+[dependencies]
+mini_fem_dwg_reader = { path = ".." }
+pyo3 = { version = "0.28", features = ["abi3-py310"] }

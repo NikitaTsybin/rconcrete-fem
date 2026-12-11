@@ -1,11 +1,70 @@
 //! Spatial source selection and viewer; the authoritative 2D source geometry is unchanged.
 #[path = "projection_toolbar.rs"]
 mod projection_toolbar;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "spatial_orbit_smoke.rs"]
+mod spatial_orbit_smoke;
+#[path = "spatial_touch.rs"]
+mod spatial_touch;
 use super::*;
 use crate::plan_trace::fem::{
     element::Material,
     shell::{self, Direction},
 };
+type DrawList = std::sync::Arc<object_visibility::DrawList>;
+struct HullJob {
+    owner: DrawList,
+    result: mpsc::Receiver<Option<Vec<usize>>>,
+}
+
+#[derive(Default)]
+struct DepthHull {
+    cached: Option<(DrawList, Option<Vec<usize>>)>,
+    job: Option<HullJob>,
+}
+
+impl DepthHull {
+    fn refresh(&mut self, ctx: &egui::Context, draw: &DrawList, xyz: &[[f64; 3]]) {
+        if let Some(job) = &self.job {
+            let hull = match job.result.try_recv() {
+                Ok(hull) => hull,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            self.cached = Some((job.owner.clone(), hull));
+            self.job = None;
+        }
+        if draw.nodes.len() < 256
+            || self
+                .cached
+                .as_ref()
+                .is_some_and(|(owner, _)| std::sync::Arc::ptr_eq(owner, draw))
+        {
+            return;
+        }
+        let (send, result) = mpsc::channel();
+        let ctx = ctx.clone();
+        let scene = xyz.to_vec();
+        let owner = draw.clone();
+        crate::plan_trace::platform::spawn(move || {
+            let hull = mini_fem::depth_hull::vertices(&scene, &owner.nodes)
+                .filter(|vertices| vertices.len() < owner.nodes.len());
+            let _ = send.send(hull);
+            ctx.request_repaint();
+        });
+        self.job = Some(HullJob {
+            owner: draw.clone(),
+            result,
+        });
+    }
+
+    fn get(&self, draw: &DrawList) -> Option<&Vec<usize>> {
+        let (owner, hull) = self.cached.as_ref()?;
+        std::sync::Arc::ptr_eq(owner, draw)
+            .then_some(())
+            .and(hull.as_ref())
+    }
+}
 const MAX_ZOOM: f64 = 10_000.;
 pub(super) struct CachedDepth {
     key: Vec<u64>,
@@ -14,6 +73,9 @@ pub(super) struct CachedDepth {
     pan: egui::Vec2,
 }
 pub(super) struct View {
+    #[cfg(not(target_arch = "wasm32"))]
+    orbit_smoke: Option<spatial_orbit_smoke::Smoke>,
+    pub(super) cad_underlays: std::cell::RefCell<cad_underlay::Cache>,
     pub(super) edit_camera_bounds: Option<([f64; 3], f64)>,
     pub(super) edit_hit: bool,
     pub(super) structure_edge_cache:
@@ -23,7 +85,8 @@ pub(super) struct View {
     pub(super) wall_sources: std::cell::RefCell<wall_source::Cache>,
     pub(super) source_surface_owners: BTreeMap<usize, Vec<u64>>,
     projected: Vec<(Pos2, f64)>,
-    projected_owner: Option<std::sync::Arc<object_visibility::DrawList>>,
+    projected_owner: Option<DrawList>,
+    depth_hull: DepthHull,
     pub(super) hover_surface: Option<(Rect, egui::LayerId)>,
     pub(super) hover_cycle: isize,
     pub(super) hover_ids: Vec<u64>,
@@ -54,28 +117,35 @@ pub(super) struct View {
     pub enabled: bool,
     pub(super) wall_cache: std::cell::RefCell<Option<([u64; 8], std::sync::Arc<Vec<Vec<f64>>>)>>,
     depth_cache: std::cell::RefCell<Option<CachedDepth>>,
+    pub(super) local_axes_cache:
+        std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<Vec<local_axes::Glyph>>)>>,
     pub(super) world_cache:
         std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<spatial_world::Geometry>)>>,
     deformation_cache:
         std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<Vec<spatial_depth::Vertex>>)>>,
-    yaw: f64,
+    pub(super) yaw: f64,
     pub(super) pitch: f64,
-    zoom: f64,
-    pan: egui::Vec2,
+    pub(super) zoom: f64,
+    pub(super) pan: egui::Vec2,
     pub(super) cache: Option<(u64, shell::Settings, Vec<Contour>, bool, shell::Scene)>,
     scene_error: Option<(bool, String)>,
 }
 impl Default for View {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            orbit_smoke: None,
+            cad_underlays: Default::default(),
             edit_hit: false,
             source_index: BTreeMap::new(),
+            local_axes_cache: Default::default(),
             structure_edge_cache: Default::default(),
             source_revision: 0,
             wall_sources: Default::default(),
             source_surface_owners: Default::default(),
             projected: vec![],
             projected_owner: None,
+            depth_hull: DepthHull::default(),
             hover_surface: None,
             hover_cycle: 0,
             hover_ids: vec![],
@@ -126,6 +196,7 @@ impl View {
     pub(super) fn invalidate_load_geometry(&self) {
         self.load_sources.borrow_mut().take();
         self.world_cache.borrow_mut().take();
+        self.depth_cache.borrow_mut().take();
     }
     pub(super) fn fit_view(&mut self) {
         self.zoom = 1.;
@@ -136,11 +207,15 @@ impl View {
 
     pub(super) fn cache_reset(&mut self) {
         self.source_index.clear();
+        self.local_axes_cache.get_mut().take();
         self.structure_edge_cache.get_mut().take();
         self.source_surface_owners.clear();
         self.load_sources.borrow_mut().take();
         self.projected.clear();
         self.projected_owner = None;
+        // A pending hull may finish after this reset. Its old draw list
+        // ensures it cannot be used for the new scene.
+        self.depth_hull.cached = None;
         self.source_revision = self.source_revision.wrapping_add(1);
         self.point_geometry.borrow_mut().take();
         self.point_values.borrow_mut().take();
@@ -224,17 +299,25 @@ impl App {
         let drawing_flags::Visibility {
             node_numbers: _,
             element_numbers: _,
+            local_axes,
             axes,
             axes_locked: _,
             axes_color,
+            spaces,
+            spaces_locked: _,
+            space_color,
+            space_transparency,
             dark_theme,
             canvas_background,
             load_opacity,
+            clip_loads,
             ground_opacity,
             fill,
             stiffness_colors,
             material_colors,
             support_extents,
+            beam_extents,
+            slab_thickness,
             structure_edges,
             support_storeys,
             restraints,
@@ -253,12 +336,17 @@ impl App {
             load_colors,
         } = self.drawing_visibility;
         [
+            local_axes,
+            spaces,
             axes,
             dark_theme,
+            clip_loads,
             fill,
             stiffness_colors,
             material_colors,
             support_extents,
+            beam_extents,
+            slab_thickness,
             structure_edges,
             restraints,
             punching,
@@ -270,12 +358,14 @@ impl App {
         ]
         .hash(&mut hash);
         [load_opacity.to_bits(), ground_opacity.to_bits()].hash(&mut hash);
+        space_transparency.to_bits().hash(&mut hash);
         support_storeys.hash(&mut hash);
         contours.hash(&mut hash);
         loads.hash(&mut hash);
         [
             canvas_background,
             axes_color,
+            space_color,
             column_color,
             rigid_color,
             triangulation_color,
@@ -285,10 +375,35 @@ impl App {
         load_colors.hash(&mut hash);
         self.contour_colors.hash(&mut hash);
         self.slab_color.hash(&mut hash);
-        if stiffness_colors || material_colors {
+        if stiffness_colors || material_colors || beam_extents || slab_thickness {
             self.stiffness_sources.revision.hash(&mut hash);
         }
         hash.finish()
+    }
+
+    fn static_deformation(
+        &self,
+        ctx: &egui::Context,
+    ) -> Option<spatial_results::StaticDeformation<'_>> {
+        let (enabled, scale) = fem_ui::static_deformation_settings(ctx);
+        if !enabled || self.fe_mesh.is_none() || !scale.is_finite() {
+            return None;
+        }
+        Some(spatial_results::StaticDeformation {
+            case: self.selected_full_result()?,
+            scale,
+        })
+    }
+
+    fn deformed_displacement_range(&self) -> Option<[f64; 2]> {
+        if self.show_results
+            && self.punching_view.is_none()
+            && crate::plan_trace::fem::displacement_field(self.result_field)
+        {
+            self.spatial_result_range()
+        } else {
+            None
+        }
     }
 
     fn paint_deformation_view(
@@ -303,10 +418,6 @@ impl App {
         extent: f64,
         scale: f64,
     ) -> bool {
-        let (show_deformation, deformation_scale) = ui.ctx().data(|data| {
-            data.get_temp::<(bool, f64)>(egui::Id::new("static_deformation"))
-                .unwrap_or((false, 100.))
-        });
         let mut modal = ui
             .ctx()
             .data(|d| d.get_temp::<super::fem_ui::ModalView>(egui::Id::new("modal_view")))
@@ -317,10 +428,13 @@ impl App {
                     && view.shape.len() == scene.xyz.len()
                     && self.fe_mesh.is_some()
             });
-        let show_deformation = show_deformation
-            && modal.is_none()
-            && self.selected_result().is_some()
-            && self.fe_mesh.is_some();
+        let deformation = modal
+            .is_none()
+            .then(|| self.static_deformation(ui.ctx()))
+            .flatten();
+        let displacement_range = deformation.and_then(|_| self.deformed_displacement_range());
+        let displacement_scale = &self.result_scales[self.result_field];
+        let displacement_isofield = displacement_range.filter(|_| self.iso_displacements);
         let now = ui.input(|i| i.time);
         let active = ui.input(|i| {
             i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false)
@@ -331,7 +445,7 @@ impl App {
                 .data_mut(|d| d.insert_temp(egui::Id::new("modal_view"), view.clone()));
             result
         });
-        if show_deformation || modal.is_some() {
+        if deformation.is_some() || modal.is_some() {
             let vibration = modal.as_ref().and_then(|view| view.vibration_values);
             let sensitivity = modal.as_ref().and_then(|view| view.active_sensitivity());
             let mut key = self.view_key().to_vec();
@@ -359,6 +473,11 @@ impl App {
                 key.push(self.buckling_iso as u64);
                 key.extend(self.buckling_scale.signature());
             }
+            if let Some(range) = displacement_isofield {
+                key.push(64);
+                key.extend(range.map(f64::to_bits));
+                key.extend(displacement_scale.signature());
+            }
             key.extend(center.map(f64::to_bits));
             key.push(extent.to_bits());
             key.extend(self.view_visibility.contours.iter().copied());
@@ -377,21 +496,14 @@ impl App {
                 .filter(|(old, _)| *old == key)
                 .map(|(_, v)| v.clone());
             let vertices = cached.unwrap_or_else(|| {
-                let result = modal
-                    .is_none()
-                    .then(|| self.selected_full_result())
-                    .flatten();
                 let displacement = |n: usize| -> Option<[f64; 3]> {
                     if let Some(view) = &modal {
                         return view.shape.get(n).copied();
                     }
-                    let result = result?;
-                    if let Some(shell) = &result.shell {
-                        shell.translations_mm.get(n).copied()
-                    } else {
-                        result.w_mm.get(*scene.plan.get(n)?).map(|w| [0., 0., -*w])
-                    }
+                    deformation?.translation(scene, n)
                 };
+                let static_value =
+                    |node| self.spatial_displacement_value(deformation?.case, scene, node);
                 let node_values = vibration.zip(modal.as_ref()).map(|((quantity, _), view)| {
                     view.shape
                         .iter()
@@ -445,7 +557,11 @@ impl App {
                     center,
                     extent,
                     |index, surface| {
-                        let mut base = spatial_world::surface_fill_ink(self, surface, &scene.xyz)?;
+                        let mut base = spatial_world::surface_fill_ink(self, surface, &scene.xyz)
+                            .or_else(|| {
+                            displacement_isofield
+                                .map(|_| Color32::WHITE.gamma_multiply(self.slab_opacity))
+                        })?;
                         if let Some(field) = sensitivity.filter(|_| !self.buckling_iso) {
                             let value = f64::from(*field.data.surfaces.get(index)?);
                             base = scalar_ink(base, self.buckling_scale.color(value, field.range));
@@ -470,12 +586,15 @@ impl App {
                             vibration
                                 .filter(|_| self.shape_iso)
                                 .map(|(_, range)| (&self.shape_scale, range))
-                        }),
+                        })
+                        .or_else(|| displacement_isofield.map(|range| (displacement_scale, range))),
                     |index, node| {
                         if sensitivity.is_some() {
                             surface_samples
                                 .get(&(scene.surfaces[index].support, node))
                                 .map(|&(sum, count)| sum / count as f64)
+                        } else if displacement_isofield.is_some() {
+                            static_value(node)
                         } else {
                             node_values
                                 .as_ref()
@@ -516,6 +635,12 @@ impl App {
                                 (values[a] + values[b]) * 0.5
                             };
                             scalar_ink(base, self.shape_scale.color(value, range))
+                        } else if let Some(range) = displacement_isofield {
+                            scalar_ink(
+                                base,
+                                static_value(node)
+                                    .and_then(|value| displacement_scale.color(value, range)),
+                            )
                         } else {
                             base
                         }
@@ -580,12 +705,15 @@ impl App {
                 *self.spatial.deformation_cache.borrow_mut() = Some((key, vertices.clone()));
                 vertices
             });
-            let amplitude = modal_animation.map_or(deformation_scale, |(amplitude, repaint)| {
-                if repaint {
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
-                }
-                amplitude
-            });
+            let amplitude = modal_animation.map_or(
+                deformation.map_or(0., |d| d.scale),
+                |(amplitude, repaint)| {
+                    if repaint {
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
+                    amplitude
+                },
+            );
             let matrix = spatial_world::camera(
                 rect,
                 projected,
@@ -598,6 +726,30 @@ impl App {
             spatial_depth::set_clips(self.sections.screen_planes(matrix, center, extent));
             spatial_depth::set_clip_depth(rect, projected);
             spatial_depth::paint_deformation(painter, rect, vertices, matrix, amplitude as f32);
+            if let Some((deformation, range)) = deformation.zip(displacement_range) {
+                if self.point_displacements() {
+                    spatial_points::paint(
+                        self,
+                        painter,
+                        rect,
+                        scene,
+                        center,
+                        extent,
+                        range,
+                        matrix,
+                        Some(deformation),
+                    );
+                }
+                self.paint_deformed_displacement_labels(
+                    ui,
+                    painter,
+                    rect,
+                    scene,
+                    project,
+                    deformation,
+                    range,
+                );
+            }
             if let Some((view, field)) =
                 modal.as_ref().filter(|view| !view.playing).zip(sensitivity)
             {
@@ -664,7 +816,96 @@ impl App {
                 Color32::from_rgb(255, 160, 40),
             );
         }
-        show_deformation || modal.is_some()
+        deformation.is_some() || modal.is_some()
+    }
+
+    fn paint_deformed_displacement_labels(
+        &self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        rect: Rect,
+        scene: &shell::Scene,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        deformation: spatial_results::StaticDeformation<'_>,
+        range: [f64; 2],
+    ) {
+        let pointer = shape_hover_pointer(ui, rect);
+        if !self.show_result_values && pointer.is_none() {
+            return;
+        }
+        let draw = self.spatial_draw_list(scene);
+        let mut candidates = Vec::new();
+        for &node in &draw.nodes {
+            let Some(world) = deformation
+                .position(scene, node)
+                .filter(|&p| self.sections.contains(p))
+            else {
+                continue;
+            };
+            let (at, depth) = project(world);
+            if !rect.contains(at)
+                || (!self.show_result_values
+                    && pointer.is_none_or(|p| p.distance(at) > self.point_size.max(9.)))
+            {
+                continue;
+            }
+            let Some(value) = self.spatial_displacement_value(deformation.case, scene, node) else {
+                continue;
+            };
+            if self.result_scales[self.result_field]
+                .color(value, range)
+                .is_some()
+            {
+                candidates.push((node, at, depth, value));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let projected = (0..scene.xyz.len())
+            .map(|n| {
+                deformation
+                    .position(scene, n)
+                    .map_or((Pos2::new(f32::NAN, f32::NAN), f64::NAN), project)
+            })
+            .collect::<Vec<_>>();
+        let occlusion = spatial_results::Occlusion::new_visible(rect, scene, &projected, self);
+        candidates.retain(|&(_, at, depth, _)| occlusion.visible(at, depth));
+        if self.show_result_values {
+            candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let mut occupied = std::collections::BTreeSet::new();
+            for &(_, at, _, value) in &candidates {
+                if occupied.insert(((at.x / 42.) as i32, (at.y / 21.) as i32)) {
+                    fem_ui::result_label(
+                        painter,
+                        at + egui::vec2(4., -self.display_text.size - 4.),
+                        self.display_text.number(value),
+                        rect,
+                        self.display_text,
+                    );
+                }
+            }
+        }
+        if let Some(pointer) = pointer {
+            if let Some(&(node, _, _, value)) = candidates
+                .iter()
+                .filter(|(_, at, _, _)| pointer.distance(*at) <= self.point_size.max(9.))
+                .min_by(|a, b| {
+                    pointer
+                        .distance_sq(a.1)
+                        .total_cmp(&pointer.distance_sq(b.1))
+                        .then_with(|| b.2.total_cmp(&a.2))
+                })
+            {
+                fem_ui::result_label(
+                    painter,
+                    pointer + egui::vec2(16., 18.),
+                    self.spatial_result_text(&format!("Узел {}", node + 1), value),
+                    rect,
+                    self.display_text,
+                );
+            }
+        }
     }
 
     fn shape_legend(&self, painter: &egui::Painter, rect: Rect) -> bool {
@@ -811,10 +1052,30 @@ impl App {
         let _clip_guard = spatial_depth::clip_guard();
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        self.note_command_canvas(response.id);
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0., self.canvas_background());
-        let projection_panel = self.projection_toolbar(ui.ctx(), rect);
-        let legend_clicked = self.pick_legend_band(rect, &response, ui.input(|i| i.modifiers));
+        let compact = mobile_view::compact(ui.ctx());
+        let projection_panel = if compact || self.axis_grid.open {
+            Rect::NOTHING
+        } else {
+            self.projection_toolbar(ui.ctx(), rect)
+        };
+        if let Some(v) = self.active_editing_view() {
+            let (yaw, pitch) = v.angles();
+            self.spatial.yaw = yaw;
+            self.spatial.pitch = pitch;
+        }
+        let touch_navigation = self.spatial.touch_navigation(
+            ui,
+            &response,
+            rect,
+            self.drag.is_some() || self.arc_placement.is_some() || self.underlay_drag.is_some(),
+            self.editing_views.active.is_none(),
+        );
+        let legend_clicked = !compact
+            && !touch_navigation
+            && self.pick_legend_band(rect, &response, ui.input(|i| i.modifiers));
         self.prune_selection();
         if self.spatial.building_revision != self.building_sync.revision {
             self.spatial.cache_reset();
@@ -992,8 +1253,10 @@ impl App {
             );
         }
         let mesh = mesh.filter(|_| self.spatial.cache.as_ref().is_some_and(|cache| cache.3));
-        let camera_locked =
-            self.drag.is_some() || self.arc_placement.is_some() || self.underlay_drag.is_some();
+        let camera_locked = touch_navigation
+            || self.drag.is_some()
+            || self.arc_placement.is_some()
+            || self.underlay_drag.is_some();
         if !camera_locked {
             // Consume the last geometry update before releasing the fit lock.
             self.spatial.edit_camera_bounds = None;
@@ -1007,7 +1270,10 @@ impl App {
             }
         }
         let delta = ui.input(|i| i.pointer.delta());
-        if !camera_locked && response.dragged_by(egui::PointerButton::Secondary) {
+        if !camera_locked
+            && self.editing_views.active.is_none()
+            && response.dragged_by(egui::PointerButton::Secondary)
+        {
             self.spatial.yaw += delta.x as f64 * 0.007;
             self.spatial.pitch =
                 (self.spatial.pitch + delta.y as f64 * 0.007).rem_euclid(std::f64::consts::TAU);
@@ -1060,11 +1326,37 @@ impl App {
                     }
                 }
             };
-            for &n in &draw.nodes {
-                include(scene.xyz[n]);
+            let underlay_only = mesh.is_none()
+                && self.contours.is_empty()
+                && self.underlays.iter().any(|u| {
+                    self.show_dxf && u.visible && u.transparency < 1. && !self.underlay_hidden(u.id)
+                });
+            if !underlay_only {
+                for &n in &draw.nodes {
+                    include(scene.xyz[n]);
+                }
+            }
+            for p in self.space_volume_bounds() {
+                include(p);
+            }
+            for u in self.underlays.iter().filter(|u| {
+                self.show_dxf && u.visible && u.transparency < 1. && !self.underlay_hidden(u.id)
+            }) {
+                if let Some(corners) = self.underlay_world_corners(u.id) {
+                    for p in corners {
+                        include(p);
+                    }
+                }
             }
             // Source-only overlays (including foundations) have no shell cells.
             for c in self.contours.iter().filter(|c| self.contour_visible(c)) {
+                if let Some(points) = axes::display_segment(c) {
+                    let z = self.source_heights(c)[0];
+                    for p in points {
+                        include([p[0], p[1], z]);
+                    }
+                    continue;
+                }
                 if c.kind == Kind::Beam {
                     for edge in self.source_beam_path(c).windows(2) {
                         let [a, b] = [edge[0], edge[1]];
@@ -1132,68 +1424,146 @@ impl App {
             )
         };
         let draw = self.spatial_draw_list(scene);
-        let mut projected = std::mem::take(&mut self.spatial.projected);
-        projected.resize(scene.xyz.len(), (Pos2::new(f32::NAN, f32::NAN), f64::NAN));
-        projected.truncate(scene.xyz.len());
-        if self
+        #[cfg(not(target_arch = "wasm32"))]
+        let orbit_start = self.spatial.orbit_smoke.as_ref().map(|_| Instant::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        let scene_nodes = scene.xyz.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        let enable_hull = self
+            .spatial
+            .orbit_smoke
+            .as_ref()
+            .is_none_or(spatial_orbit_smoke::Smoke::use_hull);
+        #[cfg(target_arch = "wasm32")]
+        let enable_hull = true;
+        let visible_nodes = if draw.nodes.is_empty() {
+            &[0]
+        } else {
+            draw.nodes.as_slice()
+        };
+        let reuse = self
             .spatial
             .projected_owner
             .as_ref()
-            .is_none_or(|old| !std::sync::Arc::ptr_eq(old, &draw))
-        {
-            projected.fill((Pos2::new(f32::NAN, f32::NAN), f64::NAN));
-            self.spatial.projected_owner = Some(draw.clone());
-        }
-        for &n in &draw.nodes {
-            projected[n] = project(scene.xyz[n]);
-        }
-        if draw.nodes.is_empty() {
-            projected[0] = project(scene.xyz[0]);
-        }
+            .is_some_and(|old| std::sync::Arc::ptr_eq(old, &draw));
+        let spare = std::cell::RefCell::new(std::mem::take(&mut self.spatial.projected));
+        let projection = std::cell::OnceCell::new();
+        let full_projection = || {
+            projection.get_or_init(|| {
+                let mut points = spare.take();
+                let hidden = (Pos2::new(f32::NAN, f32::NAN), f64::NAN);
+                points.resize(scene.xyz.len(), hidden);
+                if !reuse {
+                    points.fill(hidden);
+                }
+                let mut bounds = spatial_depth::Bounds::EMPTY;
+                for &n in visible_nodes {
+                    let point = project(scene.xyz[n]);
+                    points[n] = point;
+                    bounds.include(point.1);
+                }
+                (points, bounds)
+            })
+        };
+        let projected = || full_projection().0.as_slice();
+        let node_screen = |n: usize| {
+            projection
+                .get()
+                .map_or_else(|| project(scene.xyz[n]), |(points, _)| points[n])
+        };
         let deformation_only = ui
             .ctx()
             .data(|d| d.get_temp::<bool>(egui::Id::new("deformation_only")))
             .unwrap_or(false);
-        let shape_depth_margin = self
+        // During navigation the retained GPU geometry only needs the two depth
+        // extrema. Indexed CPU projections are still available lazily to
+        // picking and labels that need per-face occlusion.
+        if mesh.is_some() {
+            self.spatial.depth_hull.refresh(ui.ctx(), &draw, &scene.xyz);
+        }
+        let hull = if enable_hull && camera_busy && mesh.is_some() && !deformation_only {
+            self.spatial.depth_hull.get(&draw)
+        } else {
+            None
+        };
+        let modal = self
             .displayed_shape(ui.ctx(), true)
             .or_else(|| self.displayed_shape(ui.ctx(), false))
-            .filter(|view| mesh.is_some() && view.shape.len() == scene.xyz.len())
-            .map_or(0., |view| view.amplitude.abs());
+            .filter(|view| mesh.is_some() && view.shape.len() == scene.xyz.len());
+        let shape_depth_margin = modal.as_ref().map_or(0., |view| view.amplitude.abs());
+        let static_view = (mesh.is_some() && modal.is_none())
+            .then(|| self.static_deformation(ui.ctx()))
+            .flatten();
+        let deformed_displacements = static_view.and_then(|_| self.deformed_displacement_range());
+        let append_deformed_depth = |bounds: &mut spatial_depth::Bounds| {
+            if let Some(d) = static_view {
+                bounds.extend(
+                    draw.nodes
+                        .iter()
+                        .filter_map(|&n| d.position(scene, n).map(|p| project(p).1)),
+                );
+            }
+        };
         if deformation_only {
-            extend_shape_depth(&mut projected, shape_depth_margin);
+            let mut bounds = full_projection().1;
+            bounds.pad(shape_depth_margin);
+            append_deformed_depth(&mut bounds);
+            if self.paint_deformation_view(
+                ui,
+                &painter,
+                rect,
+                scene,
+                &bounds.samples(),
+                &project,
+                center,
+                extent,
+                scale,
+            ) {
+                if !self.shape_legend(&painter, rect) {
+                    if let Some(range) = deformed_displacements {
+                        self.result_scales[self.result_field].legend(
+                            &painter,
+                            rect,
+                            range,
+                            self.display_text,
+                        );
+                    }
+                }
+                self.spatial.projected = projection.into_inner().unwrap().0;
+                self.spatial.projected_owner = Some(draw);
+                return;
+            }
         }
-        if deformation_only
-            && self.paint_deformation_view(
-                ui, &painter, rect, scene, &projected, &project, center, extent, scale,
-            )
-        {
-            self.shape_legend(&painter, rect);
-            projected.truncate(scene.xyz.len());
-            self.spatial.projected = projected;
-            return;
-        }
-        projected.truncate(scene.xyz.len());
+        let mut bounds = hull.map_or_else(
+            || full_projection().1,
+            |hull| {
+                let mut bounds = spatial_depth::Bounds::EMPTY;
+                bounds.extend(hull.iter().map(|&n| project(scene.xyz[n]).1));
+                bounds
+            },
+        );
         // Rigid offsets can move the rendered beam axis outside its FE endpoints.
         for beam in draw.beams.iter().map(|&i| &scene.beams[i]) {
             if beam.rigid_offset_mm != [0.; 2] {
                 let arm = beam.rigid_arm(&scene.xyz).unwrap_or([0.; 3]);
-                projected.extend(
+                bounds.extend(
                     beam.nodes
-                        .map(|n| project(std::array::from_fn(|a| scene.xyz[n][a] + arm[a]))),
+                        .map(|n| project(std::array::from_fn(|a| scene.xyz[n][a] + arm[a])).1),
                 );
             }
         }
         // Include load glyphs and extrusions in the shared depth range.
+        bounds.extend(self.space_volume_bounds().into_iter().map(|p| project(p).1));
         for c in self.spatial_load_sources().iter() {
             let delta = spatial_loads::offset(self, c);
             let tail = |p: [f64; 3]| std::array::from_fn(|axis| p[axis] + delta[axis]);
             if c.kind == Kind::LoadLine {
-                for e in self.spatial_line_load_path(c).windows(2) {
+                for e in &self.line_load_display(c).edges {
                     let delta = spatial_loads::line_offset(self, c, e[0], e[1]);
                     for &p in e {
-                        projected.extend([
-                            project(p),
-                            project(std::array::from_fn(|i| p[i] + delta[i])),
+                        bounds.extend([
+                            project(p).1,
+                            project(std::array::from_fn(|i| p[i] + delta[i])).1,
                         ]);
                     }
                 }
@@ -1202,7 +1572,7 @@ impl App {
             let z = self.source_heights(c)[0];
             for &[x, y] in &c.points {
                 let p = [x, y, z];
-                projected.extend([project(p), project(tail(p))]);
+                bounds.extend([project(p).1, project(tail(p)).1]);
                 if c.kind == Kind::LoadPoint {
                     let radius = if c.load.as_ref().is_some_and(|l| l.moment) {
                         235.
@@ -1212,7 +1582,7 @@ impl App {
                     for dx in [-radius, radius] {
                         for dy in [-radius, radius] {
                             for dz in [-radius, radius] {
-                                projected.push(project([x + dx, y + dy, z + dz]));
+                                bounds.include(project([x + dx, y + dy, z + dz]).1);
                             }
                         }
                     }
@@ -1226,44 +1596,55 @@ impl App {
         {
             if c.kind == Kind::RigidLink {
                 if let Some(face) = spatial_world::rigid_link_face(self, c) {
-                    projected.extend(face.map(project));
+                    bounds.extend(face.map(|p| project(p).1));
                 }
             } else if let (Some(_), Some(section)) =
                 (c.points.first(), self.support_height.columns.get(&c.id))
             {
                 let q = crate::plan_trace::columns::section_corners(c, section);
                 for z in self.source_heights(c) {
-                    projected.extend(q.map(|p| project([p[0], p[1], z])));
+                    bounds.extend(q.map(|p| project([p[0], p[1], z]).1));
                 }
             }
         }
         // Ground and structure must use the same depth range, even when the
         // ground extends far beyond the structural model.
         if let Some(corners) = self.ground_depth_corners() {
-            projected.extend(corners.map(project));
+            bounds.extend(corners.map(|p| project(p).1));
         }
         // Large underlays may extend beyond the structure's depth interval.
         // Include their planes before every pass derives its shared depth transform.
-        projected.extend(self.pdf_underlay_depth_points(&project));
-        let visible_depth_nodes = if draw.nodes.is_empty() {
-            &[0]
-        } else {
-            draw.nodes.as_slice()
-        };
-        let mut depth_points = visible_depth_nodes
-            .iter()
-            .map(|&n| projected[n])
-            .chain(projected[scene.xyz.len()..].iter().copied())
-            .collect::<Vec<_>>();
-        extend_shape_depth(&mut depth_points, shape_depth_margin);
+        bounds.extend(
+            self.underlay_depth_points(&project)
+                .into_iter()
+                .map(|p| p.1),
+        );
+        let raw_depth = bounds.samples();
+        bounds.pad(shape_depth_margin);
+        bounds.pad(spatial_world::solid_depth_margin(self));
+        append_deformed_depth(&mut bounds);
         for c in self
             .contours
             .iter()
             .filter(|c| c.kind == Kind::Axis && self.contour_visible(c))
         {
             let z = self.source_heights(c)[0];
-            depth_points.extend(c.points.iter().map(|p| project([p[0], p[1], z])));
+            bounds.extend(
+                axes::display_segment(c)
+                    .into_iter()
+                    .flatten()
+                    .map(|p| project([p[0], p[1], z]).1),
+            );
         }
+        let mut dimension_depth = Vec::new();
+        self.extend_measurement_depth(&mut dimension_depth, &project);
+        bounds.extend(dimension_depth.into_iter().map(|p| p.1));
+        if beam_diagrams::active(self) && self.selected_result().is_some() {
+            bounds.pad(self.beam_diagrams.height());
+        }
+        let depth_points = bounds.samples();
+        #[cfg(not(target_arch = "wasm32"))]
+        let orbit_prep = orbit_start.map(|time| (time.elapsed(), hull.map_or(0, Vec::len)));
         let cut_matrix = spatial_world::camera(
             rect,
             &depth_points,
@@ -1275,9 +1656,9 @@ impl App {
         );
         spatial_depth::set_clips(self.sections.screen_planes(cut_matrix, center, extent));
         spatial_depth::set_clip_depth(rect, &depth_points);
-        self.paint_spatial_construction_grid(&painter, rect, &project, &projected);
+        self.paint_spatial_construction_grid(&painter, rect, &project, &raw_depth);
         let result_range = mesh
-            .filter(|_| self.punching_view.is_none())
+            .filter(|_| self.punching_view.is_none() && deformed_displacements.is_none())
             .and_then(|_| self.selected_result())
             .and_then(|_| self.spatial_result_range());
         let result_scale = &self.result_scales[self.result_field];
@@ -1302,7 +1683,7 @@ impl App {
                     || pointer.is_some_and(|p| {
                         let mut bounds = Rect::NOTHING;
                         for &n in &s.nodes {
-                            let at = projected[n].0;
+                            let at = node_screen(n).0;
                             bounds = bounds.union(Rect::from_min_max(at, at));
                         }
                         bounds.contains(p)
@@ -1310,7 +1691,7 @@ impl App {
             })
             .map(|(index, s)| {
                 let depth =
-                    s.nodes.iter().map(|&n| projected[n].1).sum::<f64>() / s.nodes.len() as f64;
+                    s.nodes.iter().map(|&n| node_screen(n).1).sum::<f64>() / s.nodes.len() as f64;
                 (depth, index, s)
             })
             .collect::<Vec<_>>();
@@ -1319,7 +1700,11 @@ impl App {
             if !self.show_results {
                 continue;
             }
-            let points = s.nodes.iter().map(|&n| projected[n].0).collect::<Vec<_>>();
+            let points = s
+                .nodes
+                .iter()
+                .map(|&n| node_screen(n).0)
+                .collect::<Vec<_>>();
             if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
                 continue;
             }
@@ -1350,7 +1735,8 @@ impl App {
                     .iter()
                     .fold(Rect::NOTHING, |r, &p| r.union(Rect::from_min_max(p, p)));
                 if bounds.contains(pointer) {
-                    let projected_face = s.nodes.iter().map(|&n| projected[n]).collect::<Vec<_>>();
+                    let projected_face =
+                        s.nodes.iter().map(|&n| node_screen(n)).collect::<Vec<_>>();
                     let pick_values = values.clone().unwrap_or_else(|| vec![0.; s.nodes.len()]);
                     for (triangle, corner_values) in
                         spatial_results::surface_triangles(&projected_face, &pick_values)
@@ -1405,7 +1791,7 @@ impl App {
             .filter(|_| wants_beam_results && (self.show_result_values || pointer.is_some()))
         {
             let beam = &scene.beams[index];
-            let points = beam_screen_points(beam, &scene, &projected, &project);
+            let points = beam_screen_points(beam, &scene, &node_screen, &project);
             if points
                 .iter()
                 .any(|p| !p.0.x.is_finite() || !p.0.y.is_finite())
@@ -1420,8 +1806,29 @@ impl App {
             {
                 if self.show_result_values {
                     for (t, section) in recovered.unwrap().sections() {
-                        let at = points[0].0 + (points[1].0 - points[0].0) * t as f32;
-                        let depth = points[0].1 + (points[1].1 - points[0].1) * t;
+                        let (mut at, mut depth) = (
+                            points[0].0 + (points[1].0 - points[0].0) * t as f32,
+                            points[0].1 + (points[1].1 - points[0].1) * t,
+                        );
+                        if beam_diagrams::active(self) {
+                            let ends = beam_diagrams::endpoints(beam, scene);
+                            if let (Some(direction), Some(range)) = (
+                                beam_diagrams::direction(
+                                    ends,
+                                    beam.roll_angle_rad,
+                                    component.unwrap(),
+                                ),
+                                result_range,
+                            ) {
+                                (at, depth) = project(beam_diagrams::point(
+                                    ends,
+                                    t,
+                                    direction,
+                                    section[component.unwrap()] * self.force_result_factor(),
+                                    self.beam_diagrams.gain(range),
+                                ));
+                            }
+                        }
                         result_labels.push((
                             depth,
                             at,
@@ -1483,7 +1890,7 @@ impl App {
                     .copied()
                     .filter(|(n, _)| self.spatial_node_view_visible(*n, scene))
                 {
-                    let (point, depth) = projected[node];
+                    let (point, depth) = node_screen(node);
                     if !rect.contains(point) {
                         continue;
                     }
@@ -1495,7 +1902,10 @@ impl App {
                         && point_occlusion
                             .get_or_insert_with(|| {
                                 spatial_results::Occlusion::new_visible(
-                                    rect, scene, &projected, self,
+                                    rect,
+                                    scene,
+                                    projected(),
+                                    self,
                                 )
                             })
                             .visible(point, depth)
@@ -1553,6 +1963,7 @@ impl App {
             .iter()
             .any(|c| c.kind.is_restraint() && self.contour_visible(c));
         let occlusion = (explicit_restraints
+            || self.thickness_values_visible()
             || self.contours.iter().any(|c| {
                 c.kind == Kind::Axis
                     && self.contour_visible(c)
@@ -1566,7 +1977,7 @@ impl App {
                 && (self.drawing_visibility.node_numbers
                     || self.drawing_visibility.element_numbers))
             || (self.length_view != 0 && self.show_result_values && !self.show_results))
-            .then(|| spatial_results::Occlusion::new_visible(rect, scene, &projected, self));
+            .then(|| spatial_results::Occlusion::new_visible(rect, scene, projected(), self));
         let mut scene_labels = Vec::new();
         result_labels.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (depth, point, value, offset) in result_labels {
@@ -1577,7 +1988,8 @@ impl App {
                 ((point.x + offset.x) / 64.).floor() as i32,
                 ((point.y + offset.y) / 24.).floor() as i32,
             );
-            if (offset == egui::Vec2::ZERO && occupied_labels.contains(&bin))
+            if ((offset == egui::Vec2::ZERO || beam_diagrams::active(self))
+                && occupied_labels.contains(&bin))
                 || occlusion.as_ref().is_some_and(|o| !o.visible(point, depth))
             {
                 continue;
@@ -1609,6 +2021,7 @@ impl App {
                 self.spatial_style_key(),
             ];
             key.extend(self.view_key());
+            key.extend(self.beam_diagrams.signature());
             key.extend(result_scale.signature());
             key.extend([
                 self.show_results as u64,
@@ -1651,7 +2064,7 @@ impl App {
             if self.show_results {
                 if let Some(range) = result_range {
                     spatial_points::paint(
-                        self, &painter, rect, scene, center, extent, range, cut_matrix,
+                        self, &painter, rect, scene, center, extent, range, cut_matrix, None,
                     );
                 }
             }
@@ -1837,22 +2250,34 @@ impl App {
                             }
                         }
                         if contour.kind == Kind::LoadArea {
-                            let triangles = self.cached_load_fill(contour);
+                            let fill = self.cached_load_fill(contour);
+                            let [dx, dy, dz] = spatial_loads::offset(self, contour);
                             let ink = if self.is_selected(contour.id) {
                                 Color32::YELLOW
                             } else {
                                 self.object_ink(contour.id, contour.kind)
                             };
-                            for &edge in self.cached_load_boundary(contour.id, &triangles).iter() {
+                            for &edge in &fill.boundary {
                                 let base = edge.map(|p| project([p[0], p[1], z]));
-                                let top = edge.map(|p| project([p[0], p[1], z + 250.]));
+                                let top = edge.map(|p| project([p[0] + dx, p[1] + dy, z + dz]));
                                 builder.line(base, 1.3, ink);
                                 builder.line(top, 1.3, ink);
                                 builder.line([base[0], top[0]], 1., ink);
                             }
                             continue;
                         }
-                        for (index, edge) in points.windows(2).enumerate() {
+                        let line = (contour.kind == Kind::LoadLine)
+                            .then(|| self.line_load_display(contour));
+                        let edges = points
+                            .windows(2)
+                            .filter(|_| line.is_none())
+                            .map(|e| [e[0], e[1]])
+                            .chain(
+                                line.iter()
+                                    .flat_map(|line| &line.edges)
+                                    .map(|e| e.map(|[x, y, _]| [x, y])),
+                            );
+                        for (index, edge) in edges.enumerate() {
                             let ends = [
                                 project([edge[0][0], edge[0][1], z]),
                                 project([edge[1][0], edge[1][1], z]),
@@ -2006,7 +2431,7 @@ impl App {
                         }
                         let force = beam_force(index);
                         let component = self.result_field.checked_sub(17).filter(|c| *c < 6);
-                        let endpoints = beam_screen_points(beam, &scene, &projected, &project);
+                        let endpoints = beam_screen_points(beam, &scene, &node_screen, &project);
                         if beam.rigid_offset_mm != [0.; 2] {
                             let a = scene.xyz[beam.nodes[0]];
                             let b = scene.xyz[beam.nodes[1]];
@@ -2021,7 +2446,7 @@ impl App {
                                     )
                                 };
                                 builder.line(
-                                    [mix(beam.nodes.map(|n| projected[n])), mix(endpoints)],
+                                    [mix(beam.nodes.map(node_screen)), mix(endpoints)],
                                     1.5,
                                     Color32::from_rgb(255, 160, 30),
                                 );
@@ -2030,7 +2455,8 @@ impl App {
                         if mesh.is_none() {
                             continue;
                         }
-                        let active = wants_beam_results && force.is_some();
+                        let active =
+                            wants_beam_results && force.is_some() && !beam_diagrams::active(self);
                         let steps = if active { 16 } else { 1 };
                         let kind = if self.support_height.columns.contains_key(&beam.id) {
                             Kind::Column
@@ -2047,7 +2473,7 @@ impl App {
                                     endpoints[0].1 + (endpoints[1].1 - endpoints[0].1) * t,
                                 )
                             };
-                            let ink = if self.show_results {
+                            let ink = if self.show_results && !beam_diagrams::active(self) {
                                 force.zip(component).zip(result_range).and_then(
                                     |((f, c), range)| {
                                         result_scale.color(
@@ -2115,13 +2541,12 @@ impl App {
                     if !self.spatial_node_view_visible(node, scene) {
                         continue;
                     }
-                    if let Some(&point) = projected.get(node) {
-                        if occlusion
-                            .as_ref()
-                            .is_none_or(|o| o.visible(point.0, point.1))
-                        {
-                            builder.restraint_marker(point, mask);
-                        }
+                    let point = node_screen(node);
+                    if occlusion
+                        .as_ref()
+                        .is_none_or(|o| o.visible(point.0, point.1))
+                    {
+                        builder.restraint_marker(point, mask);
                     }
                 }
                 let vertices = std::sync::Arc::new(builder.vertices);
@@ -2166,7 +2591,7 @@ impl App {
         let length_legend = self.length_mosaic(
             &painter,
             rect,
-            Some(&projected),
+            Some(&raw_depth),
             occlusion.as_ref(),
             &project,
         );
@@ -2181,6 +2606,7 @@ impl App {
             extent,
             scale,
         );
+        let result_range = deformed_displacements.or(result_range);
         let help_y = if length_legend.is_some()
             || self
                 .displayed_shape(ui.ctx(), true)
@@ -2198,13 +2624,26 @@ impl App {
         painter.text(
             rect.left_top() + egui::vec2(10., help_y),
             egui::Align2::LEFT_TOP,
-            "ПКМ — вращение · колесо — масштаб · СКМ — панорама",
+            if compact || ui.input(|i| i.has_touch_screen()) {
+                "1 палец — вращение · 2 — панорама\nЩипок — масштаб"
+            } else {
+                "ПКМ — вращение · колесо — масштаб · СКМ — панорама"
+            },
             egui::FontId::proportional(12.),
             Color32::WHITE,
         );
-        if !self.building.enabled {
+        if !self.building.enabled && !compact {
             painter.text(
-                rect.left_top() + egui::vec2(10., help_y + 18.),
+                rect.left_top()
+                    + egui::vec2(
+                        10.,
+                        help_y
+                            + if ui.input(|i| i.has_touch_screen()) {
+                                36.
+                            } else {
+                                18.
+                            },
+                    ),
                 egui::Align2::LEFT_TOP,
                 "Связи: верхний ряд X/Y/Z, нижний — повороты; цветной квадрат — закреплено",
                 egui::FontId::proportional(12.),
@@ -2212,15 +2651,7 @@ impl App {
             );
         }
         let mut origin_axes = spatial_depth::Builder::new(rect, &depth_points);
-        self.spatial_origin_axes(
-            &painter,
-            rect,
-            &project,
-            &projected,
-            scene,
-            scale,
-            &mut origin_axes,
-        );
+        self.spatial_origin_axes(&painter, rect, &project, scale, &mut origin_axes);
         spatial_depth::paint_layer(
             &painter,
             rect,
@@ -2228,6 +2659,7 @@ impl App {
             spatial_depth::Layer::Axes,
         );
         self.column_overlay(rect, &project, &depth_points, &painter);
+        hinge_markers::paint_spatial(self, &painter, rect, &project, &depth_points);
         if mesh.is_some() {
             spatial_world::paint_structure_edges(
                 self,
@@ -2242,7 +2674,7 @@ impl App {
         if !self.fe_isolated() {
             self.spatial_ground(&painter, rect, &project, &depth_points);
         }
-        self.spatial_foundations(&painter, rect, &project, &projected, scene);
+        self.spatial_foundations(&painter, rect, &project, &projected, &raw_depth, scene);
         if self.reinforcement_directions && self.show_result_values {
             if let Some((_, world)) = &*self.spatial.world_cache.borrow() {
                 let mut occupied = std::collections::BTreeSet::new();
@@ -2284,14 +2716,15 @@ impl App {
                 color,
             );
         }
-        let summation_legend = self.spatial_summation(&painter, rect, &project, &projected, scene);
+        let summation_legend =
+            self.spatial_summation(&painter, rect, &project, &projected, &raw_depth, scene);
         let load_label_hit = self.spatial_load_labels(&painter, rect, &project, &projected, scene);
         let foundation_occlusion = (occlusion.is_none()
             && self.mode.is_none()
             && self.contours.iter().any(|c| {
                 c.kind == Kind::Foundation && self.is_selected(c.id) && self.contour_visible(c)
             }))
-        .then(|| spatial_results::Occlusion::new_visible(rect, scene, &projected, self));
+        .then(|| spatial_results::Occlusion::new_visible(rect, scene, projected(), self));
         let over_projection_panel = ui
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| projection_panel.contains(p));
@@ -2314,7 +2747,7 @@ impl App {
                             }
                         });
                     let at = |n: usize| {
-                        offset.map_or(projected[n], |d| {
+                        offset.map_or(node_screen(n), |d| {
                             project(std::array::from_fn(|a| scene.xyz[n][a] + d[a]))
                         })
                     };
@@ -2331,7 +2764,7 @@ impl App {
             for &i in &draw.beams {
                 if self.fe_selection.items.contains(&(1, i)) {
                     selected.line(
-                        scene.beams[i].nodes.map(|n| projected[n]),
+                        scene.beams[i].nodes.map(node_screen),
                         3.0_f32,
                         Color32::YELLOW,
                     );
@@ -2344,6 +2777,17 @@ impl App {
                 spatial_depth::Layer::SelectedElements,
             );
         }
+        if compact || touch_navigation {
+            self.paint_spatial_source_lines(&painter, &project, rect, &depth_points);
+            self.paint_spatial_axis_labels(&painter, rect, &project, occlusion.as_ref());
+            if let Some((points, _)) = projection.into_inner() {
+                self.spatial.projected = points;
+                self.spatial.projected_owner = Some(draw);
+            } else {
+                self.spatial.projected = spare.into_inner();
+            }
+            return;
+        }
         let fe_hit = if !legend_clicked
             && mesh.is_some()
             && self.fe_selection.enabled.iter().any(|x| *x)
@@ -2352,24 +2796,53 @@ impl App {
             && self.mode.is_none()
             && self.drag.is_none()
             && self.clipboard_op.is_none()
+            && self.property_copy.is_none()
             && response.clicked_by(egui::PointerButton::Primary)
         {
             response
                 .interact_pointer_pos()
-                .and_then(|p| self.fe_pick_3d(p, scene, &draw.surfaces, &draw.beams, &projected))
+                .and_then(|p| self.fe_pick_3d(p, scene, &draw.surfaces, &draw.beams, projected()))
         } else {
             None
         };
+        // Pointer operations run only after navigation stops, when the full
+        // projection was prepared before drawing the scene.
+        let input_points = projection
+            .get()
+            .map_or(&[][..], |(points, _)| points.as_slice());
         let measuring = !legend_clicked
             && self.spatial_measurements(
                 ui,
                 &response,
                 rect,
                 &project,
-                &projected,
+                input_points,
+                &depth_points,
                 occlusion.as_ref(),
                 !over_projection_panel && !camera_busy,
             );
+        if self.cad_edit.operation.is_some() {
+            self.paint_spatial_source_lines(&painter, &project, rect, &depth_points);
+            let pointer = response
+                .hover_pos()
+                .filter(|_| !over_projection_panel && !camera_busy);
+            self.cad_canvas(
+                ui,
+                &response,
+                rect,
+                pointer,
+                &project,
+                &|p, z| spatial_edit::plane_camera(&project, z).map(|camera| camera.world(p, rect)),
+                occlusion.as_ref(),
+            );
+            if let Some((points, _)) = projection.into_inner() {
+                self.spatial.projected = points;
+                self.spatial.projected_owner = Some(draw);
+            } else {
+                self.spatial.projected = spare.into_inner();
+            }
+            return;
+        }
         let editing_foundation = !legend_clicked
             && !measuring
             && !over_projection_panel
@@ -2391,16 +2864,25 @@ impl App {
             && self.fe_selection.pick(fe_hit, ui.input(|i| i.modifiers));
         self.paint_spatial_source_lines(&painter, &project, rect, &depth_points);
         self.paint_spatial_axis_labels(&painter, rect, &project, occlusion.as_ref());
+        if !over_projection_panel
+            && !camera_busy
+            && self.scaling_op.is_none()
+            && self.drag.is_none()
+            && self.mode.is_none()
+        {
+            self.paint_view_polar_hover(ui, rect, response.hover_pos(), &project, input_points);
+        }
         if !fe_clicked
             && !legend_clicked
             && !over_projection_panel
             && !camera_busy
             && !editing_load
             && !measuring
-            && !self.spatial_construction(ui, &response, rect, &project, &projected)
+            && !self.spatial_construction(ui, &response, rect, &project, input_points)
         {
-            if !self.spatial_underlay_edit(ui, &response, rect, &project, &projected)
-                && !self.spatial_edit(ui, &response, rect, &project, &projected)
+            if self.property_copy.is_some()
+                || (!self.spatial_underlay_edit(ui, &response, rect, &project, input_points)
+                    && !self.spatial_edit(ui, &response, rect, &project, input_points))
             {
                 self.spatial_source_interaction(
                     ui,
@@ -2408,7 +2890,7 @@ impl App {
                     rect,
                     &project,
                     center[2],
-                    &projected,
+                    input_points,
                     occlusion.as_ref(),
                 );
             }
@@ -2421,6 +2903,12 @@ impl App {
                 Pos2::new(f32::INFINITY, f32::INFINITY)
             }
         });
+        self.paint_thickness_values(&painter, rect, |point| {
+            let (at, depth) = project(point);
+            (self.sections.contains(point)
+                && occlusion.as_ref().is_none_or(|o| o.visible(at, depth)))
+            .then_some((at, depth))
+        });
         // Legends cover every scene pass, including late GPU overlays such as intersections.
         if self.shape_legend(&painter, rect) {
         } else if let Some((index, range)) = summation_legend {
@@ -2432,7 +2920,26 @@ impl App {
         } else {
             self.schema_legend(&painter, rect);
         }
-        self.spatial.projected = projected;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(smoke), Some(start), Some((preparation, hull))) =
+            (&mut self.spatial.orbit_smoke, orbit_start, orbit_prep)
+        {
+            smoke.record(
+                rect,
+                scene_nodes,
+                draw.nodes.len(),
+                hull,
+                projection.get().is_some(),
+                preparation,
+                start.elapsed(),
+            );
+        }
+        if let Some((points, _)) = projection.into_inner() {
+            self.spatial.projected = points;
+            self.spatial.projected_owner = Some(draw);
+        } else {
+            self.spatial.projected = spare.into_inner();
+        }
     }
 }
 
@@ -2442,8 +2949,6 @@ impl App {
         _painter: &egui::Painter,
         rect: Rect,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
-        _projected: &[(Pos2, f64)],
-        _scene: &shell::Scene,
         scale: f64,
         builder: &mut spatial_depth::Builder,
     ) {
@@ -2530,12 +3035,12 @@ impl App {
             );
         }
     }
-    fn spatial_load_labels(
+    fn spatial_load_labels<'a>(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
-        projected: &[(Pos2, f64)],
+        projected: &impl Fn() -> &'a [(Pos2, f64)],
         scene: &shell::Scene,
     ) -> Option<u64> {
         if !self.load_values_visible() {
@@ -2576,9 +3081,10 @@ impl App {
                 spatial_loads::offset(self, c)
             };
             let z = self.source_heights(c)[0] + offset[2];
-            let mut points = c.load_label_positions();
+            let mut points = self.displayed_load_label_positions(c);
             if c.kind == Kind::LoadArea {
-                let triangles = self.cached_load_fill(c);
+                let fill = self.cached_load_fill(c);
+                let triangles = &fill.triangles;
                 if triangles.is_empty() {
                     continue;
                 }
@@ -2680,7 +3186,8 @@ impl App {
                 source.load = None;
                 let mut points = source.load_label_positions();
                 if c.kind == Kind::Slab {
-                    let triangles = self.cached_load_fill(&source);
+                    let fill = self.cached_load_fill(&source);
+                    let triangles = &fill.triangles;
                     if triangles.is_empty() {
                         continue;
                     }
@@ -2722,7 +3229,7 @@ impl App {
                 .cmp(&selected(a.4))
                 .then_with(|| b.1.total_cmp(&a.1))
         });
-        let occlusion = spatial_results::Occlusion::new_visible(rect, scene, projected, self);
+        let occlusion = spatial_results::Occlusion::new_visible(rect, scene, projected(), self);
         let pointer = painter.ctx().pointer_hover_pos();
         let mut hit = None::<(u64, f64)>;
         let mut occupied = std::collections::HashSet::new();
@@ -2873,7 +3380,7 @@ fn same_source_contour_geometry(a: &Contour, b: &Contour) -> bool {
         && a.parent == b.parent
         && a.points == b.points
         && a.curves == b.curves
-        && a.placement.same_except_movement_lock(&b.placement)
+        && a.placement.same_mesh_geometry(&b.placement)
         && (!matches!(a.kind, Kind::Beam | Kind::Column) || a.column_angle == b.column_angle)
         && a.support_open == b.support_open
 }
@@ -2943,20 +3450,18 @@ fn refresh_source_column_positions(
 fn beam_screen_points(
     beam: &shell::BeamGeometry,
     scene: &shell::Scene,
-    projected: &[(Pos2, f64)],
+    node_screen: &impl Fn(usize) -> (Pos2, f64),
     project: &impl Fn([f64; 3]) -> (Pos2, f64),
 ) -> [(Pos2, f64); 2] {
     let arm = beam.rigid_arm(&scene.xyz).unwrap_or([0.; 3]);
     beam.nodes.map(|n| {
+        let point = node_screen(n);
         if arm == [0.; 3] {
-            return projected[n];
+            return point;
         }
         let base = project(scene.xyz[n]);
         let offset = project(std::array::from_fn(|a| scene.xyz[n][a] + arm[a]));
-        (
-            offset.0 + (projected[n].0 - base.0),
-            offset.1 + projected[n].1 - base.1,
-        )
+        (offset.0 + (point.0 - base.0), offset.1 + point.1 - base.1)
     })
 }
 fn source_scene(contours: &[Contour], settings: &shell::Settings) -> Result<shell::Scene, String> {
@@ -3092,6 +3597,7 @@ fn source_scene_at(
                 },
             );
             scene.beams.push(shell::BeamGeometry {
+                end_releases: [0; 2],
                 rigid_offset_mm: [0.; 2],
                 roll_angle_rad: contour.column_angle,
                 id: contour.id,
@@ -3107,6 +3613,67 @@ fn source_scene_at(
 #[cfg(test)]
 mod source_geometry_tests {
     use super::*;
+    #[test]
+    fn area_load_outline_follows_vertex_edit_without_changing_selection() {
+        let mut app = App::new_project();
+        app.spatial.enabled = true;
+        app.show_loads = true;
+        for (kind, a, b) in [
+            (Kind::Slab, [0., 0.], [2000., 2000.]),
+            (Kind::LoadArea, [200., 200.], [1000., 600.]),
+        ] {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click(a, false);
+            app.sketch_click(b, false);
+        }
+        let index = app
+            .contours
+            .iter()
+            .position(|c| c.kind == Kind::LoadArea)
+            .unwrap();
+        let id = app.contours[index].id;
+        app.select_only(Some(id));
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App| {
+            app.start_load_fill_frame();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                },
+            );
+            app.spatial
+                .depth_cache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .vertices
+                .clone()
+        };
+        let highlighted = |vertices: &[spatial_depth::Vertex]| {
+            vertices
+                .iter()
+                .filter(|v| v.color == Color32::YELLOW.to_normalized_gamma_f32())
+                .map(|v| v.position)
+                .collect::<Vec<_>>()
+        };
+        let before = frame(&mut app);
+        assert!(!highlighted(&before).is_empty());
+        assert!(std::sync::Arc::ptr_eq(&before, &frame(&mut app)));
+        let source_revision = app.spatial.source_revision;
+
+        app.contours[index].points[0] = [420., 400.];
+        app.invalidate_scene_buffers(); // the same invalidation as in a 3D drag
+        let after = frame(&mut app);
+        assert!(app.is_selected(id));
+        assert_eq!(app.spatial.source_revision, source_revision);
+        assert_ne!(highlighted(&after), highlighted(&before));
+    }
+
     #[test]
     fn geometry_updates_keep_locked_edit_camera_until_manual_fit() {
         let mut view = View::default();

@@ -185,6 +185,12 @@ impl App {
         self.sync_combination_result();
     }
     pub(super) fn combination_controls(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Сочетания нагрузок")
+            .default_open(false)
+            .show(ui, |ui| self.combination_table(ui, 300.));
+    }
+
+    pub(super) fn combination_table(&mut self, ui: &mut egui::Ui, max_height: f32) {
         // Stable load-case IDs prevent rename/reorder from changing a coefficient.
         for combo in &mut self.combinations {
             for case in &self.load_cases {
@@ -193,104 +199,96 @@ impl App {
         }
         let mut remove = None;
         let mut coefficients_changed = false;
-        egui::CollapsingHeader::new("Сочетания нагрузок")
-            .default_open(false)
+        if ui.button("Добавить сочетание").clicked() {
+            self.combinations.push(Combination::new(
+                self.next_combination,
+                self.load_cases.iter().map(|c| c.id),
+            ));
+            self.next_combination += 1;
+        }
+        egui::ScrollArea::both()
+            .id_salt("combination_scroll")
+            .max_height(max_height)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                if ui.button("Добавить сочетание").clicked() {
-                    self.combinations.push(Combination::new(
-                        self.next_combination,
-                        self.load_cases.iter().map(|c| c.id),
-                    ));
-                    self.next_combination += 1;
-                }
-                egui::ScrollArea::both()
-                    .id_salt("combination_scroll")
-                    .max_height(300.)
-                    .auto_shrink([false, true])
+                let min_case_width = 115.;
+                let min_combination_width = 78.;
+                let count = self.combinations.len() as f32;
+                let cell_width = ui.available_width() - ui.spacing().item_spacing.x * count;
+                let case_width = if count == 0. {
+                    cell_width.max(min_case_width)
+                } else {
+                    (cell_width * 0.4)
+                        .min(cell_width - min_combination_width * count)
+                        .max(min_case_width)
+                };
+                let combination_width =
+                    ((cell_width - case_width) / count.max(1.)).max(min_combination_width);
+                let row_height = ui.spacing().interact_size.y;
+                egui::Grid::new("combination_table")
+                    .striped(true)
                     .show(ui, |ui| {
-                        let min_case_width = 115.;
-                        let min_combination_width = 78.;
-                        let count = self.combinations.len() as f32;
-                        let cell_width = ui.available_width() - ui.spacing().item_spacing.x * count;
-                        let case_width = if count == 0. {
-                            cell_width.max(min_case_width)
-                        } else {
-                            (cell_width * 0.4)
-                                .min(cell_width - min_combination_width * count)
-                                .max(min_case_width)
-                        };
-                        let combination_width =
-                            ((cell_width - case_width) / count.max(1.)).max(min_combination_width);
-                        let row_height = ui.spacing().interact_size.y;
-                        egui::Grid::new("combination_table")
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.allocate_space(egui::vec2(case_width, row_height));
-                                for combo in &self.combinations {
-                                    ui.push_id(("remove_combination", combo.id), |ui| {
-                                        if ui
-                                            .small_button("−")
-                                            .on_hover_text("Удалить сочетание")
-                                            .clicked()
-                                        {
-                                            remove = Some(combo.id);
-                                        }
-                                    });
-                                }
-                                ui.end_row();
-                                ui.add_sized(
-                                    [case_width, row_height],
-                                    egui::Label::new("Загружение").halign(egui::Align::LEFT),
-                                );
-                                for combo in &mut self.combinations {
-                                    let id = ui.id().with(("combination_name", combo.id));
-                                    let mut name = if combo.name.is_empty()
-                                        && !ui.memory(|m| m.has_focus(id))
-                                    {
-                                        combo.id.to_string()
-                                    } else {
-                                        combo.name.clone()
-                                    };
-                                    if ui
-                                        .add_sized(
-                                            [combination_width, row_height],
-                                            egui::TextEdit::singleline(&mut name)
-                                                .id(id)
-                                                .char_limit(100)
-                                                .desired_width(combination_width),
-                                        )
-                                        .changed()
-                                    {
-                                        combo.name = name;
-                                    }
-                                }
-                                ui.end_row();
-                                for case in &self.load_cases {
-                                    ui.add_sized(
-                                        [case_width, row_height],
-                                        egui::Label::new(case.display_name())
-                                            .halign(egui::Align::LEFT)
-                                            .truncate(),
-                                    );
-                                    for combo in &mut self.combinations {
-                                        ui.push_id((combo.id, case.id), |ui| {
-                                            coefficients_changed |= ui
-                                                .add_sized(
-                                                    [combination_width, row_height],
-                                                    egui::DragValue::new(
-                                                        combo
-                                                            .coefficients
-                                                            .entry(case.id)
-                                                            .or_insert(1.),
-                                                    )
-                                                    .speed(0.05),
-                                                )
-                                                .changed();
-                                        });
-                                    }
-                                    ui.end_row();
+                        ui.allocate_space(egui::vec2(case_width, row_height));
+                        for combo in &self.combinations {
+                            ui.push_id(("remove_combination", combo.id), |ui| {
+                                if ui
+                                    .small_button("−")
+                                    .on_hover_text("Удалить сочетание")
+                                    .clicked()
+                                {
+                                    remove = Some(combo.id);
                                 }
                             });
+                        }
+                        ui.end_row();
+                        ui.add_sized(
+                            [case_width, row_height],
+                            egui::Label::new("Загружение").halign(egui::Align::LEFT),
+                        );
+                        for combo in &mut self.combinations {
+                            let id = ui.id().with(("combination_name", combo.id));
+                            let mut name =
+                                if combo.name.is_empty() && !ui.memory(|m| m.has_focus(id)) {
+                                    combo.id.to_string()
+                                } else {
+                                    combo.name.clone()
+                                };
+                            if ui
+                                .add_sized(
+                                    [combination_width, row_height],
+                                    egui::TextEdit::singleline(&mut name)
+                                        .id(id)
+                                        .char_limit(100)
+                                        .desired_width(combination_width),
+                                )
+                                .changed()
+                            {
+                                combo.name = name;
+                            }
+                        }
+                        ui.end_row();
+                        for case in &self.load_cases {
+                            ui.add_sized(
+                                [case_width, row_height],
+                                egui::Label::new(case.display_name())
+                                    .halign(egui::Align::LEFT)
+                                    .truncate(),
+                            );
+                            for combo in &mut self.combinations {
+                                ui.push_id((combo.id, case.id), |ui| {
+                                    coefficients_changed |= ui
+                                        .add_sized(
+                                            [combination_width, row_height],
+                                            egui::DragValue::new(
+                                                combo.coefficients.entry(case.id).or_insert(1.),
+                                            )
+                                            .speed(0.05),
+                                        )
+                                        .changed();
+                                });
+                            }
+                            ui.end_row();
+                        }
                     });
             });
         if let Some(id) = remove {
@@ -371,7 +369,7 @@ impl App {
             ui.add(egui::Label::new(&self.combination_error).wrap());
         }
     }
-    fn view_weights(&self) -> Result<Vec<(u64, f64)>, String> {
+    pub(super) fn view_weights(&self) -> Result<Vec<(u64, f64)>, String> {
         if self.result_by_combinations {
             self.combinations
                 .iter()
@@ -624,6 +622,15 @@ impl App {
                 "{caption} · {}",
                 if self.iso_displacements {
                     "Изополя"
+                } else {
+                    "Мозаика"
+                }
+            )
+        } else if (17..=22).contains(&self.result_field) {
+            format!(
+                "{caption} · {}",
+                if self.beam_diagrams.enabled() {
+                    "Эпюры"
                 } else {
                     "Мозаика"
                 }

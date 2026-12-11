@@ -33,6 +33,11 @@ pub(super) fn result_label(
     painter.galley(min + egui::vec2(4., 2.), galley, style.ink());
     area
 }
+
+pub(super) fn static_deformation_settings(ctx: &egui::Context) -> (bool, f64) {
+    ctx.data(|data| data.get_temp(egui::Id::new("static_deformation")))
+        .unwrap_or((false, 100.))
+}
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct NonlinearOptions {
@@ -411,6 +416,7 @@ impl App {
         displacement_field(self.result_field) && !self.iso_displacements
     }
     pub(super) fn result_display_controls(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.show_result_values, "Значения");
             if self.punching_view.is_some() {
@@ -418,6 +424,26 @@ impl App {
             }
             if self.result_field == 15 {
                 ui.label("Изополя");
+            } else if (17..=22).contains(&self.result_field) {
+                egui::ComboBox::from_id_salt("beam_result_display_mode")
+                    .width(85.)
+                    .selected_text(if self.beam_diagrams.enabled() {
+                        "Эпюры"
+                    } else {
+                        "Мозаика"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.beam_diagrams.mode,
+                            beam_diagrams::Mode::Mosaic,
+                            "Мозаика",
+                        );
+                        ui.selectable_value(
+                            &mut self.beam_diagrams.mode,
+                            beam_diagrams::Mode::Diagram,
+                            "Эпюры",
+                        );
+                    });
             } else if displacement_field(self.result_field) || self.result_has_element_field() {
                 let mode = if displacement_field(self.result_field) {
                     &mut self.iso_displacements
@@ -426,6 +452,14 @@ impl App {
                 };
                 mosaic_mode_control(ui, "result_display_mode", mode);
             }
+        });
+        if (17..=22).contains(&self.result_field) && self.beam_diagrams.enabled() {
+            ui.horizontal(|ui| {
+                ui.label("Высота эпюры, мм");
+                ui.add(egui::DragValue::new(&mut self.beam_diagrams.height_mm).speed(10.).range(10. ..=100_000.))
+                    .on_hover_text("Высота ординаты при наибольшем по модулю усилии текущего вида. Цвет соответствует шкале; знак определяет сторону от оси стержня.");
+            });
+        }
         });
     }
     pub(super) fn force_result_factor(&self) -> f64 {
@@ -526,18 +560,14 @@ impl App {
             return;
         }
         let values = if self.result_field == 7 {
-            let factor = self.force_result_factor();
             let mut seen = std::collections::HashSet::new();
-            self.selected_result()
-                .unwrap()
-                .loads_kn_m2
+            let case = self.selected_result().unwrap();
+            case.loads_kn_m2
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| self.area_load_visible(*i))
-                .map(|(i, _)| {
-                    self.result_element_value(self.selected_result().unwrap(), i) * factor
-                })
-                .filter(|value| value.is_finite() && seen.insert(value.to_bits()))
+                .filter_map(|(i, _)| self.area_mosaic_value(case, i))
+                .filter(|value| seen.insert(value.to_bits()))
                 .collect()
         } else {
             self.load_mosaic_shapes().iter().map(|s| s.value).collect()
@@ -606,7 +636,7 @@ impl App {
         self.sync_load_scale();
         self.sync_variant_scale();
         egui::CollapsingHeader::new("Шкала")
-            .default_open(false)
+            .default_open(self.smoke && beam_diagrams::active(self))
             .show(ui, |ui| {
                 let Some(_case) = self.selected_result() else {
                     ui.label("Шкала доступна после расчёта.");
@@ -638,6 +668,9 @@ impl App {
         rect: Rect,
         pointer: Option<Pos2>,
     ) {
+        self.paint_thickness_values(painter, rect, |[x, y, _]| {
+            Some((self.camera.screen([x, y], rect), 0.))
+        });
         self.schema_legend(painter, rect);
         if !self.show_results {
             return;
@@ -664,7 +697,9 @@ impl App {
         let Some(case) = self.selected_result() else {
             return;
         };
-        let auto = self.result_range_cached().unwrap();
+        let Some(auto) = self.result_range_cached() else {
+            return;
+        };
         let scale = &self.result_scales[self.result_field];
         let factor = self.result_display_factor();
         let support_nodes = self.support_node_indices();
@@ -872,6 +907,8 @@ impl App {
             } else {
                 (0..3).map(|j| l[j] * values[i][j]).sum()
             }
+        } else if self.result_field == 7 {
+            self.area_mosaic_value(case, i)?
         } else {
             self.result_element_value(case, i) * self.result_display_factor()
         };
@@ -1154,18 +1191,20 @@ impl App {
                 if calculated && self.selected_result().is_some() && self.fe_mesh.is_some() {
                     ui.horizontal(|ui| {
                         let id = egui::Id::new("static_deformation");
-                        let (mut enabled, mut scale) = ui
-                            .ctx()
-                            .data(|data| data.get_temp::<(bool, f64)>(id).unwrap_or((false, 100.)));
+                        let (mut enabled, mut scale) = static_deformation_settings(ui.ctx());
                         if ui
                             .selectable_label(enabled, "Δ")
-                            .on_hover_text("Деформированная схема в 3D")
+                            .on_hover_text("Деформированная схема в 3D. Выбранные перемещения показываются на смещённых узлах.")
                             .clicked()
                         {
                             enabled = !enabled;
                             if enabled {
+                                self.spatial.enabled = true;
                                 ui.ctx().data_mut(|d| {
-                                    d.remove::<ModalView>(egui::Id::new("modal_view"))
+                                    d.remove::<ModalView>(egui::Id::new("modal_view"));
+                                    if self.show_results && displacement_field(self.result_field) {
+                                        d.insert_temp(egui::Id::new("deformation_only"), true);
+                                    }
                                 });
                             }
                         }
@@ -1174,7 +1213,7 @@ impl App {
                                 .range(1. ..=10000.)
                                 .prefix("× "),
                         )
-                        .on_hover_text("Масштаб перемещений в 3D");
+                        .on_hover_text("Множитель геометрического смещения. Значения на шкале сохраняются в расчётных единицах.");
                         Self::deformation_display_mode(ui);
                         ui.ctx()
                             .data_mut(|data| data.insert_temp(id, (enabled, scale)));
@@ -1183,7 +1222,7 @@ impl App {
             });
         if has_beams {
             egui::CollapsingHeader::new("Стержни")
-                .default_open(false)
+                .default_open(self.smoke && beam_diagrams::active(self))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (label, field) in [("N", 17), ("Qz", 22), ("Qy", 21)] {
@@ -1936,6 +1975,7 @@ impl App {
             if self.analysis.is_some() && self.analysis_job.is_none() && self.alternative_job.is_none() {
                 ui.horizontal(|ui|{self.reinforcement_controls(ui);});
             }
+            self.column_reinforcement_button(ui);
             self.reinforcement_progress(ui);
             if self.analysis_job.is_some()||self.alternative_job.is_some(){
                 let stage=if self.solver_cancellation_requested() {"Остановка расчёта…".into()} else {self.solver_progress.lock().unwrap().last().map(|p|p.0.clone()).unwrap_or_else(||"Запуск расчёта".into())};

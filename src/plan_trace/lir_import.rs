@@ -2,6 +2,12 @@
 use super::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+#[path = "lir_job.rs"]
+mod job;
+#[path = "lir_line_chain.rs"]
+mod line_chain;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use job::{lir_worker_read, lir_worker_recover};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Source {
     pub name: String,
@@ -23,6 +29,7 @@ pub(super) struct SoilSource {
     pub c2: f64,
     pub rz_text: String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Recovered {
     pub contours: Vec<Contour>,
     pub building: building::Building,
@@ -215,6 +222,13 @@ fn beam_chains(
     segments: Vec<([Point; 2], u32)>,
     tolerance: f64,
 ) -> Vec<(Vec<Point>, Vec<u32>, bool)> {
+    trace_chains(segments, tolerance, None)
+}
+fn trace_chains(
+    segments: Vec<([Point; 2], u32)>,
+    tolerance: f64,
+    protected: Option<&BTreeSet<Key>>,
+) -> Vec<(Vec<Point>, Vec<u32>, bool)> {
     let mut adjacent = BTreeMap::<Key, Vec<usize>>::new();
     let mut coordinates = BTreeMap::new();
     let edges = segments.iter().map(|(p, _)| p.map(key)).collect::<Vec<_>>();
@@ -259,8 +273,21 @@ fn beam_chains(
             e = following;
         }
         let closed = path.len() > 2 && path.first() == path.last();
-        let path = if closed {
+        if closed {
             path.pop();
+        }
+        let path = if let Some(protected) = protected {
+            let mask = path
+                .iter()
+                .map(|&p| protected.contains(&key(p)))
+                .collect::<Vec<_>>();
+            let simplified = line_chain::simplify(path.clone(), closed, tolerance, &mask);
+            if closed && model::valid(&simplified).is_err() {
+                path
+            } else {
+                simplified
+            }
+        } else if closed {
             simple_with(path, tolerance)
         } else {
             simple_open(path, tolerance)
@@ -314,7 +341,8 @@ fn union_loops_with(cells: &[Vec<Point>], tolerance: f64) -> Vec<Vec<Point>> {
 }
 fn union_polygons_with(cells: &[Vec<Point>], tolerance: f64) -> Vec<(Vec<Point>, Vec<Vec<Point>>)> {
     use mini_fem::geo::{
-        algorithm::orient::Direction, unary_union, Coord, LineString, Orient, Polygon,
+        algorithm::{orient::Direction, Validation},
+        unary_union, Area, BooleanOps, Coord, LineString, Orient, Polygon,
     };
     let polygons = cells
         .iter()
@@ -329,7 +357,7 @@ fn union_polygons_with(cells: &[Vec<Point>], tolerance: f64) -> Vec<(Vec<Point>,
             Polygon::new(LineString::new(p), vec![]).orient(Direction::Default)
         })
         .collect::<Vec<_>>();
-    let ring = |line: &LineString<f64>, positive| {
+    let ring = |line: &LineString<f64>, positive, tolerance| {
         let mut points = line.0.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>();
         if points.first() == points.last() {
             points.pop();
@@ -344,15 +372,45 @@ fn union_polygons_with(cells: &[Vec<Point>], tolerance: f64) -> Vec<(Vec<Point>,
     unary_union(&polygons)
         .0
         .into_iter()
-        .filter_map(|polygon| {
-            Some((
-                ring(polygon.exterior(), true)?,
-                polygon
-                    .interiors()
+        .filter_map(|source| {
+            let build = |tolerance| -> Option<(Vec<Point>, Vec<Vec<Point>>)> {
+                Some((
+                    ring(source.exterior(), true, tolerance)?,
+                    source
+                        .interiors()
+                        .iter()
+                        .filter_map(|line| ring(line, false, tolerance))
+                        .collect(),
+                ))
+            };
+            let as_polygon = |points: &[Point]| {
+                let mut ring = points
                     .iter()
-                    .filter_map(|line| ring(line, false))
-                    .collect(),
-            ))
+                    .map(|p| Coord { x: p[0], y: p[1] })
+                    .collect::<Vec<_>>();
+                ring.push(ring[0]);
+                Polygon::new(LineString::new(ring), vec![])
+            };
+            // Simplifying outer/inner rings independently can move a shallow
+            // exterior corner across a nearby opening. Validate them together;
+            // reduce simplification for this region, preserving every opening.
+            for step in [tolerance, tolerance.min(0.01), 0.] {
+                let (outer, holes) = build(step)?;
+                let shell = as_polygon(&outer);
+                let cuts = holes.iter().map(|h| as_polygon(h)).collect::<Vec<_>>();
+                let valid = cuts
+                    .iter()
+                    .all(|h| h.difference(&shell).unsigned_area() < 1e-6)
+                    && Polygon::new(
+                        shell.exterior().clone(),
+                        cuts.iter().map(|h| h.exterior().clone()).collect(),
+                    )
+                    .is_valid();
+                if valid || step == 0. {
+                    return Some((outer, holes));
+                }
+            }
+            None
         })
         .collect()
 }
@@ -767,7 +825,7 @@ pub(super) fn recover_for_export_check(
     )?;
     println!("LIR: restoring stamps and physical loads");
     append_stamp_loads(&mut result, &stamps, None);
-    append_uniform_loads(&mut result, &model, &physical, None);
+    append_uniform_loads(&mut result, &model, &physical, None, 1.);
     Ok(result)
 }
 fn recover_options(
@@ -803,6 +861,32 @@ fn recover_with_vertical_tolerance(
     merge_tolerance_mm: f64,
     vertical_tolerance_mm: f64,
 ) -> Result<Recovered, String> {
+    recover_with_progress(
+        model,
+        name,
+        unit_mm,
+        units,
+        g,
+        round_mm,
+        selected_levels,
+        merge_tolerance_mm,
+        vertical_tolerance_mm,
+        &|_| {},
+    )
+}
+fn recover_with_progress(
+    model: &lir_asp_parser::Model,
+    name: String,
+    unit_mm: f64,
+    units: crate::plan_trace::loads::ForceUnits,
+    g: f64,
+    round_mm: Option<f64>,
+    selected_levels: Option<Vec<f64>>,
+    merge_tolerance_mm: f64,
+    vertical_tolerance_mm: f64,
+    progress: &dyn Fn(&str),
+) -> Result<Recovered, String> {
+    progress("Подготовка координат и уровней этажей…");
     if !vertical_tolerance_mm.is_finite() || vertical_tolerance_mm < 0. {
         return Err("Проверьте допуск отклонения от вертикали".into());
     }
@@ -954,6 +1038,7 @@ fn recover_with_vertical_tolerance(
     building.active = building.floors[0].id;
     building.validate()?;
     let floor_at = |z: f64| levels.partition_point(|&v| v <= z + 0.05).saturating_sub(1);
+    progress("Группировка КЭ плит и стен…");
     let mut plates = BTreeMap::<(usize, i64, u16), Plate>::new();
     let mut slabs_without_sections = 0;
     let mut walls = BTreeMap::<(usize, u16, usize), Wall>::new();
@@ -1042,6 +1127,7 @@ fn recover_with_vertical_tolerance(
     }
     // Fit one common plane to all original vertices, then project every cell in
     // that same basis. Reprojection never uses already rounded/projected data.
+    progress("Согласование плоскостей стен…");
     for (&(floor, _, _), w) in &mut walls {
         let points = w
             .source
@@ -1083,7 +1169,9 @@ fn recover_with_vertical_tolerance(
             "Для {walls_without_sections} стеновых КЭ жёсткость ЛИРА не подтверждена. Они объединены по геометрии с временной жёсткостью. Проверьте сечения и материалы перед расчётом."
         ));
     }
-    for ((floor, plane, property), plate) in plates {
+    let total = plates.len();
+    for (index, ((floor, plane, property), plate)) in plates.into_iter().enumerate() {
+        progress(&format!("Восстановление плит: {} / {total}", index + 1));
         let offset = plane as f64 / 100. - levels[floor];
         if offset.abs() > 0.05 {
             building.enabled = true;
@@ -1121,7 +1209,9 @@ fn recover_with_vertical_tolerance(
         }
     }
     let mut degenerate_walls = 0;
-    for ((floor, property, _), w) in walls {
+    let total = walls.len();
+    for (index, ((floor, property, _), w)) in walls.into_iter().enumerate() {
+        progress(&format!("Восстановление стен: {} / {total}", index + 1));
         let [floor_bottom, floor_top] = building.extent(floor as u64 + 1);
         // Summed cell areas can match the full extent when overlaps offset an opening.
         // The union preserves the actual uncovered area.
@@ -1195,6 +1285,7 @@ fn recover_with_vertical_tolerance(
     }
     // Vertical two-node bars can be recovered as storey columns. Retain their
     // source IDs; geometry and section decoding are independent capabilities.
+    progress("Восстановление балок и колонн…");
     let mut column_groups = BTreeMap::<(usize, u16, Key, i64), Vec<(f64, f64, u32)>>::new();
     let mut beam_groups = BTreeMap::<(usize, i64, u16, i64, i64), Vec<([Point; 2], u32)>>::new();
     let mut skipped_bars = 0;
@@ -1215,7 +1306,12 @@ fn recover_with_vertical_tolerance(
 
         let horizontal = (a[0] - b[0]).hypot(a[1] - b[1]);
         let rise = (a[2] - b[2]).abs();
-        if rise <= 0.05 && horizontal > 0.05 {
+        let releases = model
+            .bar_end_releases
+            .get(&e.id)
+            .copied()
+            .unwrap_or_default();
+        if rise <= 0.05 && horizontal > 0.05 && releases == [0; 2] {
             let z = (a[2] + b[2]) * 0.5;
             let floor = floor_at(z);
             let property = section_id(e);
@@ -1253,6 +1349,7 @@ fn recover_with_vertical_tolerance(
             beam.column_angle = inclined_beam_roll(a, b, angle);
             beam.name = format!("Балка LIR {}", e.id);
             beam.placement.beam_z_mm = Some(vec![a[2], b[2]]);
+            beam.placement.beam_releases = releases;
             building.enabled = true;
             building
                 .contour_floors
@@ -1280,6 +1377,39 @@ fn recover_with_vertical_tolerance(
             };
             let end = levels.get(floor + 1).map_or(hi, |&level| hi.min(level));
             if end - start > 0.05 {
+                if releases != [0; 2] {
+                    let (bottom, top, masks) = if a[2] <= b[2] {
+                        (a, b, releases)
+                    } else {
+                        (b, a, [releases[1], releases[0]])
+                    };
+                    let mut column = contour(id, Kind::Column, vec![[bottom[0], bottom[1]]], None);
+                    column.name = format!("Колонна LIR {}", e.id);
+                    column.column_angle = angle_key as f64 / 1e8;
+                    let floor_id = floor as u64 + 1;
+                    let [floor_bottom, floor_top] = building.extent(floor_id);
+                    column.placement.bottom.offset_mm = start - floor_bottom;
+                    column.placement.top.offset_mm = end - floor_top;
+                    column.placement.beam_releases = [
+                        if (start - bottom[2]).abs() <= 0.05 {
+                            masks[0]
+                        } else {
+                            0
+                        },
+                        if (end - top[2]).abs() <= 0.05 {
+                            masks[1]
+                        } else {
+                            0
+                        },
+                    ];
+                    building.enabled = true;
+                    building.contour_floors.insert(id, floor_id);
+                    definitions.insert(id, section_id(e));
+                    origins.insert(id, vec![e.id]);
+                    contours.push(column);
+                    id += 1;
+                    continue;
+                }
                 column_groups
                     .entry((
                         floor,
@@ -1373,6 +1503,7 @@ fn recover_with_vertical_tolerance(
             "Пропущено стержневых КЭ: {skipped_bars} (совпавшие узлы или вертикальный стержень высотой менее 100 мм)."
         ));
     }
+    progress("Назначение сечений и материалов…");
     let mut library = crate::plan_trace::stiffness::Library::default();
     let mut assigned = BTreeMap::new();
     if model.skipped_invalid > 0 {
@@ -1436,7 +1567,9 @@ fn recover_with_vertical_tolerance(
                     },
                 }
             } else {
-                if property != 0 || c.kind != Kind::Slab {
+                if let Some(p) = model.sections.get(&property).filter(|p| p.kind == 14) {
+                    notes.push(format!("Жёсткость LIR {property} «{}»: численные жёсткости типа 14 пока не преобразуются в физическое сечение; назначены временные параметры, требуется ручная проверка.", p.name));
+                } else if property != 0 || c.kind != Kind::Slab {
                     notes.push(format!("Жёсткость LIR {property}: параметры не распознаны, требуется проверить временные значения"));
                 }
                 if matches!(c.kind, Kind::Column | Kind::Beam) {
@@ -1445,11 +1578,27 @@ fn recover_with_vertical_tolerance(
                     Default::default()
                 }
             };
-            if let Err(e) = material.validate() {
+            let invalid_material = material.validate().err();
+            if let Some(e) = &invalid_material {
                 notes.push(format!(
                     "Жёсткость {property}: {e}; временные параметры требуют проверки"
                 ));
+                // A zero source E or limiting Poisson ratio must not replace
+                // verified dimensions/density with the default 200-mm section.
+                let original = material;
                 material = Default::default();
+                if original.e_mpa.is_finite() && original.e_mpa > 0. {
+                    material.e_mpa = original.e_mpa;
+                }
+                if original.nu.is_finite() && original.nu > -1. && original.nu < 0.5 {
+                    material.nu = original.nu;
+                }
+                if original.thickness_mm.is_finite() && original.thickness_mm > 0. {
+                    material.thickness_mm = original.thickness_mm;
+                }
+                if original.weight.value.is_finite() && original.weight.value >= 0. {
+                    material.weight = original.weight;
+                }
             }
             let entry = library.add(family, material);
             if let Some(p) = known {
@@ -1459,6 +1608,14 @@ fn recover_with_vertical_tolerance(
                     &p.name
                 };
                 library.entries.get_mut(&entry).unwrap().name = format!("{label} · LIR {property}");
+                if invalid_material.is_some() {
+                    library
+                        .entries
+                        .get_mut(&entry)
+                        .unwrap()
+                        .name
+                        .push_str(" · временные параметры");
+                }
                 library.colors.insert(entry, p.color);
                 if matches!(c.kind, Kind::Column | Kind::Beam) {
                     library.entries.get_mut(&entry).unwrap().width_mm =
@@ -1470,7 +1627,7 @@ fn recover_with_vertical_tolerance(
                     if property == 0 && matches!(c.kind, Kind::Slab | Kind::Support) {
                         format!("{} LIR · временная жёсткость", family.label())
                     } else {
-                        format!("{} LIR {property}", family.label())
+                        format!("{} LIR {property} · временная жёсткость", family.label())
                     };
                 if c.kind == Kind::Column {
                     library.entries.get_mut(&entry).unwrap().width_mm = 250.;
@@ -1482,6 +1639,7 @@ fn recover_with_vertical_tolerance(
         };
         library.assignments.insert(c.id, entry);
     }
+    progress("Восстановление областей основания…");
     let mut soil_count = 0usize;
     let mut imported_cells = 0usize;
     let mut next_soil = contours.iter().map(|c| c.id).max().unwrap_or(0) + 1;
@@ -2032,6 +2190,7 @@ fn append_uniform_loads(
     model: &lir_asp_parser::Model,
     report: &lir_asp_parser::physical_loads::Report,
     round_mm: Option<f64>,
+    merge_tolerance_mm: f64,
 ) {
     use crate::plan_trace::loads::{LoadCase, LoadData, Magnitude};
     use lir_asp_parser::physical_loads::TargetKind;
@@ -2139,12 +2298,10 @@ fn append_uniform_loads(
             .saturating_sub(1)
     };
     let mut skipped = 0usize;
+    let mut skipped_surfaces = BTreeMap::<u16, usize>::new();
+    let mut skipped_members = BTreeMap::<u16, usize>::new();
     for ((case, id, axis), q) in intensities {
         if q == 0. {
-            continue;
-        }
-        if !eligible.contains(&id) {
-            skipped += 1;
             continue;
         }
         let Some(e) = elements.get(&id) else {
@@ -2158,8 +2315,13 @@ fn append_uniform_loads(
             .collect::<Vec<_>>();
         let lo = p.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
         let hi = p.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
-        if hi - lo > 0.05 {
+        if !eligible.contains(&id) || hi - lo > 0.05 {
             skipped += 1;
+            if e.kind == 10 {
+                *skipped_members.entry(case).or_default() += 1;
+            } else if matches!(e.kind, 41 | 42 | 44) {
+                *skipped_surfaces.entry(case).or_default() += 1;
+            }
             continue;
         }
         let z = (lo + hi) * 0.5;
@@ -2278,8 +2440,36 @@ fn append_uniform_loads(
             }
         }
     }
+    // Build junctions across all intensities, so a branch carrying another q
+    // cannot disappear from a straight chain in this group.
+    let mut graphs = BTreeMap::<(usize, i64, u16, u8), BTreeMap<Key, BTreeSet<Key>>>::new();
+    for (&(floor, z, case, axis, _), segments) in &lines {
+        let graph = graphs.entry((floor, z, case, axis)).or_default();
+        for (ends, _) in segments {
+            let [a, b] = ends.map(key);
+            graph.entry(a).or_default().insert(b);
+            graph.entry(b).or_default().insert(a);
+        }
+    }
+    let junctions = graphs
+        .into_iter()
+        .map(|(group, graph)| {
+            (
+                group,
+                graph
+                    .into_iter()
+                    .filter_map(|(p, neighbours)| (neighbours.len() != 2).then_some(p))
+                    .collect::<BTreeSet<_>>(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut original_line_vertices = 0;
+    let mut compact_line_vertices = 0;
     for ((floor, z, case, axis, bits), segments) in lines {
-        for (points, ids, closed) in beam_chains(segments, 1e-6) {
+        let protected = &junctions[&(floor, z, case, axis)];
+        for (points, ids, closed) in trace_chains(segments, merge_tolerance_mm, Some(protected)) {
+            original_line_vertices += ids.len() + usize::from(!closed);
+            compact_line_vertices += points.len();
             let name = format!("Линейная LIR · загружение {case}");
             let mut c = contour(next, Kind::LoadLine, points, None);
             c.name = name.clone();
@@ -2302,6 +2492,11 @@ fn append_uniform_loads(
             next += 1;
             imported_line += 1;
         }
+    }
+    if imported_line > 0 {
+        recovered.source.notes.push(format!(
+            "Цепочки линейных нагрузок LIR: вершин {original_line_vertices} → {compact_line_vertices}; допуск {merge_tolerance_mm} мм. Разветвления и границы интенсивностей сохранены; изменение длины ограничено 0.0001%."
+        ));
     }
     let mut imported_point = 0;
     for ((case, id, axis), q) in nodal {
@@ -2379,8 +2574,27 @@ fn append_uniform_loads(
         imported_point += 1;
     }
     recovered.source.notes.push(format!("Физические нагрузки LIR: площадных {imported_area}, линейных {imported_line}, сосредоточенных {imported_point}; неподдержанных по геометрии/отметке записей {skipped}."));
+    let by_case = |counts: &BTreeMap<u16, usize>| {
+        counts
+            .iter()
+            .map(|(case, count)| format!("загружение {case}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !skipped_surfaces.is_empty() {
+        recovered.source.notes.push(format!("Не перенесены нагрузки по полю оболочек, не восстановленных как горизонтальные плиты FEM (включая стены и наклонные пластины). Число ненулевых компонент КЭ по загружениям: {}.", by_case(&skipped_surfaces)));
+    }
+    if !skipped_members.is_empty() {
+        recovered.source.notes.push(format!("Не перенесены линейные нагрузки на стержнях вне восстановленных горизонтальных балок FEM (включая колонны и наклонные участки). Число ненулевых компонент КЭ по загружениям: {}.", by_case(&skipped_members)));
+    }
     if !report.unsupported_counts.is_empty() {
         recovered.source.notes.push(format!("Физические записи иных типов/направлений не преобразованы в обычные нагрузки: {}. Коды 151–153 обрабатываются только через подтверждённые исходные штампы.",report.unsupported_counts.iter().map(|(code,n)|format!("{code}: {n}")).collect::<Vec<_>>().join(", ")));
+        if report.unsupported_counts.contains_key(&73) {
+            recovered.source.notes.push("Код LIR 73: трапециевидная нагрузка по площади с разными интенсивностями в вершинах. Её нельзя заменить одной постоянной интенсивностью; импорт этого воздействия пока не поддержан.".into());
+        }
+        if report.unsupported_counts.contains_key(&880) {
+            recovered.source.notes.push("Код LIR 880: температурное воздействие по полю КЭ. Запись прочитана отдельно от силовых нагрузок, но температурный расчёт в FEM пока не поддержан.".into());
+        }
     }
     if next > initial {
         recovered.source.notes.push("Соседние КЭ с одинаковой суммарной интенсивностью объединены по областям. Типы загружений и γ пока требуют проверки (γf=γl=1); перенесены числовые значения LIR без повторного применения коэффициентов.".into());
@@ -2422,16 +2636,10 @@ fn floor_plate_areas(preview: &Recovered) -> BTreeMap<i64, f64> {
 }
 
 enum Event {
-    Parsed(
-        Result<
-            (
-                lir_asp_parser::Model,
-                lir_asp_parser::stamp_loads::Report,
-                lir_asp_parser::physical_loads::Report,
-            ),
-            String,
-        >,
-    ),
+    Progress(String),
+    Parsed(Result<job::Parsed, String>),
+    Summary(job::Summary),
+    Failed(String),
     Recovered(Result<Recovered, String>),
 }
 
@@ -2513,44 +2721,20 @@ pub(super) struct Dialog {
     floor_choices: Option<Vec<(f64, bool, f64)>>,
     floor_sort: FloorSort,
     job: Option<mpsc::Receiver<Event>>,
+    summary: Option<job::Summary>,
+    stage: String,
+    started: Option<web_time::Instant>,
+    #[cfg(target_arch = "wasm32")]
+    worker: Option<job::browser::Handle>,
     error: String,
 }
-impl App {
-    pub(super) fn load_lir_path(&mut self, path: PathBuf, ctx: &egui::Context) {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        crate::plan_trace::platform::spawn(move || {
-            let result = crate::plan_trace::platform::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| {
-                    let model = lir_asp_parser::read_model(&b)?;
-                    let stamps = lir_asp_parser::stamp_loads::read(&b).unwrap_or_else(|error| {
-                        lir_asp_parser::stamp_loads::Report {
-                            stamps: vec![],
-                            notes: vec![format!("Нагрузки LIR не прочитаны: {error}")],
-                        }
-                    });
-                    let physical =
-                        lir_asp_parser::physical_loads::read_uniform(&b).unwrap_or_else(|error| {
-                            lir_asp_parser::physical_loads::Report::empty(format!(
-                                "Физические нагрузки LIR не прочитаны: {error}"
-                            ))
-                        });
-                    Ok((model, stamps, physical))
-                });
-            let _ = tx.send(Event::Parsed(result));
-            ctx.request_repaint();
-        });
-        self.lir_dialog = Some(Dialog {
+impl Dialog {
+    fn new(name: String, gravity: f64) -> Self {
+        Self {
             name,
             unit_mm: 1000.,
             units: crate::plan_trace::loads::ForceUnits::TonForce,
-            gravity: self.gravity,
+            gravity,
             round_coordinates: false,
             round_mm: 10.,
             merge_tolerance_mm: 1.,
@@ -2562,9 +2746,146 @@ impl App {
             preview: None,
             floor_choices: None,
             floor_sort: FloorSort::default(),
-            job: Some(rx),
+            job: None,
+            summary: None,
+            stage: "Чтение файла LIR…".into(),
+            started: Some(web_time::Instant::now()),
+            #[cfg(target_arch = "wasm32")]
+            worker: None,
             error: String::new(),
+        }
+    }
+    fn busy_ui(&self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Spinner::new().size(18.));
+            ui.label(&self.stage);
+            if let Some(started) = self.started {
+                let seconds = started.elapsed().as_secs();
+                ui.weak(if seconds < 60 {
+                    format!("{seconds} с")
+                } else {
+                    format!("{} мин {:02} с", seconds / 60, seconds % 60)
+                });
+            }
         });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    fn start_recovery(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let options = job::Options {
+            name: self.name.clone(),
+            unit: self.unit_mm,
+            units: self.units,
+            gravity: self.gravity,
+            rounding: self.round_coordinates.then_some(self.round_mm),
+            selected: self
+                .floor_choices
+                .as_ref()
+                .map(|v| v.iter().filter(|v| v.1).map(|v| v.0).collect()),
+            tolerance: self.merge_tolerance_mm,
+            vertical_tolerance: self.vertical_tolerance_mm,
+            loads: self.import_stamps,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let rx = {
+            let raw = self
+                .raw
+                .as_ref()
+                .ok_or("Сначала прочитайте файл LIR")?
+                .clone();
+            let stamps = self.stamps.clone();
+            let physical = self.physical.clone();
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            crate::plan_trace::platform::spawn(move || {
+                let progress = |stage: &str| {
+                    let _ = tx.send(Event::Progress(stage.into()));
+                    ctx.request_repaint();
+                };
+                let result = job::restore(
+                    &raw,
+                    stamps.as_deref(),
+                    physical.as_deref(),
+                    options,
+                    &progress,
+                );
+                let _ = tx.send(Event::Recovered(result));
+                ctx.request_repaint();
+            });
+            rx
+        };
+        #[cfg(target_arch = "wasm32")]
+        let rx = self
+            .worker
+            .as_mut()
+            .ok_or("Сначала прочитайте файл LIR")?
+            .recover(&options)?;
+        self.job = Some(rx);
+        self.preview = None;
+        self.error.clear();
+        self.stage = "Подготовка восстановления геометрии…".into();
+        self.started = Some(web_time::Instant::now());
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn smoke() -> Self {
+        let mut dialog = Self::new("Проверка индикатора импорта.lir".into(), 10.);
+        let (tx, rx) = mpsc::channel();
+        dialog.job = Some(rx);
+        std::thread::spawn(move || {
+            for i in 1..=100 {
+                if tx
+                    .send(Event::Progress(format!("Восстановление стен: {i} / 100")))
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+        dialog
+    }
+}
+impl App {
+    pub(super) fn load_lir_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut dialog = Dialog::new(name, self.gravity);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            dialog.job = Some(rx);
+            let ctx = ctx.clone();
+            crate::plan_trace::platform::spawn(move || {
+                let progress = |stage: &str| {
+                    let _ = tx.send(Event::Progress(stage.into()));
+                    ctx.request_repaint();
+                };
+                let result = crate::plan_trace::platform::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| job::parse(&bytes, &progress));
+                let _ = tx.send(Event::Parsed(result));
+                ctx.request_repaint();
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        match crate::plan_trace::platform::take_file(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| job::browser::Handle::read(bytes, ctx.clone()))
+        {
+            Ok((worker, rx)) => {
+                dialog.worker = Some(worker);
+                dialog.job = Some(rx);
+            }
+            Err(error) => {
+                dialog.error = error;
+                dialog.started = None;
+            }
+        }
+        self.lir_dialog = Some(dialog);
     }
     pub(super) fn lir_import_button(&mut self, ui: &mut egui::Ui) {
         if ui
@@ -2628,12 +2949,17 @@ impl App {
         let Some(mut dialog) = self.lir_dialog.take() else {
             return;
         };
-        if let Some(rx) = &dialog.job {
+        // Drain intermediate stages in one frame; a progress event must not end the job.
+        while let Some(rx) = &dialog.job {
             match rx.try_recv() {
+                Ok(Event::Progress(stage)) => dialog.stage = stage,
                 Ok(event) => {
                     dialog.job = None;
+                    dialog.started = None;
                     match event {
-                        Event::Parsed(Ok((raw, stamps, physical))) => {
+                        Event::Parsed(Ok(parsed)) => {
+                            dialog.summary = Some(job::Summary::new(&parsed));
+                            let (raw, stamps, physical) = parsed;
                             dialog.raw = Some(Arc::new(raw));
                             dialog.stamps = Some(Arc::new(stamps));
                             dialog.physical = Some(Arc::new(physical));
@@ -2664,14 +2990,20 @@ impl App {
                             }
                             dialog.preview = Some(preview);
                         }
-                        Event::Parsed(Err(e)) | Event::Recovered(Err(e)) => dialog.error = e,
+                        Event::Summary(summary) => dialog.summary = Some(summary),
+                        Event::Parsed(Err(e)) | Event::Recovered(Err(e)) | Event::Failed(e) => {
+                            dialog.error = e
+                        }
+                        Event::Progress(_) => unreachable!(),
                     }
+                    break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     dialog.job = None;
-                    dialog.error = "Поток импорта прерван".into();
+                    dialog.started = None;
+                    dialog.error = "Фоновый импорт прерван".into();
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         let mut close = false;
@@ -2685,17 +3017,16 @@ impl App {
                     if ui.button("Закрыть").clicked(){close=true;}
                 });
             });
-            if dialog.job.is_some(){ui.horizontal(|ui|{ui.spinner();ui.label("Чтение и восстановление геометрии…");});}
+            if dialog.job.is_some(){dialog.busy_ui(ui);}
             else if dialog.preview.is_some(){ui.colored_label(Color32::LIGHT_BLUE,"Восстановление завершено. Проверьте отчёт и нажмите «Создать схему».");}
             else if !dialog.error.is_empty(){ui.colored_label(Color32::LIGHT_RED,"Восстановление не завершено. Подробности ниже.");}
             else{ui.label("Проверьте параметры и нажмите «Восстановить объекты».");}
             ui.separator();
             egui::ScrollArea::vertical().id_salt("lir_import_body").max_height((ctx.screen_rect().height()-220.).clamp(80.,560.)).auto_shrink([false,true]).show(ui,|ui| {
                 ui.label(&dialog.name);
-                if let Some(raw)=&dialog.raw {
-                    ui.label(format!("Узлов: {} · распознанных КЭ: {} · отключённых: {}",raw.nodes.len(),raw.elements.len(),raw.inactive_elements));
-                    let skipped:usize=raw.skipped_unknown.values().sum();
-                    if skipped>0 {ui.label(format!("Пропущено КЭ с нераспознанным типом: {skipped}"));}
+                if let Some(summary)=&dialog.summary {
+                    ui.label(format!("Узлов: {} · распознанных КЭ: {} · отключённых: {}",summary.nodes,summary.elements,summary.inactive));
+                    if summary.skipped>0 {ui.label(format!("Пропущено КЭ с нераспознанным типом: {}",summary.skipped));}
                 }
                 ui.add_enabled_ui(dialog.job.is_none(),|ui| {
                     let old=(dialog.unit_mm,dialog.units,dialog.gravity,dialog.round_coordinates,dialog.round_mm,dialog.merge_tolerance_mm,dialog.vertical_tolerance_mm);
@@ -2741,13 +3072,12 @@ impl App {
                     }
                     ui.small("Единицы LIR задаются явно. Толщина распознанных жёсткостей типа 36 хранится в см; E — в выбранных единицах усилий/м².");
                     if ui.checkbox(&mut dialog.import_stamps,"Импортировать нагрузки и загружения").changed(){dialog.preview=None;}
-                    if let Some(stamps)=&dialog.stamps {ui.small(format!("Найдено исходных штампов: {}",stamps.stamps.len()));}
-                    if let Some(physical)=&dialog.physical {ui.small(format!("Поддержанных физических записей: {} · загружений: {}",physical.records.len(),physical.cases.len()));}
-                    if dialog.raw.is_some()&&ui.add_enabled(invalid_floor_selection.is_none(), egui::Button::new("Восстановить объекты")).clicked(){
-                        let raw=dialog.raw.as_ref().unwrap().clone();let name=dialog.name.clone();let unit=dialog.unit_mm;let units=dialog.units;let g=dialog.gravity;let rounding=dialog.round_coordinates.then_some(dialog.round_mm);let selected=dialog.floor_choices.as_ref().map(|v|v.iter().filter(|v|v.1).map(|v|v.0).collect());
-                        let tolerance=dialog.merge_tolerance_mm;let vertical_tolerance=dialog.vertical_tolerance_mm;let stamps=dialog.stamps.clone().filter(|_|dialog.import_stamps);let physical=dialog.physical.clone().filter(|_|dialog.import_stamps);
-                        let(tx,rx)=mpsc::channel();dialog.job=Some(rx);dialog.preview=None;dialog.error.clear();let ctx=ctx.clone();
-                        crate::plan_trace::platform::spawn(move||{let _=tx.send(Event::Recovered(recover_with_vertical_tolerance(&raw,name,unit,units,g,rounding,selected,tolerance,vertical_tolerance).map(|mut result|{if let Some(stamps)=stamps {append_stamp_loads(&mut result,&stamps,rounding);}if let Some(physical)=physical {append_uniform_loads(&mut result,&raw,&physical,rounding);}result})));ctx.request_repaint();});
+                    if let Some(summary)=&dialog.summary {
+                        ui.small(format!("Найдено исходных штампов: {}",summary.stamps));
+                        ui.small(format!("Поддержанных физических записей: {} · загружений: {}",summary.physical,summary.cases));
+                    }
+                    if dialog.summary.is_some()&&ui.add_enabled(invalid_floor_selection.is_none(), egui::Button::new("Восстановить объекты")).clicked(){
+                        if let Err(error)=dialog.start_recovery(ctx) { dialog.error=error; }
                     }
                 });
                 if let Some(preview)=&dialog.preview {
@@ -2891,6 +3221,7 @@ mod tests {
             section_assignments: vec![],
             section_notes: vec![],
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -2930,7 +3261,7 @@ mod tests {
             records: vec![record(1, 63, 1.5), record(2, 63, 1.5), record(1, 153, 50.)],
             ..Default::default()
         };
-        append_uniform_loads(&mut recovered, &model, &report, None);
+        append_uniform_loads(&mut recovered, &model, &report, None, 1.);
         let loads = recovered
             .contours
             .iter()
@@ -2976,6 +3307,7 @@ mod tests {
             section_assignments: vec![],
             section_notes: vec![],
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -3011,7 +3343,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        append_uniform_loads(&mut result, &model, &report, Some(1.));
+        append_uniform_loads(&mut result, &model, &report, Some(1.), 1.);
         for (kind, direction, value) in [
             (Kind::LoadPoint, Direction::X, -2.),
             (Kind::LoadPoint, Direction::Y, 3.),
@@ -3266,7 +3598,7 @@ mod tests {
         )
         .unwrap();
         append_stamp_loads(&mut recovered, &stamps, None);
-        append_uniform_loads(&mut recovered, &model, &physical, None);
+        append_uniform_loads(&mut recovered, &model, &physical, None, 1.);
         eprintln!("LIR reconstruction: {:?}", now.elapsed());
         let column_members = recovered
             .contours
@@ -3381,7 +3713,7 @@ mod tests {
             10.,
         )
         .unwrap();
-        append_uniform_loads(&mut recovered, &model, &report, None);
+        append_uniform_loads(&mut recovered, &model, &report, None, 1.);
         let mut app = App::default();
         app.accept_lir(recovered);
         assert_eq!(app.building.floors.len(), 1);
@@ -3691,6 +4023,84 @@ mod tests {
 mod touching_boundaries_tests {
     use super::*;
     #[test]
+    fn imported_load_chain_removes_mesh_vertices_and_keeps_other_intensity_junction() {
+        use lir_asp_parser::physical_loads::{Case, Record, Report, TargetKind, TargetRecord};
+        use lir_asp_parser::ModelElement;
+        let mut raw = model_with_beam();
+        raw.nodes = vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [1., 1., 0.],
+            [0., 0., 0.5],
+            [1., 0.000001, 0.5],
+            [2., 0., 0.5],
+            [3., 0., 0.5],
+            [2., 1., 0.5],
+        ];
+        raw.elements.truncate(1); // Retain the slab defining the import storey.
+        raw.elements.extend(
+            [[5, 6], [6, 7], [7, 8], [7, 9]]
+                .into_iter()
+                .enumerate()
+                .map(|(i, nodes)| ModelElement {
+                    id: i as u32 + 2,
+                    definition: 2,
+                    kind: 10,
+                    nodes: nodes.to_vec(),
+                }),
+        );
+        raw.section_assignments = vec![1, 2, 2, 2, 2];
+        raw.bar_angles_deg.clear();
+        let mut recovered = recover(
+            &raw,
+            "chain.lir".into(),
+            1000.,
+            crate::plan_trace::loads::ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        let report = Report {
+            cases: vec![Case {
+                id: 1,
+                name: "СВ".into(),
+            }],
+            records: (2..=5)
+                .map(|id| TargetRecord {
+                    target_kind: TargetKind::Element,
+                    target_id: id,
+                    record: Record {
+                        offset: 0,
+                        tag: 2,
+                        code: 163,
+                        case_id: 1,
+                        group_raw: 0,
+                        payload: vec![if id == 5 { 2. } else { 1. }],
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        append_uniform_loads(&mut recovered, &raw, &report, None, 1.);
+        let loads = recovered
+            .contours
+            .iter()
+            .filter(|c| c.kind == Kind::LoadLine)
+            .collect::<Vec<_>>();
+        assert_eq!(loads.len(), 2);
+        let main = loads
+            .iter()
+            .find(|c| c.load.as_ref().unwrap().magnitude.value == 1.)
+            .unwrap();
+        assert_eq!(main.points, vec![[0., 0.], [2000., 0.], [3000., 0.]]);
+        let ids = loads
+            .iter()
+            .flat_map(|c| recovered.source.contour_elements[&c.id].iter().copied())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids, (2..=5).collect());
+        assert!(recovered.load_cases[0].kind == crate::plan_trace::loads::LoadType::Permanent);
+    }
+    #[test]
     fn beam_segments_merge_keep_bends_and_stop_at_junctions() {
         let segments = vec![
             ([[0., 0.], [1000., 0.]], 10),
@@ -3825,6 +4235,7 @@ mod touching_boundaries_tests {
             section_assignments: vec![],
             section_notes: vec![],
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -3902,6 +4313,60 @@ mod touching_boundaries_tests {
             );
         }
     }
+    #[test]
+    fn incomplete_bar_stiffness_is_marked_and_keeps_verified_dimensions() {
+        let mut source = model_with_beam();
+        let id = source.section_assignments[1];
+        let definition = source.sections.get_mut(&id).unwrap();
+        definition.parameters[0] = 0.;
+        definition.parameters[1] = 0.;
+        definition.parameters[2] = 94.;
+        definition.parameters[3] = 198.;
+        let result = recover(
+            &source,
+            "zero-e.lir".into(),
+            1000.,
+            crate::plan_trace::loads::ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        let beam = result
+            .contours
+            .iter()
+            .find(|c| c.kind == Kind::Beam)
+            .unwrap();
+        let section = &result.library.entries[&result.library.assignments[&beam.id]];
+        assert_eq!(
+            [section.width_mm, section.material.thickness_mm],
+            [940., 1980.]
+        );
+        assert_eq!(section.material.weight.value, 0.);
+        assert!(section.name.contains("временные параметры"));
+        assert!(result
+            .source
+            .notes
+            .iter()
+            .any(|s| s.contains("Жёсткость") && s.contains("временные")));
+        let definition = source.sections.get_mut(&id).unwrap();
+        definition.kind = 14;
+        definition.parameters = [0.; 6];
+        let result = recover(
+            &source,
+            "numeric.lir".into(),
+            1000.,
+            crate::plan_trace::loads::ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        let beam = result
+            .contours
+            .iter()
+            .find(|c| c.kind == Kind::Beam)
+            .unwrap();
+        let section = &result.library.entries[&result.library.assignments[&beam.id]];
+        assert!(section.name.contains("временная жёсткость"));
+        assert!(result.source.notes.iter().any(|s| s.contains("типа 14")));
+    }
     pub(super) fn model_with_beam() -> lir_asp_parser::Model {
         use lir_asp_parser::{Model, ModelElement, SectionDefinition};
         let section = |id, kind, p| SectionDefinition {
@@ -3944,6 +4409,7 @@ mod touching_boundaries_tests {
             section_notes: vec![],
             foundations: BTreeMap::new(),
             bar_angles_deg: BTreeMap::from([(2, 30.)]),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -4191,6 +4657,33 @@ mod touching_boundaries_tests {
         assert!((area(&loops[0]) - 3e6).abs() < 1e-6);
     }
     #[test]
+    fn simplification_preserves_an_opening_near_a_shallow_exterior_corner() {
+        let cells = vec![
+            vec![[0., 0.], [100., 0.], [100., 99.9], [0., 99.9]],
+            vec![[0., 99.9], [40., 99.9], [40., 100.4], [0., 100.]],
+            vec![[60., 99.9], [100., 99.9], [100., 100.], [60., 100.4]],
+            vec![
+                [40., 100.2],
+                [60., 100.2],
+                [60., 100.4],
+                [50., 100.5],
+                [40., 100.4],
+            ],
+        ];
+        let regions = union_polygons_with(&cells, 1.);
+        assert_eq!(regions.len(), 1);
+        let (outer, holes) = &regions[0];
+        assert_eq!(holes.len(), 1);
+        let slab = contour(1, Kind::Slab, outer.clone(), None);
+        let hole = contour(2, Kind::Hole, holes[0].clone(), Some(1));
+        let all = vec![slab, hole];
+        for c in &all {
+            model::validate_candidate(&all, c).unwrap();
+        }
+        // The polygon union quantizes intersection coordinates; allow 1e-4 mm².
+        assert!((area(outer).abs() - area(&holes[0]).abs() - 10019.).abs() < 1e-4);
+    }
+    #[test]
     fn slab_import_uses_verified_sections_instead_of_cell_definitions() {
         use lir_asp_parser::{Model, ModelElement, SectionDefinition};
         let mut model = Model {
@@ -4228,6 +4721,7 @@ mod touching_boundaries_tests {
             section_assignments: vec![],
             section_notes: vec![],
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -4317,6 +4811,7 @@ mod touching_boundaries_tests {
             section_assignments: Vec::new(),
             section_notes: Vec::new(),
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -4476,6 +4971,7 @@ mod touching_boundaries_tests {
             section_assignments: vec![],
             section_notes: vec![],
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),
@@ -4683,6 +5179,7 @@ mod touching_boundaries_tests {
             section_assignments: vec![],
             section_notes: vec![],
             bar_angles_deg: Default::default(),
+            bar_end_releases: Default::default(),
             inactive_elements: 0,
             inferred_types: 0,
             skipped_unknown: Default::default(),

@@ -939,6 +939,7 @@ mod tests {
                     if orientation == 0 {
                         scene.xyz.push([0., 0., -3000.]);
                         scene.beams.push(BeamGeometry {
+                            end_releases: [0; 2],
                             id: 19,
                             nodes: [4, 0],
                             section: super::super::super::beam::Section {
@@ -1272,6 +1273,7 @@ mod tests {
         let scene = Scene {
             xyz: vec![[200., -300., 100.], [2000., 1200., 2300.]],
             beams: vec![BeamGeometry {
+                end_releases: [0; 2],
                 id: 51,
                 nodes: [0, 1],
                 section: super::super::super::beam::Section {
@@ -1537,6 +1539,8 @@ mod tests {
                         wall_mesh: None,
                         wall_quads: vec![],
                         wall_quad_options: Default::default(),
+                        joint_alignment: Default::default(),
+                        rigid_alignment: Default::default(),
                         contacts: vec![],
                         rigid_links: vec![],
                         layout: Layout {

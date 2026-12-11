@@ -1,9 +1,18 @@
 //! Named view-only clipping half-spaces in model coordinates.
 use super::*;
 
-pub(super) const MAX_PLANES: usize = 12;
+pub(super) const MAX_PLANES: usize = 14;
+const MAX_USER_PLANES: usize = 12;
 pub(super) type ClipPlanes = [[f32; 4]; MAX_PLANES];
 pub(super) const NO_CLIPS: ClipPlanes = [[0., 0., 0., 1.]; MAX_PLANES];
+
+/// Screen vertices are drawn closer by `bias`; clip their original geometric depth.
+pub(super) fn depth_biased_clips(mut planes: ClipPlanes, bias: f32) -> ClipPlanes {
+    for plane in &mut planes {
+        plane[3] += plane[2] * bias;
+    }
+    planes
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Kind {
@@ -13,8 +22,8 @@ pub(super) enum Kind {
     VerticalAngle,
 }
 impl Kind {
-    const ALL: [Self; 4] = [Self::Xoy, Self::Xoz, Self::Yoz, Self::VerticalAngle];
-    fn label(self) -> &'static str {
+    pub(super) const ALL: [Self; 4] = [Self::Xoy, Self::Xoz, Self::Yoz, Self::VerticalAngle];
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Xoy => "XOY",
             Self::Xoz => "XOZ",
@@ -100,10 +109,13 @@ impl Plane {
 pub(super) struct State {
     #[serde(deserialize_with = "read_planes")]
     pub planes: Vec<Plane>,
+    #[serde(skip)]
+    pub view: Option<[Plane; 2]>,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
+            view: None,
             planes: Kind::ALL[..3]
                 .iter()
                 .map(|&kind| Plane {
@@ -117,7 +129,7 @@ impl Default for State {
 }
 fn read_planes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Plane>, D::Error> {
     let mut planes = <Vec<Plane> as serde::Deserialize>::deserialize(d)?;
-    if planes.len() > MAX_PLANES {
+    if planes.len() > MAX_USER_PLANES {
         return Err(serde::de::Error::custom("Слишком много секущих плоскостей"));
     }
     for (i, p) in planes.iter_mut().enumerate() {
@@ -131,7 +143,11 @@ fn read_planes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Plane>, D::
 }
 impl State {
     pub fn active_planes(&self) -> impl Iterator<Item = (usize, &Plane)> {
-        self.planes.iter().enumerate().filter(|(_, p)| p.enabled)
+        self.planes
+            .iter()
+            .chain(self.view.iter().flatten())
+            .enumerate()
+            .filter(|(_, p)| p.enabled)
     }
     pub fn contains(&self, p: [f64; 3]) -> bool {
         self.active_planes().all(|(i, s)| s.distance(i, p) >= -1e-5)
@@ -323,7 +339,7 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    self.sections.planes.len() < MAX_PLANES,
+                    self.sections.planes.len() < MAX_USER_PLANES,
                     egui::Button::new("+ Плоскость"),
                 )
                 .clicked()
@@ -336,7 +352,7 @@ impl App {
                 });
             }
             ui.small(format!(
-                "До {MAX_PLANES} плоскостей. Z-α проходит через базовую точку параллельно оси Z."
+                "До {MAX_USER_PLANES} плоскостей. Z-α проходит через базовую точку параллельно оси Z."
             ));
         });
         if let Some(i) = remove {

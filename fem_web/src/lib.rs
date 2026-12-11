@@ -9,6 +9,14 @@ pub fn stop_application() {
     plan_trace::stop_web();
 }
 #[wasm_bindgen::prelude::wasm_bindgen]
+pub fn lir_worker_read(bytes: Vec<u8>, progress: &js_sys::Function) -> Result<String, wasm_bindgen::JsValue> {
+    plan_trace::lir_worker_read(bytes, progress)
+}
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn lir_worker_recover(options: &str, progress: &js_sys::Function) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
+    plan_trace::lir_worker_recover(options, progress)
+}
+#[wasm_bindgen::prelude::wasm_bindgen]
 pub fn reinforcement_worker_run(input:&str,progress:&js_sys::Function)->Result<String,wasm_bindgen::JsValue>{plan_trace::reinforcement::worker_run(input,progress)}
 
 #[cfg(feature="inference-bench")]

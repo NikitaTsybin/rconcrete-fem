@@ -1,0 +1,15 @@
+{
+  "same_as_independently_native_opened_file": true,
+  "artifacts": [
+    {
+      "path": "target/lir-binary-writer-qa/rust-beam.lir",
+      "bytes": 2412536,
+      "sha256": "09c01b00f4c34f3e1bd31317b649d19fa1f730684d16b560fb480d08aaa7605c"
+    },
+    {
+      "path": "target/lir-binary-writer-qa/rust-beam-full.lir",
+      "bytes": 2412536,
+      "sha256": "09c01b00f4c34f3e1bd31317b649d19fa1f730684d16b560fb480d08aaa7605c"
+    }
+  ]
+}

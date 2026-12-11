@@ -481,15 +481,16 @@ mod integration_tests {
     }
 }
 impl App {
-    pub(super) fn spatial_foundations(
+    pub(super) fn spatial_foundations<'a>(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
-        projected: &[(Pos2, f64)],
+        projected: &impl Fn() -> &'a [(Pos2, f64)],
+        raw_depth: &[(Pos2, f64)],
         scene: &crate::plan_trace::fem::shell::Scene,
     ) {
-        let mut b = spatial_depth::Builder::new(rect, projected);
+        let mut b = spatial_depth::Builder::new(rect, raw_depth);
         let mut occlusion = None;
         let mut label_cells = std::collections::BTreeSet::new();
         for c in self
@@ -540,7 +541,7 @@ impl App {
                     }
                     if occlusion
                         .get_or_insert_with(|| {
-                            spatial_results::Occlusion::new_visible(rect, scene, projected, self)
+                            spatial_results::Occlusion::new_visible(rect, scene, projected(), self)
                         })
                         .visible(at.0, at.1)
                     {

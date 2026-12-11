@@ -242,6 +242,47 @@ mod tests {
         assert!(c.iter().all(|(_, closed)| !*closed));
     }
     #[test]
+    fn axes_from_cad_are_open_global_numbered_and_do_not_get_stiffness() {
+        let d=import::from_bytes(b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\naxes\n10\n0\n20\n0\n11\n1000\n21\n0\n0\nLINE\n8\naxes\n10\n0\n20\n1000\n11\n1000\n21\n1000\n0\nENDSEC\n0\nEOF\n","axes.dwg").unwrap();
+        let mut app = App::new_project();
+        app.append_dxf(d);
+        app.fe_mesh = Some(crate::plan_trace::meshing::Mesh {
+            building: None,
+            nodes: vec![],
+            quads: vec![],
+            constrained_nodes: BTreeSet::new(),
+            constrained_edges: BTreeSet::new(),
+            elements: vec![],
+            edges: vec![],
+            support_boundary: BTreeMap::new(),
+        });
+        let dialog = Dialog {
+            id: app.underlays[0].id,
+            layers: BTreeMap::from([("axes".into(), Some(Kind::Axis))]),
+            tolerance: 0.1,
+            message: String::new(),
+        };
+        app.create_dxf_contours(&dialog).unwrap();
+        app.sync_building_objects();
+        assert!(
+            app.fe_mesh.is_some(),
+            "global axes must not clear the FE mesh"
+        );
+        let axes = app
+            .contours
+            .iter()
+            .filter(|c| c.kind == Kind::Axis)
+            .collect::<Vec<_>>();
+        assert_eq!(axes.len(), 2);
+        assert_eq!(axes[0].name, "1");
+        assert_eq!(axes[1].name, "2");
+        for axis in axes {
+            assert!(!axis.closed());
+            assert!(!app.building.contour_floors.contains_key(&axis.id));
+            assert!(!app.stiffnesses.assignments.contains_key(&axis.id));
+        }
+    }
+    #[test]
     fn transformed_dxf_creation_assigns_hole_and_is_one_undo() {
         let d=import::from_bytes(b"0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nslab\n70\n1\n10\n0\n20\n0\n10\n1000\n20\n0\n10\n1000\n20\n1000\n10\n0\n20\n1000\n0\nLWPOLYLINE\n8\nhole\n70\n1\n10\n100\n20\n100\n10\n200\n20\n100\n10\n200\n20\n200\n10\n100\n20\n200\n0\nENDSEC\n0\nEOF\n","fixture").unwrap();
         let mut a = App::default();
@@ -349,11 +390,11 @@ impl App {
         };
         let mut open = true;
         let mut create = false;
-        egui::Window::new("Объекты из DXF").open(&mut open).default_width(500.).resizable(true).show(ctx,|ui|{
+        egui::Window::new("Объекты из DXF / DWG").open(&mut open).default_width(500.).resizable(true).show(ctx,|ui|{
             ui.horizontal(|ui|{ui.label("Допуск соединения, мм");ui.add(egui::DragValue::new(&mut dialog.tolerance).range(0.000001..=100.).speed(0.1));});
             egui::ScrollArea::vertical().max_height(420.).show(ui,|ui|{egui::Grid::new("dxf_layer_roles").striped(true).show(ui,|ui|{
                 ui.strong("Слой");ui.strong("Использовать как");ui.end_row();
-                for(name,role)in &mut dialog.layers{ui.label(name);egui::ComboBox::from_id_salt(("dxf_role",name)).selected_text(role.map_or("—",Kind::label)).show_ui(ui,|ui|{ui.selectable_value(role,None,"—");for kind in [Kind::Slab,Kind::Hole,Kind::Support,Kind::Beam,Kind::Triangulation,Kind::Auxiliary,Kind::LoadLine,Kind::LoadArea]{ui.selectable_value(role,Some(kind),kind.label());}});ui.end_row();}
+                for(name,role)in &mut dialog.layers{ui.label(name);egui::ComboBox::from_id_salt(("dxf_role",name)).selected_text(role.map_or("—",Kind::label)).show_ui(ui,|ui|{ui.selectable_value(role,None,"—");for kind in [Kind::Slab,Kind::Hole,Kind::Support,Kind::Beam,Kind::Triangulation,Kind::Auxiliary,Kind::Axis,Kind::LoadLine,Kind::LoadArea]{ui.selectable_value(role,Some(kind),kind.label());}});ui.end_row();}
             });});
             ui.small("Незамкнутые и разветвлённые цепочки не становятся плитами или отверстиями. Опоры могут быть открытыми. Нагрузки — в активном загружении с текущей интенсивностью.");
             ui.label(&dialog.message);create=ui.add_enabled(!self.input_locked&&dialog.layers.values().any(Option::is_some),egui::Button::new("Создать")).clicked();
@@ -381,7 +422,7 @@ impl App {
             .find(|u| u.id == dialog.id)
             .ok_or("Подложка удалена")?;
         let crate::plan_trace::underlay::Data::Dxf(d) = &u.data else {
-            return Err("Требуется DXF".into());
+            return Err("Требуется подложка DXF / DWG".into());
         };
         let mut pending = vec![];
         let mut skipped = 0;
@@ -475,7 +516,7 @@ impl App {
                 grid: None,
                 support_open: matches!(
                     kind,
-                    Kind::Support | Kind::Auxiliary | Kind::Beam | Kind::Triangulation
+                    Kind::Support | Kind::Auxiliary | Kind::Axis | Kind::Beam | Kind::Triangulation
                 ) && !closed,
                 refinement: None,
                 load: kind
@@ -491,6 +532,12 @@ impl App {
                         closed,
                     }),
             };
+            if kind == Kind::Axis {
+                c.name = (1..)
+                    .map(|i| i.to_string())
+                    .find(|name| !all.iter().any(|p| p.kind == Kind::Axis && p.name == *name))
+                    .unwrap();
+            }
             if c.rebuild().is_err() {
                 skipped += 1;
                 continue;
@@ -525,12 +572,18 @@ impl App {
         if count == 0 {
             return Err(format!("Объекты не созданы. Не замкнуты или некорректны: {skipped}. Проверьте назначения слоёв и допуск."));
         }
+        let affects_analysis = all[start..].iter().any(|c| c.kind.affects_calculation());
         self.history.push(self.contours.clone());
         self.contours = all;
         self.next_id = next;
-        self.clear_mesh();
-        self.slab_cache = None;
-        self.sync_stiffness_sources();
+        if affects_analysis {
+            self.clear_mesh();
+            self.slab_cache = None;
+            self.sync_stiffness_sources();
+        } else {
+            self.invalidate_scene_buffers();
+            self.sync_building_objects();
+        }
         Ok(format!(
             "Создано объектов: {count}. Пропущено цепочек: {skipped}. Ctrl+Z — отменить создание."
         ))

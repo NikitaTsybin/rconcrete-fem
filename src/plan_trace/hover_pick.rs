@@ -5,6 +5,103 @@ pub(super) struct Hover {
     index: usize,
     pub surface: Option<(Rect, egui::LayerId)>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_load_and_slab_can_be_selected_and_deselected_in_both_views() {
+        let mut app = App::new_project();
+        let mut add_rectangle = |kind| {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click([50., 50.], false);
+            app.sketch_click([350., 350.], false);
+            app.contours.last().unwrap().id
+        };
+        let slab = add_rectangle(Kind::Slab);
+        let load = add_rectangle(Kind::LoadArea);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let canvas = app.camera.screen([160., 200.], rect);
+        app.select_only(None);
+        app.update_contour_hover(Some(canvas), rect, false);
+        assert_eq!(app.hover_pick.ids, [load, slab]);
+        app.select_only(Some(load));
+        app.update_contour_hover(Some(canvas), rect, false);
+        assert_eq!(app.hover_pick.ids, [slab, load]);
+        app.update_contour_hover(Some(canvas), rect, true);
+        assert_eq!(app.hover_pick.ids, [load, slab]);
+        app.selection_filter[0] = false;
+        app.update_contour_hover(Some(canvas), rect, false);
+        assert_eq!(app.hover_pick.ids, [load]);
+        app.selection_filter[0] = true;
+
+        app.spatial.enabled = true;
+        let ctx = egui::Context::default();
+        let at = Pos2::new(160., 200.);
+        let project = |[x, y, z]: [f64; 3]| (Pos2::new(x as f32, y as f32), z);
+        let frame = |app: &mut App, modifiers, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            ui.available_size(),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if !app.spatial_edit(ui, &response, rect, &project, &[]) {
+                            app.spatial_source_interaction(
+                                ui,
+                                &response,
+                                rect,
+                                &project,
+                                0.,
+                                &[],
+                                None,
+                            );
+                        }
+                    });
+                },
+            );
+        };
+        let click = |app: &mut App, modifiers| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    modifiers,
+                    vec![egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        frame(&mut app, egui::Modifiers::NONE, vec![]);
+        frame(
+            &mut app,
+            egui::Modifiers::NONE,
+            vec![egui::Event::PointerMoved(at)],
+        );
+        assert_eq!(app.spatial.hover_ids, [slab, load]);
+        click(&mut app, egui::Modifiers::NONE);
+        assert!(app.is_selected(slab));
+        assert!(!app.is_selected(load));
+        click(&mut app, egui::Modifiers::SHIFT);
+        assert!(app.is_selected(slab) && app.is_selected(load));
+        // Ctrl puts selected objects first even when an unselected candidate is closer.
+        app.select_only(Some(load));
+        click(&mut app, egui::Modifiers::CTRL);
+        assert!(!app.is_selected(load));
+    }
+}
 impl Hover {
     pub(super) fn current(&self) -> Option<u64> {
         self.ids.get(self.index).copied()
@@ -82,7 +179,16 @@ impl App {
             && !self.measurements.active
             && self.reuse_mode.is_none()
     }
-    pub(super) fn update_contour_hover(&mut self, pointer: Option<Pos2>, rect: Rect) {
+    pub(super) fn selection_pick_priority(&self, id: u64, removing: bool) -> bool {
+        self.property_copy.is_none() && (self.is_selected(id) != removing)
+    }
+
+    pub(super) fn update_contour_hover(
+        &mut self,
+        pointer: Option<Pos2>,
+        rect: Rect,
+        removing: bool,
+    ) {
         if self.drag.is_some() {
             return;
         }
@@ -91,28 +197,23 @@ impl App {
                 .filter(|p| rect.contains(*p))
                 .map(|p| {
                     let world = self.camera.world(p, rect);
-                    let mut ids = self
+                    let mut hits = self
                         .contours
                         .iter()
                         .rev()
-                        .filter(|c| c.kind.is_load())
-                        .chain(self.contours.iter().rev().filter(|c| !c.kind.is_load()))
                         .filter(|c| self.hit_contour(c, world, self.camera.zoom))
-                        .map(|c| c.id)
                         .collect::<Vec<_>>();
-                    ids.sort_by_key(|id| {
-                        let kind = self
-                            .contours
-                            .iter()
-                            .find(|c| c.id == *id)
-                            .map(|c| draw_order::category(c.kind));
-                        self.draw_order
+                    hits.sort_by_key(|c| {
+                        let kind = draw_order::category(c.kind);
+                        let layer = self
+                            .draw_order
                             .items
                             .iter()
-                            .position(|v| Some(*v) == kind)
-                            .unwrap_or(usize::MAX)
+                            .position(|&v| v == kind)
+                            .unwrap_or(usize::MAX);
+                        (self.selection_pick_priority(c.id, removing), layer)
                     });
-                    ids
+                    hits.into_iter().map(|c| c.id).collect()
                 })
                 .unwrap_or_default()
         } else {
@@ -128,6 +229,9 @@ impl App {
         ctx: &egui::Context,
         input: &mut egui::RawInput,
     ) {
+        if self.cad_edit.operation.is_some() {
+            return;
+        }
         if self.spatial.enabled {
             // Consume before egui begins focus traversal, not during canvas painting.
             let pointer = input
@@ -189,7 +293,7 @@ impl App {
             return;
         };
         if !input.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Tab,pressed:true,modifiers,..}if !modifiers.ctrl&&!modifiers.alt&&!modifiers.command)){return;}
-        self.update_contour_hover(Some(p), rect);
+        self.update_contour_hover(Some(p), rect, input.modifiers.ctrl);
         if self.hover_pick.ids.len() < 2 {
             return;
         }

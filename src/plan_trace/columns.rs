@@ -5,12 +5,14 @@ use super::{
     geometry::Point,
     model::{Contour, Kind},
 };
-use mini_fem::geo::{Intersects, LineString, Polygon};
+use mini_fem::geo::{orient::Direction, unary_union, Intersects, LineString, Orient, Polygon};
 use rstar::{RTree, RTreeObject, AABB};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+#[path = "rigid_mesh_snap.rs"]
+pub(super) mod rigid_mesh_snap;
 #[path = "wall_rigid.rs"]
 mod wall_rigid;
 pub(super) use wall_rigid::WallJointCache;
@@ -126,6 +128,72 @@ fn ring(points: &[Point]) -> LineString<f64> {
         points.push(first);
     }
     LineString::from(points)
+}
+
+fn clean_union_ring(points: &mut Vec<Point>) {
+    const TOL: f64 = super::building_mesh::WELD_TOLERANCE_MM;
+    let close = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]) <= TOL;
+    points.dedup_by(|a, b| close(*a, *b));
+    // The Boolean union can leave tiny steps at almost coincident corners or
+    // extra vertices where nearly collinear sides cross. The mesher already
+    // treats those positions as one constraint within its weld tolerance.
+    while points
+        .first()
+        .zip(points.last())
+        .is_some_and(|(&a, &b)| close(a, b))
+    {
+        points.pop();
+    }
+    while points.len() >= 3 {
+        let n = points.len();
+        let redundant = (0..n).find(|&i| {
+            let [a, p, b] = [points[(i + n - 1) % n], points[i], points[(i + 1) % n]];
+            let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+            let [x, y] = [p[0] - a[0], p[1] - a[1]];
+            let length = dx.hypot(dy);
+            length > TOL
+                && (0. ..=length * length).contains(&(x * dx + y * dy))
+                && (x * dy - y * dx).abs() <= TOL * length
+        });
+        let Some(i) = redundant else { break };
+        points.remove(i);
+    }
+}
+
+fn mesh_perimeters(joint: &Joint) -> Vec<Vec<Point>> {
+    let mut polygons = joint
+        .footprints
+        .iter()
+        .filter(|f| f.outline.len() >= 3)
+        .map(|f| Polygon::new(ring(&f.outline), vec![]).orient(Direction::Default))
+        .collect::<Vec<_>>();
+    let merged = polygons.len() > 1;
+    if merged {
+        polygons = unary_union(&polygons).0;
+    }
+    polygons
+        .into_iter()
+        .flat_map(|p| {
+            let (outer, holes) = p.orient(Direction::Default).into_inner();
+            std::iter::once(outer)
+                .chain(holes)
+                .filter_map(move |mut ring| {
+                    ring.0.pop(); // Contour supplies the closing edge.
+                    let mut points = ring.0.into_iter().map(|p| [p.x, p.y]).collect::<Vec<_>>();
+                    if merged {
+                        clean_union_ring(&mut points);
+                    }
+                    (points.len() >= 3).then_some(points)
+                })
+        })
+        .chain(
+            joint
+                .footprints
+                .iter()
+                .filter(|f| f.outline.len() == 2)
+                .map(|f| f.outline.clone()),
+        )
+        .collect()
 }
 
 #[derive(Clone)]
@@ -708,6 +776,43 @@ pub fn meshing_sources_with_step(
     layout: &mut Option<Layout>,
     step: f64,
 ) -> Vec<Contour> {
+    let joints = rigid_joints(all, settings, layout.as_ref(), None, step);
+    meshing_sources_for_joints(all, settings, layout, step, joints, None)
+}
+
+pub(super) fn meshing_sources_with_rigid_snap(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: &mut Option<Layout>,
+    step: f64,
+    align_joints: bool,
+    front_columns: Option<&mut Vec<super::meshing::FrontColumn>>,
+) -> Result<(Vec<Contour>, rigid_mesh_snap::Alignment), String> {
+    let mut joints = rigid_joints(all, settings, layout.as_ref(), None, step);
+    let outlines = match layout.as_ref() {
+        Some(layout) if align_joints => rigid_mesh_snap::adjust(
+            all,
+            layout,
+            &mut joints,
+            step,
+            super::app::boundary_alignment::MESH_TOLERANCE_MM,
+        )?,
+        _ => Default::default(),
+    };
+    Ok((
+        meshing_sources_for_joints(all, settings, layout, step, joints, front_columns),
+        outlines,
+    ))
+}
+
+fn meshing_sources_for_joints(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: &mut Option<Layout>,
+    step: f64,
+    joints: Vec<Joint>,
+    mut front_columns: Option<&mut Vec<super::meshing::FrontColumn>>,
+) -> Vec<Contour> {
     let keep_column_axes = layout.is_some() && all.iter().any(|c| c.kind == Kind::RigidLink);
     let mut output = all
         .iter()
@@ -716,8 +821,30 @@ pub fn meshing_sources_with_step(
         .collect::<Vec<_>>();
     let mut id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
 
-    let js = rigid_joints(all, settings, layout.as_ref(), None, step);
     let mut additions = vec![];
+    let mut rigid_stations = BTreeMap::<u64, Vec<f64>>::new();
+    if front_columns.is_some() {
+        for j in &joints {
+            for f in &j.footprints {
+                rigid_stations.entry(f.column).or_default().push(j.z);
+            }
+        }
+    }
+    let mut add_column_front = |c: &Contour, center: Point, z: f64| {
+        if let Some(columns) = front_columns.as_deref_mut() {
+            if !rigid_stations.get(&c.id).is_some_and(|levels| {
+                levels
+                    .iter()
+                    .any(|&level| (level - z).abs() < super::building_mesh::WELD_TOLERANCE_MM)
+            }) {
+                columns.push(super::meshing::FrontColumn::Axis {
+                    center,
+                    angle: c.column_angle,
+                    z,
+                });
+            }
+        }
+    };
     for c in all.iter().filter(|c| c.kind == Kind::Column) {
         if let Some(&p) = c.points.first() {
             if let Some(l) = layout.as_ref() {
@@ -733,18 +860,43 @@ pub fn meshing_sources_with_step(
                                 .is_some_and(|s| plate_contact(c, s, slab, all))
                         {
                             additions.push((Kind::LoadPoint, vec![p], l.owner(slab.id), z));
+                            add_column_front(c, p, z);
                         }
                     }
                 }
             } else {
                 additions.push((Kind::LoadPoint, vec![p], 0, 0.));
+                add_column_front(c, p, 0.);
             }
         }
     }
-    for j in js {
-        for footprint in j.footprints {
+    for j in joints {
+        for footprint in &j.footprints {
             additions.push((Kind::LoadPoint, vec![footprint.master], j.floor, j.z));
-            additions.push((Kind::Triangulation, footprint.outline, j.floor, j.z));
+        }
+        for outline in mesh_perimeters(&j) {
+            if let Some(columns) = front_columns.as_deref_mut() {
+                columns.push(super::meshing::FrontColumn::RigidBoundary {
+                    points: outline.clone(),
+                    z: j.z,
+                });
+            }
+            if outline.len() > 2 && super::model::valid(&outline).is_err() {
+                // A union may touch at a vertex within the numerical tolerance.
+                // Keep its edges as constraints without requiring a simple loop.
+                additions.extend(
+                    outline
+                        .iter()
+                        .zip(outline.iter().cycle().skip(1))
+                        .filter(|(a, b)| {
+                            (a[0] - b[0]).hypot(a[1] - b[1])
+                                > super::building_mesh::WELD_TOLERANCE_MM
+                        })
+                        .map(|(&a, &b)| (Kind::Triangulation, vec![a, b], j.floor, j.z)),
+                );
+            } else {
+                additions.push((Kind::Triangulation, outline, j.floor, j.z));
+            }
         }
     }
     additions.extend(
@@ -946,6 +1098,7 @@ pub fn attach(
         for pair in nodes.windows(2) {
             if pair[0] != pair[1] {
                 scene.beams.push(shell::BeamGeometry {
+                    end_releases: [0; 2],
                     rigid_offset_mm: [0.; 2],
                     roll_angle_rad: c.column_angle,
                     id: c.id,
@@ -968,6 +1121,10 @@ pub fn rigid(
     mesh: &super::meshing::Mesh,
     scene: &shell::Scene,
 ) -> Vec<Rigid> {
+    let outlines = mesh
+        .building
+        .as_ref()
+        .map_or(&[][..], |d| d.rigid_alignment.outlines.as_slice());
     rigid_joints(
         all,
         settings,
@@ -975,8 +1132,11 @@ pub fn rigid(
         Some(scene),
         mesh.building.as_ref().map_or(500., |d| d.wall_mesh_step),
     )
-    .iter()
-    .filter_map(|j| {
+    .into_iter()
+    .filter_map(|mut j| {
+        if !outlines.is_empty() {
+            rigid_mesh_snap::apply(&mut j, outlines);
+        }
         let master = scene.xyz.iter().position(|p| {
             (p[0] - j.master[0]).abs() < 1e-6
                 && (p[1] - j.master[1]).abs() < 1e-6
@@ -992,7 +1152,7 @@ pub fn rigid(
                     && p[0] <= j.bounds[2] + 1e-6
                     && p[1] >= j.bounds[1] - 1e-6
                     && p[1] <= j.bounds[3] + 1e-6
-                    && contains(j, [p[0], p[1]])
+                    && contains(&j, [p[0], p[1]])
             })
             .map(|(n, _)| n)
             .collect();
@@ -1611,9 +1771,23 @@ mod tests {
             .iter()
             .filter(|c| c.kind == Kind::Triangulation)
             .collect::<Vec<_>>();
-        assert_eq!(boundaries.len(), 2);
-        for f in &g.footprints {
-            assert!(boundaries.iter().any(|c| c.points == f.outline));
+        assert_eq!(boundaries.len(), 1);
+        let expected_corners = [
+            [-125., -375.],
+            [125., -375.],
+            [125., -325.],
+            [225., -325.],
+            [225., 425.],
+            [-25., 425.],
+            [-25., 375.],
+            [-125., 375.],
+        ];
+        assert_eq!(boundaries[0].points.len(), expected_corners.len());
+        for [x, y] in expected_corners {
+            assert!(boundaries[0]
+                .points
+                .iter()
+                .any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6));
         }
         let mesh = super::super::meshing::Mesh {
             building: Some(Box::new(super::super::building_mesh::Data {
@@ -1622,6 +1796,8 @@ mod tests {
                 wall_mesh: None,
                 wall_quads: vec![],
                 wall_quad_options: Default::default(),
+                joint_alignment: Default::default(),
+                rigid_alignment: Default::default(),
                 contacts: vec![],
                 rigid_links: vec![],
                 z: vec![],
@@ -1647,6 +1823,164 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].master, 0);
         assert_eq!(links[0].nodes, vec![0, 1]);
+    }
+
+    #[test]
+    fn almost_coincident_column_sections_supply_one_valid_perimeter() {
+        let center = [134030., 64080.];
+        let column = |id, angle| {
+            let mut column = c(id, Kind::Column, vec![center]);
+            column.column_angle = angle;
+            column
+        };
+        let all = vec![column(1, 0.), column(2, 1.57079633)];
+        let section = Section {
+            width_mm: 500.,
+            material: fem::element::Material {
+                thickness_mm: 500.,
+                ..crate::plan_trace::stiffness::column_material()
+            },
+        };
+        // This rounded quarter turn produced union edges of 9.54e-7 mm.
+        let expected = section_corners(&all[0], &section);
+        let settings = shell::Settings {
+            rigid_columns: true,
+            columns: [(1, section.clone()), (2, section)].into(),
+            ..Default::default()
+        };
+        let prepared = meshing_sources(&all, &settings, &mut None);
+        let perimeters = prepared
+            .iter()
+            .filter(|c| c.kind == Kind::Triangulation)
+            .collect::<Vec<_>>();
+        assert_eq!(perimeters.len(), 1);
+        let perimeter = perimeters[0];
+        super::super::model::valid(&perimeter.points).unwrap();
+        assert_eq!(perimeter.points.len(), 4);
+        for [x, y] in expected {
+            assert!(perimeter.points.iter().any(
+                |p| (p[0] - x).hypot(p[1] - y) < super::super::building_mesh::WELD_TOLERANCE_MM
+            ));
+        }
+    }
+
+    #[test]
+    fn smaller_column_sharing_outer_sides_does_not_create_25_mm_constraints() {
+        use crate::plan_trace::meshing::Backend;
+        let slab = c(
+            3,
+            Kind::Slab,
+            vec![
+                [-2400., -2200.],
+                [2400., -2200.],
+                [2400., 2200.],
+                [-2400., 2200.],
+            ],
+        );
+        let mut all = vec![
+            c(1, Kind::Column, vec![[70., 80.]]),
+            c(2, Kind::Column, vec![[70., 80.]]),
+            slab,
+        ];
+        let section = |thickness_mm| Section {
+            width_mm: 400.,
+            material: fem::element::Material {
+                thickness_mm,
+                ..crate::plan_trace::stiffness::column_material()
+            },
+        };
+        let outer = section_corners(&all[0], &section(600.));
+        let inner = section_corners(&all[1], &section(550.));
+        let settings = shell::Settings {
+            rigid_columns: true,
+            columns: BTreeMap::from([(1, section(600.)), (2, section(550.))]),
+            ..Default::default()
+        };
+        let layout = Layout {
+            levels: vec![
+                Level {
+                    id: 1,
+                    z: 0.,
+                    top: 3000.,
+                },
+                Level {
+                    id: 2,
+                    z: 3000.,
+                    top: 6000.,
+                },
+            ],
+            owners: BTreeMap::from([(1, 1), (2, 2), (3, 2), (4, 2)]),
+            ..Default::default()
+        };
+        let build = |all: &[Contour], backend| {
+            let mut layout = Some(layout.clone());
+            let mut fronts = vec![];
+            let (sources, _) = meshing_sources_with_rigid_snap(
+                all,
+                &settings,
+                &mut layout,
+                400.,
+                true,
+                Some(&mut fronts),
+            )
+            .unwrap();
+            let perimeters = sources
+                .iter()
+                .filter(|c| c.kind == Kind::Triangulation)
+                .collect::<Vec<_>>();
+            assert_eq!(perimeters.len(), 1);
+            assert_eq!(perimeters[0].points.len(), 4);
+            assert!(outer.iter().all(|p| perimeters[0].points.contains(p)));
+            assert!(
+                matches!(fronts.as_slice(), [super::super::meshing::FrontColumn::RigidBoundary { points, .. }] if points == &perimeters[0].points)
+            );
+            super::super::building_mesh::generate_with_front_columns(
+                &sources,
+                400.,
+                layout.unwrap(),
+                quad_mesh::Options {
+                    backend,
+                    ..Default::default()
+                },
+                None,
+                &fronts,
+            )
+            .unwrap()
+        };
+        let has_slab_node = |mesh: &super::super::meshing::Mesh, [x, y]: Point| {
+            mesh.nodes.iter().enumerate().any(|(i, n)| {
+                (mesh.node_z(i) - 3000.).abs() < 1e-6 && (n.xy[0] - x).hypot(n.xy[1] - y) < 1e-6
+            })
+        };
+        for backend in [Backend::Spade, Backend::SpadeRegular, Backend::SpadeFront] {
+            let mesh = build(&all, backend);
+            for point in outer.into_iter().chain([[70., 80.]]) {
+                assert!(has_slab_node(&mesh, point), "{backend:?}: {point:?}");
+            }
+            for point in inner {
+                assert!(!has_slab_node(&mesh, point), "{backend:?}: {point:?}");
+            }
+        }
+        let mut pin = c(4, Kind::LoadPoint, vec![inner[0]]);
+        pin.load = Some(LoadData {
+            direction: Default::default(),
+            moment: false,
+            additive: false,
+            name: String::new(),
+            mesh_constraint: true,
+            case_id: 1,
+            magnitude: Magnitude {
+                value: 1.,
+                units: ForceUnits::KiloNewton,
+            },
+            closed: false,
+        });
+        all.push(pin);
+        let mesh = build(&all, Backend::Spade);
+        assert!(
+            has_slab_node(&mesh, inner[0]),
+            "a separate constraint must keep its node"
+        );
     }
     #[test]
     fn building_columns_rigid_joints_balance_and_follow_exact_kinematics() {
@@ -1716,6 +2050,7 @@ mod tests {
                 backend: Default::default(),
                 merge: false,
                 optimise: false,
+                ..Default::default()
             },
         )
         .unwrap();

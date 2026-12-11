@@ -102,14 +102,14 @@ struct Draw {
 const SHADER: &str = r#"
 @group(0) @binding(0) var image:texture_2d<f32>;
 @group(0) @binding(1) var filtering:sampler;
-struct Params {alpha:vec4<f32>,planes:array<vec4<f32>,12>};
+struct Params {alpha:vec4<f32>,planes:array<vec4<f32>,14>};
 @group(0) @binding(2) var<uniform> params:Params;
 struct Output { @builtin(position) p:vec4<f32>, @location(0) uv:vec2<f32>, @location(1) clip_position:vec4<f32> };
 @vertex fn vs_main(@location(0) p:vec3<f32>,@location(1) uv:vec2<f32>)->Output {
  var o:Output;o.p=vec4<f32>(p,1.0);o.uv=uv;o.clip_position=o.p;return o;
 }
 fn clipped(p:vec4<f32>)->bool {
-    for(var i=0u;i<12u;i++) {
+    for(var i=0u;i<14u;i++) {
         let plane=params.planes[i];
         if all(plane.xyz==vec3<f32>(0.0)) {break;}
         if dot(plane,p)<-0.000001 {return true;}
@@ -177,7 +177,7 @@ impl Draw {
     fn uniform_values(&self) -> [[f32; 4]; 1 + super::sections::MAX_PLANES] {
         let mut values = [[0.; 4]; 1 + super::sections::MAX_PLANES];
         values[0][0] = self.opacity;
-        values[1..].copy_from_slice(&self.clips);
+        values[1..].copy_from_slice(&super::sections::depth_biased_clips(self.clips, 0.000005));
         values
     }
 }
@@ -354,7 +354,7 @@ impl egui_wgpu::CallbackTrait for Draw {
     }
 }
 impl App {
-    pub(super) fn pdf_underlay_depth_points(
+    pub(super) fn underlay_depth_points(
         &self,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
     ) -> Vec<(Pos2, f64)> {
@@ -363,40 +363,39 @@ impl App {
         }
         self.underlays
             .iter()
-            .filter(|u| {
-                matches!(u.data, crate::plan_trace::underlay::Data::Pdf { .. })
-                    && u.visible
-                    && u.transparency < 1.
-                    && !self.underlay_hidden(u.id)
-            })
+            .filter(|u| u.visible && u.transparency < 1. && !self.underlay_hidden(u.id))
             .flat_map(|u| {
-                let z = if self.building.enabled {
-                    let floor = self
-                        .building
-                        .underlay_floors
-                        .get(&u.id)
-                        .copied()
-                        .unwrap_or(self.building.floors[0].id);
-                    self.building.floor(floor).elevation_mm
-                } else {
-                    0.
-                };
-                u.corners()
+                self.underlay_corners(u.id)
                     .into_iter()
                     .flatten()
-                    .map(move |p| project([p[0], p[1], z]))
+                    .map(move |p| project(self.underlay_world(u.id, p)))
             })
             .collect()
     }
-    pub(super) fn spatial_underlays(
+    pub(super) fn spatial_underlays<'a>(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
-        projected: &[(Pos2, f64)],
+        projected: &impl Fn() -> &'a [(Pos2, f64)],
         depth_points: &[(Pos2, f64)],
         scene: &crate::plan_trace::fem::shell::Scene,
     ) {
+        spatial_depth::cad_cleanup(
+            painter,
+            rect,
+            self.underlays
+                .iter()
+                .filter(|u| {
+                    self.show_dxf
+                        && u.visible
+                        && u.transparency < 1.
+                        && !self.underlay_hidden(u.id)
+                        && matches!(u.data, crate::plan_trace::underlay::Data::Dxf(_))
+                })
+                .map(|u| u.id)
+                .collect(),
+        );
         if !self.show_dxf {
             cleanup(painter, rect, vec![]);
             super::pdf_vector_gpu::cleanup(painter, rect, vec![]);
@@ -425,21 +424,9 @@ impl App {
             ) {
                 return false;
             }
-            let z = if self.building.enabled {
-                self.building
-                    .floor(
-                        self.building
-                            .underlay_floors
-                            .get(id)
-                            .copied()
-                            .unwrap_or(self.building.floors[0].id),
-                    )
-                    .elevation_mm
-            } else {
-                0.
-            };
             u.corners().is_some_and(|q| {
-                Rect::from_points(&q.map(|p| project([p[0], p[1], z]).0)).intersects(rect)
+                Rect::from_points(&q.map(|p| project(self.underlay_world(*id, p)).0))
+                    .intersects(rect)
             })
         });
         self.pdf_tiles.borrow_mut().retain(&owners);
@@ -451,22 +438,9 @@ impl App {
             let crate::plan_trace::underlay::Data::Pdf { size_mm, .. } = &u.data else {
                 continue;
             };
-            let z = if self.building.enabled {
-                self.building
-                    .floor(
-                        self.building
-                            .underlay_floors
-                            .get(&u.id)
-                            .copied()
-                            .unwrap_or(self.building.floors[0].id),
-                    )
-                    .elevation_mm
-            } else {
-                0.
-            };
             let corners = [[0., 0.], [size_mm[0], 0.], *size_mm, [0., size_mm[1]]].map(|p| {
                 let q = u.point(p);
-                project([q[0], q[1], z]).0
+                project(self.underlay_world(u.id, q)).0
             });
             if Rect::from_points(&corners).intersects(rect) {
                 let display = if self.vector_pdf {
@@ -514,17 +488,8 @@ impl App {
             .iter()
             .filter(|u| u.visible && u.transparency < 1. && !self.underlay_hidden(u.id))
         {
-            let z = if self.building.enabled {
-                let floor = self
-                    .building
-                    .underlay_floors
-                    .get(&u.id)
-                    .copied()
-                    .unwrap_or(self.building.floors[0].id);
-                self.building.floor(floor).elevation_mm
-            } else {
-                0.
-            };
+            let frame = self.underlay_frame(u.id);
+            let world = |p| frame.point(p);
             let selected =
                 self.underlay_selection.contains(&u.id) || self.selected_underlay == Some(u.id);
             let hover = self.spatial.underlay_hover == Some(u.id)
@@ -533,7 +498,7 @@ impl App {
                 && self.scaling_op.is_none();
             if self.underlay_selectable(u) && (selected || hover) {
                 if let Some(q) = self.underlay_corners(u.id) {
-                    let q = q.map(|p| project([p[0], p[1], z]));
+                    let q = q.map(|p| project(world(p)));
                     for i in 0..4 {
                         vectors.line_on_face(
                             [q[i], q[(i + 1) % 4]],
@@ -559,7 +524,7 @@ impl App {
                     let corners =
                         [[0., 0.], [size_mm[0], 0.], *size_mm, [0., size_mm[1]]].map(|p| {
                             let q = u.point(p);
-                            project([q[0], q[1], z])
+                            project(world(q))
                         });
                     if !Rect::from_points(&corners.map(|p| p.0)).intersects(rect) {
                         continue;
@@ -627,7 +592,8 @@ impl App {
                     }
                 }
                 crate::plan_trace::underlay::Data::Dxf(_) => {
-                    let Some(d) = u.drawing() else { continue };
+                    let Some(d) = &self.drawing else { continue };
+                    let prefix = format!("#{} · ", u.id);
                     let ink = |layer: &str, rgb: [u8; 3]| {
                         let style = self.layers.get(layer);
                         if style.is_some_and(|s| !s.visible) {
@@ -642,67 +608,67 @@ impl App {
                             )
                         }
                     };
-                    for path in &d.paths {
-                        let Some(color) = ink(&path.layer, path.color.rgb()) else {
-                            continue;
-                        };
-                        let width = self.layers.get(&path.layer).map_or(1., |s| s.width);
-                        for (a, b) in path
-                            .points
-                            .iter()
-                            .zip(path.points.iter().cycle().skip(1))
-                            .take(if path.closed {
-                                path.points.len()
-                            } else {
-                                path.points.len().saturating_sub(1)
-                            })
-                        {
-                            vectors.line(
-                                [project([a[0], a[1], z]), project([b[0], b[1], z])],
-                                width,
-                                color,
-                            );
-                        }
+                    if let Some(mesh) = self.cad_underlay_mesh(u) {
+                        let matrix =
+                            self.cad_underlay_matrix(u, &mesh, project, rect, depth_points);
+                        spatial_depth::paint_cad(
+                            painter,
+                            rect,
+                            u.id,
+                            mesh.geometry.clone(),
+                            matrix,
+                        );
                     }
-                    for (triangles, rgb, layer) in &d.fills {
-                        if let Some(color) = ink(layer, rgb.rgb()) {
-                            for t in triangles {
+                    for line in d
+                        .hatch_lines
+                        .iter()
+                        .filter(|l| l.layer.starts_with(&prefix) && l.points[0] == l.points[1])
+                    {
+                        if let Some(color) = ink(
+                            &line.layer,
+                            line.color
+                                .rgb_for_background(self.drawing_visibility.canvas_background),
+                        ) {
+                            let points = line.points.map(|p| project(world(p)));
+                            let width = self.layers.get(&line.layer).map_or(1., |s| s.width);
+                            if points[0].0.distance(points[1].0) < 1e-5 {
+                                let (p, z) = points[0];
+                                let d = egui::Vec2::splat(width.max(1.) * 0.5);
                                 vectors.triangle(
-                                    t.map(|p| project([p[0], p[1], z])),
+                                    [((p - d), z), ((p + egui::vec2(d.x, -d.y)), z), ((p + d), z)],
                                     color,
-                                    0.000005,
+                                    0.00001,
                                 );
+                                vectors.triangle(
+                                    [((p - d), z), ((p + d), z), ((p + egui::vec2(-d.x, d.y)), z)],
+                                    color,
+                                    0.00001,
+                                );
+                            } else {
+                                vectors.line(points, width, color);
                             }
                         }
                     }
                     if self.show_text {
                         let occ = occlusion.get_or_insert_with(|| {
-                            spatial_results::Occlusion::new_visible(rect, scene, projected, self)
+                            spatial_results::Occlusion::new_visible(rect, scene, projected(), self)
                         });
-                        for label in &d.labels {
-                            let Some(color) = ink(&label.layer, label.color.rgb()) else {
+                        for label in d.labels.iter().filter(|l| l.layer.starts_with(&prefix)) {
+                            let Some(color) = ink(
+                                &label.layer,
+                                label
+                                    .color
+                                    .rgb_for_background(self.drawing_visibility.canvas_background),
+                            ) else {
                                 continue;
                             };
-                            let p = project([label.point[0], label.point[1], z]);
+                            let p = project(world(label.point));
                             if !occ.visible(p.0, p.1) {
                                 continue;
                             }
-                            let a = label.angle;
-                            let end = project([
-                                label.point[0] + a.cos() * label.height,
-                                label.point[1] + a.sin() * label.height,
-                                z,
-                            ])
-                            .0;
-                            let size = (end - p.0).length().clamp(1., 200.);
-                            let galley = painter.layout_no_wrap(
-                                label.text.clone(),
-                                egui::FontId::proportional(size),
-                                color,
-                            );
-                            let mut text = egui::epaint::TextShape::new(p.0, galley, color);
-                            text.angle = (end - p.0).angle();
-                            painter.add(text);
+                            crate::plan_trace::cad_text::paint(painter, rect, label, color, |p| {
+                                project(world(p)).0
+                            });
                         }
                     }
                 }
@@ -754,7 +720,7 @@ mod pdf_depth_tests {
             project([2000., 2000., -1000.]),
             project([2000., 2000., 1000.]),
         ];
-        let pdf_points = app.pdf_underlay_depth_points(&project);
+        let pdf_points = app.underlay_depth_points(&project);
         assert_eq!(pdf_points.len(), 4);
         shared.extend(pdf_points);
         let corners = app.underlays[0]
@@ -777,10 +743,10 @@ mod pdf_depth_tests {
             assert_eq!(wall < pdf, z > 0., "incorrect occlusion at Z={z}");
         }
         app.underlays[0].visible = false;
-        assert!(app.pdf_underlay_depth_points(&project).is_empty());
+        assert!(app.underlay_depth_points(&project).is_empty());
         app.underlays[0].visible = true;
         app.underlays[0].transparency = 1.;
-        assert!(app.pdf_underlay_depth_points(&project).is_empty());
+        assert!(app.underlay_depth_points(&project).is_empty());
     }
     #[test]
     fn pdf_refinement_keeps_the_previews_depth_and_total_coverage() {

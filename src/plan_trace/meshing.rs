@@ -12,6 +12,10 @@ use spade::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "meshing_fronts.rs"]
+mod fronts;
+pub(super) use fronts::Column as FrontColumn;
+
 pub use super::mesh_backend::Backend;
 
 const MAX_NODES: usize = super::limits::MAX_NODES;
@@ -51,7 +55,7 @@ fn weld_constraint_endpoints(lines: &mut [[Point; 2]]) {
 /// A CDT can contain faces between numerically collinear constraint fragments.
 /// Reject only faces thinner than the same numerical tolerance used to weld nodes.
 /// Check in final world coordinates: adding the region origin can lose low bits.
-fn numerical_sliver(p: [Point; 3]) -> bool {
+pub(super) fn numerical_sliver(p: [Point; 3]) -> bool {
     let u = [p[1][0] - p[0][0], p[1][1] - p[0][1]];
     let v = [p[2][0] - p[0][0], p[2][1] - p[0][1]];
     let twice_area = (u[0] * v[1] - u[1] * v[0]).abs();
@@ -193,6 +197,16 @@ pub struct Mesh {
     pub support_boundary: BTreeMap<u64, Vec<usize>>,
 }
 impl Mesh {
+    pub(super) fn calculation_sources<'a>(
+        &self,
+        all: &'a [Contour],
+    ) -> Result<std::borrow::Cow<'a, [Contour]>, String> {
+        match &self.building {
+            Some(data) => data.joint_alignment.sources(all),
+            None => Ok(std::borrow::Cow::Borrowed(all)),
+        }
+    }
+
     pub fn element_floor(&self, i: usize) -> u64 {
         self.building.as_ref().map_or(0, |b| b.element_floors[i])
     }
@@ -259,6 +273,92 @@ pub(super) fn on_segment(p: Point, s: [Point; 2]) -> bool {
     (-end_tolerance..=1. + end_tolerance).contains(&t)
         && ((p[0] - s[0][0]) * d[1] - (p[1] - s[0][1]) * d[0]).abs() / len < NODE_TOL
 }
+fn split_at_pins(edge: [Point; 2], pins: &rstar::RTree<Point>) -> Vec<[Point; 2]> {
+    let [a, b] = edge;
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let length = d[0].hypot(d[1]);
+    let bounds = rstar::AABB::from_corners(
+        std::array::from_fn(|i| a[i].min(b[i]) - 1e-7),
+        std::array::from_fn(|i| a[i].max(b[i]) + 1e-7),
+    );
+    let mut cuts = vec![(0., a), (length, b)];
+    for &p in pins.locate_in_envelope_intersecting(&bounds) {
+        let v = [p[0] - a[0], p[1] - a[1]];
+        if (v[0] * d[1] - v[1] * d[0]).abs() <= 1e-7 * length {
+            let along = (v[0] * d[0] + v[1] * d[1]) / length;
+            if NODE_TOL < along && along < length - NODE_TOL {
+                cuts.push((along, p));
+            }
+        }
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts.dedup_by(|a, b| (a.0 - b.0).abs() < NODE_TOL);
+    cuts.windows(2).map(|w| [w[0].1, w[1].1]).collect()
+}
+
+fn seed_rectangular_lattice(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    region: &Polygon<f64>,
+    origin: Point,
+    size: f64,
+    node_budget: usize,
+    reserved: &fronts::Cells,
+    spacing_at: impl Fn(&mini_fem::geo::Point<f64>) -> Option<f64>,
+) -> Result<Option<f64>, String> {
+    use rstar::{primitives::Line, PointDistance, RTree};
+
+    let Some(bounds) = region.bounding_rect() else {
+        return Ok(None);
+    };
+    let [nx, ny] = [bounds.width(), bounds.height()].map(|length| (length / size).round() as usize);
+    if nx == 0 || ny == 0 || nx.checked_mul(ny).is_none_or(|count| count > node_budget) {
+        return Ok(None);
+    }
+    let dx = bounds.width() / nx as f64;
+    let dy = bounds.height() / ny as f64;
+    let min_distance_squared = (0.2 * dx.min(dy)).powi(2);
+    let lines = cdt
+        .undirected_edges()
+        .filter(|edge| edge.is_constraint_edge())
+        .map(|edge| {
+            let [a, b] = edge.vertices().map(|vertex| vertex.position());
+            Line::new([a.x, a.y], [b.x, b.y])
+        })
+        .collect::<Vec<_>>();
+    let constraints = RTree::bulk_load(lines);
+    let existing = RTree::bulk_load(
+        cdt.vertices()
+            .map(|vertex| {
+                let p = vertex.position();
+                [p.x, p.y]
+            })
+            .collect(),
+    );
+    for i in 1..nx {
+        for j in 1..ny {
+            let x = bounds.min().x + i as f64 * dx;
+            let y = bounds.min().y + j as f64 * dy;
+            let local = [x - origin[0], y - origin[1]];
+            if reserved.covers_with_margin(local, 0.35 * dx.min(dy))
+                || constraints
+                    .nearest_neighbor(&local)
+                    .is_some_and(|edge| edge.distance_2(&local) < min_distance_squared)
+                || existing
+                    .nearest_neighbor(&local)
+                    .is_some_and(|point| point.distance_2(&local) < min_distance_squared)
+            {
+                continue;
+            }
+            let world = mini_fem::geo::Point::new(x, y);
+            if region.contains(&world) && spacing_at(&world) == Some(size) {
+                cdt.insert(Point2::new(local[0], local[1]))
+                    .map_err(|e| format!("Узел регулярной сетки: {e:?}"))?;
+            }
+        }
+    }
+    Ok(Some(dx * dy * 0.5 * (1. + 1e-8)))
+}
+
 pub fn generate(all: &[Contour], size: f64) -> Result<Mesh, String> {
     generate_backend(all, size, Backend::Spade)
 }
@@ -278,14 +378,32 @@ pub(crate) fn generate_with_contacts_backend(
     contacts: &[[Point; 2]],
     backend: Backend,
 ) -> Result<Mesh, String> {
-    generate_with_contacts_and_pins(all, size, contacts, &[], backend)
+    generate_with_contacts_and_pins(
+        all,
+        size,
+        contacts,
+        &[],
+        backend,
+        false,
+        FrontSources::default(),
+    )
 }
+
+#[derive(Default)]
+pub(super) struct FrontSources<'a> {
+    pub columns: &'a [FrontColumn],
+    pub wall_slices: BTreeMap<u64, Vec<[Point; 2]>>,
+    pub z: f64,
+}
+
 pub(super) fn generate_with_contacts_and_pins(
     all: &[Contour],
     size: f64,
     contacts: &[[Point; 2]],
     pins: &[Point],
     backend: Backend,
+    shared_edge_spacing: bool,
+    fronts: FrontSources<'_>,
 ) -> Result<Mesh, String> {
     if !size.is_finite() || size < 100. {
         return Err("Размер КЭ должен быть не менее 100 мм".into());
@@ -449,6 +567,29 @@ pub(super) fn generate_with_contacts_and_pins(
         .filter(|c| c.kind == Kind::Support)
         .map(|c| (c.id, c))
         .collect::<Vec<_>>();
+    let line_steps = all
+        .iter()
+        .filter(|c| {
+            (c.kind == Kind::Support || shared_edge_spacing && c.kind == Kind::Beam)
+                && c.mesh_size_mm > 0.
+        })
+        .flat_map(|c| {
+            let mut points = c.points.clone();
+            if c.closed() {
+                points.push(points[0]);
+            }
+            let step = if c.kind == Kind::Beam {
+                c.mesh_size_mm.min(size)
+            } else {
+                c.mesh_size_mm
+            };
+            points
+                .windows(2)
+                .map(|w| ([w[0], w[1]], step))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let pin_index = shared_edge_spacing.then(|| rstar::RTree::bulk_load(load_points.clone()));
     let mut mesh = Mesh {
         building: None,
         quads: vec![],
@@ -464,6 +605,7 @@ pub(super) fn generate_with_contacts_and_pins(
         let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
         let mut constraints = segments(&region);
         constraints.extend_from_slice(contacts);
+        constraints.extend(fronts.wall_slices.values().flatten().copied());
         // Retain interior slab boundaries for piecewise plate thickness/material.
         for slab in &slab_materials {
             for clipped in slab.intersection(&region).0 {
@@ -501,13 +643,20 @@ pub(super) fn generate_with_contacts_and_pins(
             }
         }
         let boundary = segments(&region);
-        let constraints = split_constraints(constraints)?
+        let mut constraints = split_constraints(constraints)?
             .into_iter()
             .filter(|[a, b]| {
                 let p = [a[0] + (b[0] - a[0]) * 0.5, a[1] + (b[1] - a[1]) * 0.5];
                 region.intersects(&mini_fem::geo::Point::new(p[0], p[1]))
                     || boundary.iter().any(|s| on_segment(p, *s))
-            });
+            })
+            .collect::<Vec<_>>();
+        if let Some(pins) = &pin_index {
+            constraints = constraints
+                .into_iter()
+                .flat_map(|edge| split_at_pins(edge, pins))
+                .collect();
+        }
         // Slab/support boundaries can overlap and be sampled independently.
         // Weld sub-micrometre numerical duplicates BEFORE adding constraints;
         // otherwise e.g. 2800 and 2800.0000000000005 become a zero-area FE.
@@ -559,18 +708,10 @@ pub(super) fn generate_with_contacts_and_pins(
                 })
                 .map(|((_, h), _)| *h)
                 .chain(
-                    supports
+                    line_steps
                         .iter()
-                        .filter(|(_, c)| c.mesh_size_mm > 0.)
-                        .filter(|(_, c)| {
-                            let mut p = c.points.clone();
-                            if c.closed() {
-                                p.push(p[0]);
-                            }
-                            p.windows(2)
-                                .any(|e| on_segment([midpoint.x(), midpoint.y()], [e[0], e[1]]))
-                        })
-                        .map(|(_, c)| c.mesh_size_mm),
+                        .filter(|(line, _)| on_segment([midpoint.x(), midpoint.y()], *line))
+                        .map(|(_, step)| *step),
                 )
                 .min_by(f64::total_cmp);
             let step = requested.unwrap_or(size);
@@ -623,6 +764,61 @@ pub(super) fn generate_with_contacts_and_pins(
         for (from, to) in constraint_edges {
             cdt.add_constraint_and_split(from, to, |p| p);
         }
+        let step_at = |point: &mini_fem::geo::Point<f64>| {
+            sizing
+                .iter()
+                .find(|(zone, _)| zone.contains(point))
+                .map_or(size, |(_, step)| *step)
+        };
+        let spacing_at = |p: Point| {
+            let point = [p[0] + origin[0], p[1] + origin[1]];
+            grid_area_at(point)
+                .is_none()
+                .then(|| step_at(&mini_fem::geo::Point::new(point[0], point[1])))
+        };
+        let reserved = if backend.advancing_front() {
+            fronts::build(
+                &mut cdt,
+                &region,
+                origin,
+                support_segments.iter().flat_map(|(id, segments)| {
+                    fronts
+                        .wall_slices
+                        .get(id)
+                        .unwrap_or(segments)
+                        .iter()
+                        .copied()
+                }),
+                fronts
+                    .columns
+                    .iter()
+                    .filter(|column| (column.z() - fronts.z).abs() < NODE_TOL),
+                backend == Backend::SpadeFront,
+                MAX_NODES.saturating_sub(mesh.nodes.len()),
+                spacing_at,
+                insert_node,
+            )?
+        } else {
+            fronts::Cells::default()
+        };
+        let regular_area = if matches!(backend, Backend::SpadeRegular | Backend::SpadeFront) {
+            let budget = MAX_NODES.saturating_sub(mesh.nodes.len() + cdt.num_vertices());
+            seed_rectangular_lattice(
+                &mut cdt,
+                &region,
+                origin,
+                size,
+                budget,
+                &reserved,
+                |point| {
+                    grid_area_at([point.x(), point.y()])
+                        .is_none()
+                        .then(|| step_at(point))
+                },
+            )?
+        } else {
+            None
+        };
         // Even an almost straight sampled spline may lie microscopically inside
         // the convex hull. Protect its exterior hull chords as well, otherwise
         // encroachment refinement can repeatedly split those irrelevant slivers.
@@ -637,9 +833,11 @@ pub(super) fn generate_with_contacts_and_pins(
         // Refine the CDT, then classify by the actual slab-minus-holes domain.
         let max_area = grids
             .iter()
-            .fold(3_f64.sqrt() * 0.25 * max_size * max_size, |area, grid| {
-                area.max(grid.cell_area() * 0.5 * (1. + 1e-8))
-            });
+            .fold(
+                (3_f64.sqrt() * 0.25 * max_size * max_size).max(regular_area.unwrap_or(0.)),
+                |area, grid| area.max(grid.cell_area() * 0.5 * (1. + 1e-8)),
+            )
+            .max(reserved.max_triangle_area());
         // Elongated prescribed grid cells are intentional; angle-only refinement
         // must not destroy them. Non-grid scenes retain the existing quality rule.
         let angle_limit = if grids
@@ -650,7 +848,7 @@ pub(super) fn generate_with_contacts_and_pins(
         } else {
             25.
         };
-        let raw = if backend == Backend::Gmsh {
+        let mut raw = if backend == Backend::Gmsh {
             super::mesh_backend::gmsh_refined(
                 &mut cdt,
                 |p| {
@@ -714,11 +912,10 @@ pub(super) fn generate_with_contacts_and_pins(
                         );
                         let world =
                             mini_fem::geo::Point::new(center.x + origin[0], center.y + origin[1]);
-                        let step = sizing
-                            .iter()
-                            .find(|(zone, _)| zone.contains(&world))
-                            .map_or(size, |(_, h)| *h);
+                        let step = step_at(&world);
                         let target_area = grid_area_at([world.x(), world.y()])
+                            .or_else(|| reserved.triangle_area([center.x, center.y]))
+                            .or(regular_area.filter(|_| step == size))
                             .unwrap_or(3_f64.sqrt() * 0.25 * step * step);
                         (area > target_area * 1.000001 && region.contains(&world)).then_some(center)
                     })
@@ -740,6 +937,13 @@ pub(super) fn generate_with_contacts_and_pins(
             }
             super::mesh_backend::spade(&cdt)
         };
+        if backend.advancing_front() {
+            super::quad_mesh::merge_four_triangle_fans(&mut raw, &load_point_handles, |p, area| {
+                let world = mini_fem::geo::Point::new(p[0] + origin[0], p[1] + origin[1]);
+                spacing_at(p)
+                    .is_some_and(|step| area <= 1.25 * step.powi(2) && region.contains(&world))
+            });
+        }
         let mut ids = BTreeMap::new();
         let mut faces = BTreeMap::new();
         for vs in &raw.triangles {
@@ -854,6 +1058,278 @@ pub(super) fn generate_with_contacts_and_pins(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regular_experiment_builds_rectangles_from_the_nominal_step() {
+        use super::super::quad_mesh::{process, Options};
+
+        let contours = [rect(1, Kind::Slab, None, 300., 400., 6400., 4300.)];
+        let experimental = Options {
+            backend: Backend::SpadeRegular,
+            optimise: true,
+            ..Options::default()
+        };
+        let baseline = Options {
+            backend: Backend::Spade,
+            merge: true,
+            ..experimental
+        };
+        let build = |options: Options| {
+            process(
+                generate_backend(&contours, 1000., options.backend).unwrap(),
+                options,
+            )
+            .unwrap()
+        };
+        let standard = build(baseline);
+        let regular = build(experimental);
+        println!("Standard: {} nodes, {} quads and {} triangles; regular: {} nodes, {} quads and {} triangles",
+            standard.nodes.len(), standard.quads.len(), standard.elements.len() - 2 * standard.quads.len(),
+            regular.nodes.len(), regular.quads.len(), regular.elements.len() - 2 * regular.quads.len());
+        assert_eq!(regular.nodes.len(), 7 * 5);
+        assert_eq!(regular.quads.len(), 6 * 4);
+        assert_eq!(regular.elements.len(), 2 * regular.quads.len());
+        assert!(regular.nodes.iter().all(|node| {
+            [
+                (node.xy[0] - 300.) / (6400. / 6.),
+                (node.xy[1] - 400.) / (4300. / 4.),
+            ]
+            .into_iter()
+            .all(|v| (v - v.round()).abs() < 1e-8)
+        }));
+    }
+
+    #[test]
+    fn advancing_front_builds_wall_rows_and_rotated_column_cells_before_the_span() {
+        for backend in [Backend::SpadeFront, Backend::SpadeSupports] {
+            check_wall_rows_and_rotated_column_cells(backend);
+        }
+    }
+
+    fn check_wall_rows_and_rotated_column_cells(backend: Backend) {
+        use super::super::quad_mesh::{process, Options};
+
+        let center = [1900., 1500.];
+        let angle = std::f64::consts::FRAC_PI_6;
+        let mut wall = rect(3, Kind::Support, None, 0., 0., 0., 0.);
+        wall.points = vec![[3000., 3470.], [5400., 3470.]];
+        wall.support_open = true;
+        let contours = [
+            rect(1, Kind::Slab, None, 0., 0., 6800., 5600.),
+            rect(2, Kind::Hole, Some(1), 4900., 3970., 400., 650.),
+            wall,
+        ];
+        let options = Options {
+            backend,
+            optimise: true,
+            adaptive_smoothing: true,
+            flip_free_diagonals: true,
+            ..Default::default()
+        };
+        let mesh = process(
+            generate_with_contacts_and_pins(
+                &contours,
+                600.,
+                &[],
+                &[center],
+                options.backend,
+                true,
+                FrontSources {
+                    columns: &[FrontColumn::Axis {
+                        center,
+                        angle,
+                        z: 0.,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            options,
+        )
+        .unwrap();
+        let has_quad = |expected: [Point; 4]| {
+            mesh.quads.iter().any(|q| {
+                let points = q.nodes.map(|i| mesh.nodes[i].xy);
+                expected.iter().all(|&p| {
+                    points
+                        .iter()
+                        .any(|&q| (p[0] - q[0]).hypot(p[1] - q[1]) < NODE_TOL)
+                })
+            })
+        };
+        for [lo, hi] in [
+            [2570., 3020.],
+            [3020., 3470.],
+            [3470., 3920.],
+            [3920., 4370.],
+        ] {
+            assert!(
+                has_quad([[3600., lo], [4200., lo], [4200., hi], [3600., hi]]),
+                "row {lo}–{hi}"
+            );
+        }
+        let (s, c) = angle.sin_cos();
+        for a in [-450., 450.] {
+            for b in [-450., 450.] {
+                let p = |u: f64, v: f64| [center[0] + u * c - v * s, center[1] + u * s + v * c];
+                assert!(has_quad([center, p(a, 0.), p(a, b), p(0., b)]));
+            }
+        }
+        let area = mesh
+            .elements
+            .iter()
+            .map(|e| {
+                let triangle = polygon(&e.nodes.map(|i| mesh.nodes[i].xy));
+                let opening = polygon(&contours[1].points);
+                assert!(triangle.intersection(&opening).unsigned_area() < 1e-4);
+                triangle.unsigned_area()
+            })
+            .sum::<f64>();
+        assert!((area - (6800. * 5600. - 400. * 650.)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fronts_from_two_walls_continue_past_two_rows_and_join_in_the_span() {
+        use super::super::quad_mesh::{process, Options};
+
+        let wall = |id, y| {
+            let mut wall = rect(id, Kind::Support, None, 0., 0., 0., 0.);
+            wall.points = vec![[1800., y], [8400., y]];
+            wall.support_open = true;
+            wall
+        };
+        let contours = [
+            rect(1, Kind::Slab, None, 0., 0., 10200., 7000.),
+            wall(2, 1200.),
+            wall(3, 5750.),
+        ];
+        let options = Options {
+            backend: Backend::SpadeFront,
+            optimise: true,
+            ..Default::default()
+        };
+        let mesh = process(
+            generate_backend(&contours, 600., options.backend).unwrap(),
+            options,
+        )
+        .unwrap();
+        let x = 5100.;
+        let mut intervals = Vec::new();
+        let mut beyond_wall = Vec::new();
+        let mut exterior_row = false;
+        for q in &mesh.quads {
+            let p = q.nodes.map(|n| mesh.nodes[n].xy);
+            let bounds = |i: usize| {
+                p.iter()
+                    .map(|p| p[i])
+                    .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], x| {
+                        [lo.min(x), hi.max(x)]
+                    })
+            };
+            let [lo, hi] = bounds(0);
+            let [from, to] = bounds(1);
+            let rectangle = p.iter().all(|p| {
+                ((p[0] - lo).abs() < NODE_TOL || (p[0] - hi).abs() < NODE_TOL)
+                    && ((p[1] - from).abs() < NODE_TOL || (p[1] - to).abs() < NODE_TOL)
+            });
+            if rectangle && lo < x && x < hi && from >= 1200. - NODE_TOL && to <= 5750. + NODE_TOL {
+                intervals.push([from, to]);
+            }
+            if rectangle
+                && hi <= 1800. + NODE_TOL
+                && (from - 1650.).abs() < NODE_TOL
+                && (to - 2100.).abs() < NODE_TOL
+            {
+                beyond_wall.push([lo, hi]);
+            }
+            exterior_row |= rectangle && lo.abs() < NODE_TOL && (hi - 450.).abs() < NODE_TOL;
+        }
+        intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(intervals.len(), 10, "{intervals:?}");
+        assert!((intervals[0][0] - 1200.).abs() < NODE_TOL);
+        assert!((intervals[9][1] - 5750.).abs() < NODE_TOL);
+        assert!(intervals
+            .windows(2)
+            .all(|p| (p[0][1] - p[1][0]).abs() < NODE_TOL));
+        assert!(intervals
+            .iter()
+            .any(|[a, b]| (b - a - 500.).abs() < NODE_TOL));
+        assert!(
+            beyond_wall.iter().any(|interval| interval
+                .iter()
+                .zip([1200., 1800.])
+                .all(|(a, b)| (a - b).abs() < NODE_TOL)),
+            "{beyond_wall:?}"
+        );
+        // The next full tangential cell would narrow the transition into the
+        // new row from the free perimeter to 150 mm.
+        assert!(exterior_row);
+    }
+
+    #[test]
+    fn regular_experiment_preserves_holes_shared_edges_and_pinned_points() {
+        use super::super::quad_mesh::{process, Options};
+
+        let contours = [
+            rect(1, Kind::Slab, None, 0., 0., 6000., 4000.),
+            rect(2, Kind::Hole, Some(1), 900., 900., 1300., 900.),
+        ];
+        let contacts = [[[3500., 0.], [3500., 4000.]]];
+        let pin = [3920., 1310.];
+        for backend in [
+            Backend::SpadeRegular,
+            Backend::SpadeFront,
+            Backend::SpadeSupports,
+        ] {
+            let options = Options {
+                backend,
+                optimise: true,
+                ..Options::default()
+            };
+            let mesh = process(
+                generate_with_contacts_and_pins(
+                    &contours,
+                    700.,
+                    &contacts,
+                    &[pin],
+                    options.backend,
+                    true,
+                    FrontSources::default(),
+                )
+                .unwrap(),
+                options,
+            )
+            .unwrap();
+            assert!(!mesh.quads.is_empty());
+            let fixed = mesh.nodes.iter().position(|n| n.xy == pin).unwrap();
+            assert!(mesh.constrained_nodes.contains(&fixed));
+            let hole = polygon(&contours[1].points);
+            let total = mesh
+                .elements
+                .iter()
+                .map(|element| {
+                    let triangle = polygon(&element.nodes.map(|id| mesh.nodes[id].xy));
+                    assert!(triangle.intersection(&hole).unsigned_area() < 1e-4);
+                    triangle.unsigned_area()
+                })
+                .sum::<f64>();
+            assert!((total - (6000. * 4000. - 1300. * 900.)).abs() < 1e-4);
+            let shared_length = mesh
+                .constrained_edges
+                .iter()
+                .filter_map(|edge| {
+                    let [a, b] = edge.map(|n| mesh.nodes[n].xy);
+                    (a[0] == 3500. && b[0] == 3500.).then_some((b[1] - a[1]).abs())
+                })
+                .sum::<f64>();
+            assert!((shared_length - 4000.).abs() < 1e-8);
+            assert!(mesh
+                .quads
+                .iter()
+                .all(|q| !mesh.constrained_edges.contains(&q.diagonal)));
+        }
+    }
+
     #[test]
     fn opted_in_load_boundaries_and_point_constrain_mesh_without_cutting_plate() {
         use super::super::loads::{ForceUnits, LoadData, Magnitude};
@@ -907,6 +1383,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -957,6 +1434,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -994,6 +1472,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
         ] {
             let mesh = super::super::quad_mesh::process(original.clone(), options).unwrap();
@@ -1111,6 +1590,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
         ] {
             let mesh = super::super::quad_mesh::process(mesh.clone(), options).unwrap();

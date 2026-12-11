@@ -897,6 +897,7 @@ fn decode_load(
         4 => LoadShape::Area,
         _ => return Err("Флаги формы нагрузки не поддерживаются".into()),
     };
+    let mut holes = Vec::new();
     let points = match shape {
         LoadShape::Point => {
             return Err(
@@ -927,15 +928,13 @@ fn decode_load(
             let polys = polylines(d, b, bb);
             let outer: Vec<_> = polys
                 .iter()
-                .filter(|v| v.flags & 1 == 1 && closed(v))
+                .filter(|v| v.flags & 0x80 == 0 && closed(v))
                 .collect();
-            if outer.len() != 1 {
-                return Err("Контур площадной нагрузки не замкнут, имеет отверстия или неоднозначную границу".into());
+            if outer.len() != 1 || polys.iter().any(|v| !closed(v)) {
+                return Err("Неоднозначная или незамкнутая граница площадной нагрузки".into());
             }
-            if polys.iter().any(|v| v.start != outer[0].start) {
-                return Err(
-                    "Дополнительные контуры/отверстия площадной нагрузки не восстановлены".into(),
-                );
+            for hole in polys.iter().filter(|v| v.flags & 0x80 != 0) {
+                holes.push(polygon(hole, f.base_elevation_m)?);
             }
             polygon(outer[0], f.base_elevation_m)?
         }
@@ -958,7 +957,7 @@ fn decode_load(
         intensity_2_tf: d.f64(p + 8)?,
         direction: [dir.x, dir.y, dir.z],
         points_m: points,
-        holes_m: Vec::new(),
+        holes_m: holes,
         raw_flags: flags,
         additional_scalar_3_raw: d.f64(p + 16)?,
         additional_scalar_4_raw: d.f64(p + 24)?,

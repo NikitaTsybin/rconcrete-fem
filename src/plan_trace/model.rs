@@ -23,10 +23,11 @@ pub enum Kind {
     Foundation,
     RigidLink,
     PointRestraint,
+    Space,
 }
 impl Kind {
     pub fn is_annotation(self) -> bool {
-        matches!(self, Self::Auxiliary | Self::Axis)
+        matches!(self, Self::Auxiliary | Self::Axis | Self::Space)
     }
     pub fn is_restraint(self) -> bool {
         matches!(self, Self::Restraint | Self::PointRestraint)
@@ -64,7 +65,7 @@ impl Kind {
             _ => 2,
         }
     }
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Slab,
         Self::Hole,
         Self::Support,
@@ -76,6 +77,7 @@ impl Kind {
         Self::Triangulation,
         Self::Punching,
         Self::Foundation,
+        Self::Space,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -98,6 +100,7 @@ impl Kind {
             Self::Triangulation => "Ограничение триангуляции",
             Self::LoadHole => "Отверстие нагрузки",
             Self::Punching => "Область суммирования",
+            Self::Space => "Пространство",
         }
     }
     pub fn color(self) -> eframe::egui::Color32 {
@@ -110,6 +113,7 @@ impl Kind {
             Self::Punching => eframe::egui::Color32::from_rgb(210, 185, 100),
             Self::Auxiliary => eframe::egui::Color32::from_rgb(185, 185, 195),
             Self::Axis => eframe::egui::Color32::from_rgb(185, 185, 195),
+            Self::Space => eframe::egui::Color32::from_rgb(80, 205, 205),
             Self::Column => eframe::egui::Color32::from_rgb(190, 160, 240),
             Self::Foundation => eframe::egui::Color32::from_rgb(160, 180, 90),
             Self::Restraint | Self::PointRestraint => eframe::egui::Color32::from_rgb(240, 170, 75),
@@ -174,8 +178,34 @@ fn is_default_wall_opening_height(value: &f64) -> bool {
 fn is_zero(value: &f64) -> bool {
     *value == 0.
 }
+fn default_axis_extension() -> f64 {
+    2000.
+}
+fn is_default_axis_extension(value: &f64) -> bool {
+    *value == default_axis_extension()
+}
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub struct Placement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_color: Option<[u8; 3]>,
+    #[serde(
+        default = "default_axis_extension",
+        skip_serializing_if = "is_default_axis_extension"
+    )]
+    pub axis_extension_mm: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub space_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_type_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_load: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_top: Option<LevelRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receives_wind: bool,
+    /// Managed wind loads (including copies/split parts) are replaced on wind reassignment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_wind: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wall_rigid_zones: bool,
     /// Shared geometry/properties across independently identified storey instances.
@@ -195,6 +225,9 @@ pub struct Placement {
     /// Add uniform FE divisions between the column's mandatory contact nodes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub column_subdivide: bool,
+    /// Bits X, Y, Z, Ux, Uy, Uz in the member's axes, at its first and last end.
+    #[serde(default, skip_serializing_if = "no_end_releases")]
+    pub beam_releases: [u8; 2],
     #[serde(default)]
     pub cut_other_slabs: bool,
     #[serde(default)]
@@ -218,6 +251,14 @@ pub struct Placement {
 impl Default for Placement {
     fn default() -> Self {
         Self {
+            load_color: None,
+            axis_extension_mm: default_axis_extension(),
+            receives_wind: false,
+            space_type: String::new(),
+            space_type_id: None,
+            space_load: None,
+            space_top: None,
+            automatic_wind: false,
             wall_rigid_zones: false,
             floor_group: None,
             wall_opening_bottom_mm: 0.,
@@ -225,6 +266,7 @@ impl Default for Placement {
             beam_z_mm: None,
             movement_locked: false,
             column_subdivide: false,
+            beam_releases: [0; 2],
             cut_other_slabs: false,
             cut_source: None,
             cut_part: 0,
@@ -241,7 +283,19 @@ impl Default for Placement {
         }
     }
 }
+fn no_end_releases(releases: &[u8; 2]) -> bool {
+    *releases == [0; 2]
+}
 impl Placement {
+    pub fn same_mesh_geometry(&self, other: &Self) -> bool {
+        if self.receives_wind == other.receives_wind && self.load_color == other.load_color {
+            return self.same_except_movement_lock(other);
+        }
+        let mut geometry = self.clone();
+        geometry.receives_wind = other.receives_wind;
+        geometry.load_color = other.load_color;
+        geometry.same_except_movement_lock(other)
+    }
     pub fn same_except_movement_lock(&self, other: &Self) -> bool {
         if self.movement_locked == other.movement_locked && self.floor_group == other.floor_group {
             return self == other;
@@ -262,6 +316,15 @@ impl Placement {
         *self == Self::default()
     }
     pub fn validate(&self) -> Result<(), String> {
+        if self.beam_releases.iter().any(|&mask| mask > 63) {
+            return Err("Некорректные направления шарнира стержня".into());
+        }
+        if !self.axis_extension_mm.is_finite() || !(0. ..=1e6).contains(&self.axis_extension_mm) {
+            return Err("Продление осей: допустимо от 0 до 1000000 мм".into());
+        }
+        if self.space_type.len() > 1024 {
+            return Err("Тип пространства: не более 1024 байт".into());
+        }
         if !self.wall_opening_bottom_mm.is_finite()
             || self.wall_opening_bottom_mm.abs() > 1e6
             || !self.wall_opening_height_mm.is_finite()
@@ -282,7 +345,8 @@ impl Placement {
             return Err("Жёсткие вставки: допустимо смещение от -1000000 до 1000000 мм".into());
         }
         if [self.slab, self.bottom, self.top]
-            .iter()
+            .into_iter()
+            .chain(self.space_top)
             .any(|v| !v.offset_mm.is_finite() || v.offset_mm.abs() > 1e6)
         {
             return Err("Некорректное смещение уровня объекта".into());
@@ -371,7 +435,7 @@ pub fn same_mesh_input(a: &[Contour], b: &[Contour]) -> bool {
                 && a.kind == b.kind
                 && a.support_open == b.support_open
                 && a.mesh_size_mm == b.mesh_size_mm
-                && a.placement.same_except_movement_lock(&b.placement)
+                && a.placement.same_mesh_geometry(&b.placement)
                 && a.closed() == b.closed()
                 && a.points == b.points
                 && (a.kind != Kind::Column || a.column_angle == b.column_angle)
@@ -954,12 +1018,20 @@ impl Contour {
         if self.grid.is_some() {
             return false;
         }
-        if self.curves.is_empty() {
-            return self.points.len() > if !self.closed() { 2 } else { 3 };
+        if self
+            .curves
+            .iter()
+            .all(|curve| matches!(curve, Curve::Line(..)))
+        {
+            return index < self.points.len()
+                && self.points.len() > if !self.closed() { 2 } else { 3 };
         }
         let Some(p) = self.handles().get(index).copied() else {
             return false;
         };
+        if self.removable_line_join(p).is_some() {
+            return true;
+        }
         let count = self
             .curves
             .iter()
@@ -973,7 +1045,41 @@ impl Contour {
                 _ => false,
             })
     }
+    fn removable_line_join(&self, p: Point) -> Option<((usize, Point), (usize, Point))> {
+        // The full endpoints of analytical curves must stay attached to their
+        // neighbours. Only join two consecutive straight edges here.
+        if self
+            .curves
+            .iter()
+            .any(|curve| !matches!(curve, Curve::Line(..)) && curve.controls().contains(&p))
+        {
+            return None;
+        }
+        let edges = self.straight_edges();
+        let incoming = edges
+            .iter()
+            .find_map(|&(i, a, b)| (b == p).then_some((i, a)))?;
+        let outgoing = edges
+            .iter()
+            .find_map(|&(i, a, b)| (a == p).then_some((i, b)))?;
+        let last = self.curves.len() - 1
+            + usize::from(self.curves.last()?.endpoints().1 != self.curves.first()?.endpoints().0);
+        (incoming.0 + 1 == outgoing.0 || (self.closed() && incoming.0 == last && outgoing.0 == 0))
+            .then_some((incoming, outgoing))
+    }
     pub fn change_handle(&mut self, index: usize, add: bool) -> Result<(), String> {
+        if !add {
+            if !self.can_remove(index) {
+                return Err("Эту вершину нельзя удалить".into());
+            }
+            if self
+                .curves
+                .iter()
+                .all(|curve| matches!(curve, Curve::Line(..)))
+            {
+                self.curves.clear();
+            }
+        }
         if self.curves.is_empty() {
             if self.kind == Kind::Punching {
                 if let Some(r) = &mut self.refinement {
@@ -1017,6 +1123,18 @@ impl Contour {
             return Err("Для дуги и эллипса изменяйте управляющие точки; для сплайна можно добавлять и удалять точки".into());
         }
         let p = self.handles()[index];
+        if !add {
+            if let Some(((incoming, a), (outgoing, b))) = self.removable_line_join(p) {
+                if incoming == self.curves.len() || outgoing == self.curves.len() {
+                    let first = self.curves[0].endpoints().0;
+                    let last = self.curves.last().unwrap().endpoints().1;
+                    self.curves.push(Curve::Line(last, first));
+                }
+                self.curves[incoming] = Curve::Line(a, b);
+                self.curves.remove(outgoing);
+                return self.rebuild();
+            }
+        }
         for i in 0..self.curves.len() {
             match &mut self.curves[i] {
                 Curve::Spline { controls, closed } => {
@@ -1309,6 +1427,11 @@ fn polygon(points: &[Point]) -> mini_fem::geo::Polygon<f64> {
     )
 }
 pub fn validate_candidate(all: &[Contour], candidate: &Contour) -> Result<(), String> {
+    if candidate.kind == Kind::Space
+        && (candidate.parent.is_some() || candidate.support_open || candidate.load.is_some())
+    {
+        return Err("Пространство — самостоятельная замкнутая область без нагрузки".into());
+    }
     if candidate.kind == Kind::Axis {
         if candidate.points.len() != 2
             || !candidate.curves.is_empty()
@@ -1518,6 +1641,52 @@ pub(super) fn polygon_triangles(polygon: &mini_fem::geo::Polygon<f64>) -> Vec<[P
         .chunks_exact(3)
         .map(|t| std::array::from_fn(|i| [coordinates[2 * t[i]], coordinates[2 * t[i] + 1]]))
         .collect()
+}
+
+/// Preserve every ring edge, including at vertices shared by several rings.
+pub(super) fn constrained_polygon_triangles(
+    poly: &mini_fem::geo::Polygon<f64>,
+) -> Result<Vec<[Point; 3]>, String> {
+    use mini_fem::geo::Contains;
+    use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
+
+    let Some(origin) = poly.exterior().0.first() else {
+        return Ok(Vec::new());
+    };
+    let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
+    let mut boundaries = Vec::new();
+    for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
+        let handles = ring
+            .0
+            .iter()
+            .map(|p| {
+                cdt.insert(Point2::new(p.x - origin.x, p.y - origin.y))
+                    .map_err(|e| format!("Разбиение области: {e:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        boundaries.extend(handles.windows(2).map(|p| [p[0], p[1]]));
+    }
+    for [a, b] in boundaries {
+        if a != b {
+            if !cdt.can_add_constraint(a, b) {
+                return Err("Разбиение области: пересекающиеся границы отверстий".into());
+            }
+            cdt.add_constraint(a, b);
+        }
+    }
+    Ok(cdt
+        .inner_faces()
+        .filter_map(|f| {
+            let t = f
+                .vertices()
+                .map(|v| [v.position().x + origin.x, v.position().y + origin.y]);
+            let center = mini_fem::geo::Point::new(
+                t.iter().map(|p| p[0]).sum::<f64>() / 3.,
+                t.iter().map(|p| p[1]).sum::<f64>() / 3.,
+            );
+            poly.contains(&center).then_some(t)
+        })
+        .collect())
 }
 
 pub fn slab_triangles_with_owner<'a>(

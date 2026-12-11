@@ -168,6 +168,10 @@ impl App {
         rect: Rect,
         stroke: Stroke,
     ) {
+        if c.kind == Kind::Axis {
+            self.paint_axis_2d(painter, c, self.camera, rect, stroke);
+            return;
+        }
         if c.kind == Kind::Column {
             let handles = self.plan_edit_handles(c);
             if handles.len() > 1 {

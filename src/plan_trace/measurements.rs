@@ -1,4 +1,14 @@
 use super::*;
+#[cfg(test)]
+#[path = "measurement_cad_snap_tests.rs"]
+mod cad_snap_tests;
+#[cfg(test)]
+#[path = "measurement_constraints_tests.rs"]
+mod constraint_tests;
+#[path = "dimension_constraints.rs"]
+mod constraints;
+#[path = "measurement_snap.rs"]
+mod measurement_snap;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Measurement {
     pub id: u64,
@@ -18,6 +28,17 @@ impl Measurement {
     pub fn xyz(&self) -> [[f64; 3]; 2] {
         let z = self.spatial.as_ref().map_or([0., 0.], |s| s.z);
         [[self.a[0], self.a[1], z[0]], [self.b[0], self.b[1], z[1]]]
+    }
+
+    fn spatial_geometry(&self, floor_z: f64) -> ([[f64; 3]; 2], [[f64; 3]; 2]) {
+        let mut ends = self.xyz();
+        let shift = if let Some(s) = &self.spatial {
+            s.shift
+        } else {
+            ends.iter_mut().for_each(|p| p[2] = floor_z);
+            [0.; 3]
+        };
+        (ends, ends.map(|p| std::array::from_fn(|i| p[i] + shift[i])))
     }
 
     pub fn length(&self) -> f64 {
@@ -48,6 +69,7 @@ pub(super) struct EndpointDrag {
     anchor: Point,
 }
 pub(super) struct Tool {
+    pub locks: constraints::AxisLocks,
     pub drag: Option<EndpointDrag>,
     pub items: Vec<Measurement>,
     pub show: bool,
@@ -63,6 +85,7 @@ pub(super) struct Tool {
 impl Default for Tool {
     fn default() -> Self {
         Self {
+            locks: Default::default(),
             drag: None,
             items: vec![],
             show: true,
@@ -78,6 +101,29 @@ impl Default for Tool {
     }
 }
 impl Tool {
+    fn planar_endpoint(&self, a: Point, b: Point) -> Point {
+        let p = self.locks.project([a[0], a[1], 0.], [b[0], b[1], 0.]);
+        [p[0], p[1]]
+    }
+    fn revalidate_draft(&mut self) -> bool {
+        let ends = if self.spatial_draft.len() == 2 {
+            let a = self.spatial_draft[0];
+            Some([a, self.locks.project(a, self.spatial_draft[1])])
+        } else {
+            self.first.zip(self.second).map(|(a, b)| {
+                let b = self.planar_endpoint(a, b);
+                [[a[0], a[1], 0.], [b[0], b[1], 0.]]
+            })
+        };
+        if ends.is_some_and(|[a, b]| {
+            a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>() <= 1e-12
+        }) {
+            self.second = None;
+            self.spatial_draft.truncate(1);
+            return false;
+        }
+        true
+    }
     pub fn restore(items: Vec<Measurement>, show: bool) -> Self {
         let next = items
             .iter()
@@ -91,6 +137,17 @@ impl Tool {
             next,
             ..Default::default()
         }
+    }
+    pub(super) fn replace_items(&mut self, items: Vec<Measurement>) {
+        self.next = self.next.max(
+            items
+                .iter()
+                .map(|m| m.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        self.items = items;
     }
     pub fn stop(&mut self) {
         self.active = false;
@@ -118,6 +175,7 @@ impl Tool {
             return Err("Некорректная точка измерения".into());
         }
         if let (Some(a), Some(b)) = (self.first, self.second) {
+            let b = self.planar_endpoint(a, b);
             if self.items.len() >= 10000 {
                 return Err("Достигнут лимит размеров (10000)".into());
             }
@@ -141,7 +199,8 @@ impl Tool {
             self.second = None;
             Ok(Some(id))
         } else if let Some(a) = self.first {
-            let length = (p[0] - a[0]).hypot(p[1] - a[1]);
+            let b = self.planar_endpoint(a, p);
+            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
             if !length.is_finite() || length <= 1e-6 {
                 return Err("Точки размера должны различаться и задавать конечную длину".into());
             }
@@ -227,6 +286,7 @@ impl App {
         let mut select = None;
         egui::Window::new("Измерения")
             .id(egui::Id::new("measurement_window"))
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .default_width(340.)
@@ -262,6 +322,27 @@ impl App {
                         .wrap(),
                     );
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Блокировать");
+                    let mut changed = false;
+                    for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        let mut locked = self.measurements.locks.get(axis);
+                        if ui.add_enabled(locked || self.measurements.locks.count() < 2,
+                            egui::Checkbox::new(&mut locked, label))
+                            .on_hover_text(format!("Фиксировать {label} второй точки по первой"))
+                            .on_disabled_hover_text("Можно блокировать не более двух координат")
+                            .changed() {
+                            changed |= self.measurements.locks.set(axis, locked);
+                        }
+                    }
+                    if changed && !self.measurements.revalidate_draft() {
+                        self.status = "При выбранных блокировках точки совпадают. Укажите другую вторую точку.".into();
+                    }
+                });
+                if self.spatial.enabled && self.editing_views.active.is_some() && self.measurements.locks.count()==2 {
+                    let axis=(0..3).find(|&i|!self.measurements.locks.get(i)).unwrap();
+                    ui.small(format!("Вдоль {} · выноска в плоскости вида",["X","Y","Z"][axis]));
+                } else { ui.small(self.measurements.locks.label(self.spatial.enabled)); }
                 ui.separator();
                 if self.measurements.items.is_empty() {
                     ui.label("Размеров пока нет.");
@@ -330,6 +411,69 @@ impl App {
             self.start_measuring();
         }
     }
+    fn measurement_floor_z(&self) -> f64 {
+        if self.building.enabled {
+            self.building.floor(self.building.active).elevation_mm
+        } else {
+            0.
+        }
+    }
+
+    pub(super) fn extend_measurement_depth(
+        &self,
+        depth_points: &mut Vec<(Pos2, f64)>,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+    ) {
+        if !self.measurements.show {
+            return;
+        }
+        let floor_z = self.measurement_floor_z();
+        for m in self
+            .measurements
+            .items
+            .iter()
+            .filter(|m| !self.dimension_hidden(m.id))
+        {
+            let (ends, moved) = m.spatial_geometry(floor_z);
+            if self.sections.intersects(ends.into_iter().chain(moved)) {
+                depth_points.extend(ends.into_iter().chain(moved).map(project));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn smoke_view_measurements(&mut self) {
+        let Some(view) = self.active_editing_view() else {
+            return;
+        };
+        let boundary = view.plane.offset(0);
+        let inward = if view.plane.positive { 1. } else { -1. };
+        self.measurements = Tool::restore(
+            [
+                (0., 500., 5000.),
+                (1200., 1350., 4400.),
+                (-500., 2200., 3800.),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (depth, z, length))| {
+                let y = boundary + inward * depth;
+                Measurement {
+                    id: i as u64 + 1,
+                    a: [1000., y],
+                    b: [1000. + length, y],
+                    offset: None,
+                    spatial: Some(Spatial {
+                        z: [z; 2],
+                        shift: [0., 0., 350.],
+                    }),
+                }
+            })
+            .collect(),
+            true,
+        );
+    }
+
     pub(super) fn spatial_measurements(
         &mut self,
         ui: &egui::Ui,
@@ -337,62 +481,33 @@ impl App {
         rect: Rect,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
         projected: &[(Pos2, f64)],
+        depth_points: &[(Pos2, f64)],
         occlusion: Option<&spatial_results::Occlusion>,
         input: bool,
     ) -> bool {
         let active = self.measurements.active;
+        let view_normal = self.editing_view_frame().map(|f| f.n);
         if !active && (!self.measurements.show || self.measurements.items.is_empty()) {
             return false;
         }
         let pointer = response.hover_pos().filter(|p| rect.contains(*p));
-        let floor_z = if self.building.enabled {
-            self.building.floor(self.building.active).elevation_mm
-        } else {
-            0.
-        };
-        let target = if active && input {
+        let floor_z = self.measurement_floor_z();
+        let raw_target = if active && input && self.measurements.spatial_draft.len() < 2 {
             pointer.and_then(|p| {
-                self.spatial_vertex_snap(p, project, projected, rect, None)
-                    .map(|s| s.1)
-                    .or_else(|| {
-                        spatial_edit::plane_camera(project, floor_z).map(|camera| {
-                            let xy = camera.world(p, rect);
-                            [xy[0], xy[1], floor_z]
-                        })
-                    })
+                self.spatial_measurement_target(ui, rect, p, project, projected, occlusion)
             })
         } else {
             None
         };
-        // Map a screen displacement back into the camera-facing world plane.
-        // Orthographic projection has rank two even when XY is viewed edge-on.
-        let screen_shift = |ends: [[f64; 3]; 2], pointer: Pos2| {
-            let a = project(ends[0]).0;
-            let b = project(ends[1]).0;
-            let d = b - a;
-            let normal = if d.length() > 1e-4 {
-                egui::vec2(-d.y, d.x) / d.length()
-            } else {
-                egui::vec2(1., 0.)
-            };
-            let delta = normal * (pointer - (a + (b - a) * 0.5)).dot(normal);
-            let origin = project([0., 0., 0.]).0;
-            let axes: [Vec2; 3] = std::array::from_fn(|i| {
-                let mut p = [0.; 3];
-                p[i] = 1000.;
-                (project(p).0 - origin) / 1000.
-            });
-            let xx = axes.iter().map(|v| (v.x as f64).powi(2)).sum::<f64>();
-            let yy = axes.iter().map(|v| (v.y as f64).powi(2)).sum::<f64>();
-            let xy = axes.iter().map(|v| v.x as f64 * v.y as f64).sum::<f64>();
-            let det = xx * yy - xy * xy;
-            if det <= 1e-30 {
-                return [0.; 3];
-            }
-            let u = (yy * delta.x as f64 - xy * delta.y as f64) / det;
-            let v = (xx * delta.y as f64 - xy * delta.x as f64) / det;
-            axes.map(|a| a.x as f64 * u + a.y as f64 * v)
-        };
+        let target = raw_target.map(|p| {
+            self.measurements.spatial_draft.first().map_or(p, |&first| {
+                if self.measurements.spatial_draft.len() == 1 {
+                    self.measurements.locks.project(first, p)
+                } else {
+                    self.measurements.locks.plane_point(first, p)
+                }
+            })
+        });
         let mut dimensions = self
             .measurements
             .items
@@ -405,13 +520,18 @@ impl App {
                 self.measurements.spatial_draft.first(),
                 self.measurements.spatial_draft.get(1).copied().or(target),
             ) {
-                let ends = [a, b];
+                let ends = [a, self.measurements.locks.project(a, b)];
+                let [a, b] = ends;
                 let shift = if self.measurements.spatial_draft.len() == 2 {
-                    pointer.map_or([0.; 3], |p| screen_shift(ends, p))
+                    pointer.map_or([0.; 3], |p| {
+                        self.measurements
+                            .locks
+                            .shift_in_view(ends, p, project, view_normal)
+                    })
                 } else {
                     [0.; 3]
                 };
-                dimensions.push(Measurement {
+                let preview = Measurement {
                     id: 0,
                     a: [a[0], a[1]],
                     b: [b[0], b[1]],
@@ -420,22 +540,21 @@ impl App {
                         z: [a[2], b[2]],
                         shift,
                     }),
-                });
+                };
+                if preview.length().is_finite() && preview.length() > 1e-6 {
+                    dimensions.push(preview);
+                }
             }
         }
         let painter = ui.painter().with_clip_rect(rect);
-        let mut builder = spatial_depth::Builder::new(rect, projected);
+        let mut builder = spatial_depth::Builder::new(rect, depth_points);
         let mut hit = None;
         let mut labels = Vec::new();
         for m in &dimensions {
-            let mut ends = m.xyz();
-            if m.spatial.is_none() {
-                for p in &mut ends {
-                    p[2] = floor_z;
-                }
+            let (ends, moved) = m.spatial_geometry(floor_z);
+            if !self.sections.intersects(ends.into_iter().chain(moved)) {
+                continue;
             }
-            let shift = m.spatial.as_ref().map_or([0.; 3], |s| s.shift);
-            let moved = ends.map(|p| std::array::from_fn(|a| p[a] + shift[a]));
             let projected_ends = moved.map(project);
             let selected = self.measurements.selected.contains(&m.id);
             let ink = if selected {
@@ -459,6 +578,9 @@ impl App {
             let center = a + d * 0.5;
             let depth = (projected_ends[0].1 + projected_ends[1].1) * 0.5;
             if rect.contains(center)
+                && self
+                    .sections
+                    .contains(std::array::from_fn(|i| (moved[0][i] + moved[1][i]) * 0.5))
                 && occlusion.is_none_or(|o| o.visible(center, depth))
                 && m.length() > 1e-6
             {
@@ -520,7 +642,10 @@ impl App {
                 if self.measurements.spatial_draft.len() == 2 {
                     if let Some(p) = pointer {
                         let a = self.measurements.spatial_draft[0];
-                        let b = self.measurements.spatial_draft[1];
+                        let b = self
+                            .measurements
+                            .locks
+                            .project(a, self.measurements.spatial_draft[1]);
                         let m = Measurement {
                             id: self.measurements.next,
                             a: [a[0], a[1]],
@@ -528,7 +653,12 @@ impl App {
                             offset: None,
                             spatial: Some(Spatial {
                                 z: [a[2], b[2]],
-                                shift: screen_shift([a, b], p),
+                                shift: self.measurements.locks.shift_in_view(
+                                    [a, b],
+                                    p,
+                                    project,
+                                    view_normal,
+                                ),
                             }),
                         };
                         if self.measurements.items.len() >= 10000 {
@@ -544,9 +674,19 @@ impl App {
                             self.status = "Размер добавлен. Укажите первую точку следующего".into();
                         }
                     }
-                } else if let Some(p) = target {
+                } else if let Some(p) = raw_target {
+                    let projected = self
+                        .measurements
+                        .spatial_draft
+                        .first()
+                        .map_or(p, |&a| self.measurements.locks.project(a, p));
                     if self.measurements.spatial_draft.first().is_none_or(|a| {
-                        a.iter().zip(p).map(|(a, b)| (a - b).powi(2)).sum::<f64>() > 1e-12
+                        let length = a
+                            .iter()
+                            .zip(projected)
+                            .map(|(a, b)| (a - b).powi(2))
+                            .sum::<f64>();
+                        length.is_finite() && length > 1e-12
                     }) {
                         self.measurements.spatial_draft.push(p);
                         if self.measurements.spatial_draft.len() == 1 {
@@ -556,6 +696,8 @@ impl App {
                             self.measurements.second = Some([p[0], p[1]]);
                             self.status = "Укажите положение размерной линии".into();
                         }
+                    } else {
+                        self.status="Точки размера совпадают после блокировки координат. Выберите другую точку.".into();
                     }
                 }
             }
@@ -913,7 +1055,21 @@ impl App {
         }
         let p = hovered?;
         let raw = self.camera.world(p, rect);
-        let found = self.snap(raw, None).or_else(|| self.polar_snap(raw));
+        let geometry = self.snap(raw, None);
+        if self.measurements.first.is_some() && self.measurements.second.is_none() {
+            self.track_polar_node(
+                ui,
+                rect,
+                self.camera,
+                geometry
+                    .filter(|s| s.kind == snap::Kind::Node)
+                    .map(|s| s.point),
+            );
+        } else {
+            self.dwell_polar_anchor = None;
+            self.dwell_polar_candidate = None;
+        }
+        let found = geometry.or_else(|| self.polar_snap(raw));
         let target = found.map_or(raw, |s| s.point);
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         let painter = ui.painter().with_clip_rect(rect);
@@ -924,8 +1080,10 @@ impl App {
             found.is_some_and(|s| s.kind == snap::Kind::Angle),
         );
         if let Some(a) = self.measurements.first {
-            let b = self.measurements.second.unwrap_or(target);
-            let offset = self.measurements.second.map(|b| {
+            let b = self
+                .measurements
+                .planar_endpoint(a, self.measurements.second.unwrap_or(target));
+            let offset = self.measurements.second.map(|_| {
                 let length = (b[0] - a[0]).hypot(b[1] - a[1]);
                 (-(b[1] - a[1]) * (target[0] - a[0]) + (b[0] - a[0]) * (target[1] - a[1])) / length
             });
@@ -1200,5 +1358,61 @@ mod spatial_dimension_regression {
             serde_json::from_str(r#"{"id":2,"a":[0,0],"b":[3000,4000],"offset":null}"#).unwrap();
         assert_eq!(legacy.length(), 5000.);
         assert!(legacy.spatial.is_none());
+    }
+
+    #[test]
+    fn view_shows_dimensions_on_and_inside_its_depth_without_outside_labels() {
+        let mut app = App::new_project();
+        for back in [false, true] {
+            app.smoke_editing_views(back, false);
+            app.smoke_view_measurements();
+            let project = |[x, y, z]: [f64; 3]| {
+                (
+                    egui::pos2(100. + x as f32 * 0.06, 600. - z as f32 * 0.1),
+                    if back { y } else { -y },
+                )
+            };
+            let mut depth_points = vec![];
+            app.extend_measurement_depth(&mut depth_points, &project);
+            assert_eq!(depth_points.len(), 8);
+            let ctx = egui::Context::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                        app.spatial_measurements(
+                            ui,
+                            &response,
+                            rect,
+                            &project,
+                            &[],
+                            &depth_points,
+                            None,
+                            false,
+                        );
+                    });
+                },
+            );
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    app.measurement_text(&app.measurements.items[0]),
+                    app.measurement_text(&app.measurements.items[1])
+                ]
+            );
+        }
     }
 }

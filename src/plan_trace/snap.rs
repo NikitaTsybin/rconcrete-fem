@@ -5,6 +5,7 @@ pub enum Kind {
     Node,
     Line,
     Angle,
+    RightAngle,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Snap {
@@ -208,9 +209,20 @@ impl Index {
         p: Point,
         radius: f64,
     ) -> impl Iterator<Item = [Point; 2]> + '_ {
+        self.nearby_edge_ids(p, radius).map(|i| self.edges[i])
+    }
+    pub(super) fn nearby_path_edges(
+        &self,
+        p: Point,
+        radius: f64,
+    ) -> impl Iterator<Item = (usize, [Point; 2])> + '_ {
+        self.nearby_edge_ids(p, radius)
+            .filter_map(|i| Some((self.path_tags.get(i)?.0, self.edges[i])))
+    }
+    fn nearby_edge_ids(&self, p: Point, radius: f64) -> impl Iterator<Item = usize> {
         let mut ids = self.nearby(p, radius, &self.lines, self.edges.len());
         ids.extend(&self.large);
-        ids.into_iter().map(|i| self.edges[i])
+        ids.into_iter()
     }
     #[cfg(test)]
     pub fn query(

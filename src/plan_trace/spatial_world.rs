@@ -52,6 +52,155 @@ pub(super) struct Geometry {
     pub direction_labels: Vec<([f64; 3], f64)>,
 }
 
+pub(super) fn beam_box(
+    ends: [[f64; 3]; 2],
+    section: &crate::plan_trace::fem::beam::Section,
+    roll: f64,
+    offset: [f64; 2],
+) -> Option<[[[f64; 3]; 4]; 6]> {
+    let [_, y, z] = beam_diagrams::frame(ends, roll)?;
+    let width = section.width_mm * 0.5;
+    let depth = section.material.thickness_mm * 0.5;
+    let [a, b] = ends.map(|point| {
+        [
+            [-width, -depth],
+            [width, -depth],
+            [width, depth],
+            [-width, depth],
+        ]
+        .map(|[u, v]| {
+            std::array::from_fn(|i| point[i] + (u + offset[0]) * y[i] + (v + offset[1]) * z[i])
+        })
+    });
+    Some(prism_faces(a, b))
+}
+
+pub(super) fn prism_faces(a: [[f64; 3]; 4], b: [[f64; 3]; 4]) -> [[[f64; 3]; 4]; 6] {
+    [
+        a,
+        b,
+        [a[0], a[1], b[1], b[0]],
+        [a[1], a[2], b[2], b[1]],
+        [a[2], a[3], b[3], b[2]],
+        [a[3], a[0], b[0], b[3]],
+    ]
+}
+
+fn slab_solids_active(app: &App) -> bool {
+    app.drawing_visibility.slab_thickness
+        && app.drawing_visibility.fill
+        && !(app.show_results && (app.selected_result().is_some() || app.punching_view.is_some()))
+        && app.schema_analysis.mode.is_none()
+        && !app.fe_fragment_active()
+        && !app.fe_isolated()
+}
+
+fn slab_z_extent(app: &App, slab: &Contour) -> [f64; 2] {
+    let half = app
+        .materials
+        .get(&slab.id)
+        .copied()
+        .unwrap_or_default()
+        .thickness_mm
+        * 0.5;
+    let middle = app.source_heights(slab)[0] + slab.placement.slab_rigid_z_mm;
+    [middle - half, middle + half]
+}
+
+pub(super) fn solid_depth_margin(app: &App) -> f64 {
+    let mut margin: f64 = 0.;
+    if app.drawing_visibility.beam_extents && app.drawing_visibility.beam {
+        for section in app.support_height.beams.values() {
+            margin = margin.max(section.width_mm.hypot(section.material.thickness_mm) * 0.5);
+        }
+    }
+    if slab_solids_active(app) {
+        for slab in app.contours.iter().filter(|c| c.kind == Kind::Slab) {
+            let half = app
+                .materials
+                .get(&slab.id)
+                .copied()
+                .unwrap_or_default()
+                .thickness_mm
+                * 0.5;
+            margin = margin.max(half + slab.placement.slab_rigid_z_mm.abs());
+        }
+    }
+    margin
+}
+
+fn append_slab_solids(
+    app: &App,
+    center: [f64; 3],
+    extent: f64,
+    out: &mut Vec<Vertex>,
+    edges: &mut Vec<[Vertex; 4]>,
+) {
+    let mut holes: BTreeMap<u64, Vec<&Contour>> = BTreeMap::new();
+    for hole in app.contours.iter().filter(|c| c.active_hole()) {
+        if let Some(parent) = hole.parent {
+            holes.entry(parent).or_default().push(hole);
+        }
+    }
+    for slab in app.contours.iter().filter(|c| {
+        c.kind == Kind::Slab && !app.object_hidden_without_sections(c) && app.on_view_floor(c)
+    }) {
+        let [lo, hi] = slab_z_extent(app, slab);
+        let material =
+            model::slab_material(slab, holes.get(&slab.id).into_iter().flatten().copied());
+        let [r, g, b] = app.slab_color;
+        let fill = app
+            .property_ink(slab.id, Kind::Slab)
+            .unwrap_or(Color32::from_rgb(r, g, b))
+            .gamma_multiply(app.slab_opacity);
+        for polygon in material.0 {
+            let triangles = if polygon.interiors().is_empty() {
+                model::polygon_triangles(&polygon)
+            } else {
+                model::constrained_polygon_triangles(&polygon)
+                    .unwrap_or_else(|_| model::polygon_triangles(&polygon))
+            };
+            if triangles.is_empty() {
+                continue;
+            }
+            for triangle in triangles {
+                for z in [lo, hi] {
+                    out.extend(triangle.map(|[x, y]| vertex([x, y, z], fill, center, extent)));
+                }
+            }
+            let outline = app
+                .drawing_visibility
+                .structure_edges
+                .then_some(STRUCTURE_EDGE_INK)
+                .or_else(|| {
+                    app.drawing_visibility.contours[0].then(|| app.object_ink(slab.id, Kind::Slab))
+                });
+            for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+                for segment in ring.0.windows(2) {
+                    let [a, b] = [segment[0], segment[1]];
+                    let face = [
+                        [a.x, a.y, lo],
+                        [b.x, b.y, lo],
+                        [b.x, b.y, hi],
+                        [a.x, a.y, hi],
+                    ];
+                    for triangle in [[0, 1, 2], [0, 2, 3]] {
+                        out.extend(
+                            triangle
+                                .map(|i| vertex(face[i], fill.gamma_multiply(0.9), center, extent)),
+                        );
+                    }
+                    if let Some(ink) = outline {
+                        for [i, j] in [[0, 1], [3, 2], [0, 3]] {
+                            edges.extend(ribbon([face[i], face[j]], ink, 1.3, center, extent));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn rigid_link_face(app: &App, contour: &Contour) -> Option<[[f64; 3]; 4]> {
     let [a, b] = contour.points.as_slice() else {
         return None;
@@ -99,7 +248,7 @@ pub(super) fn edge_ribbon(
     ribbon([p, q], Color32::from_rgb(36, 58, 74), 1., center, extent)
 }
 
-fn ribbon(
+pub(super) fn ribbon(
     [p, q]: [[f64; 3]; 2],
     ink: Color32,
     width: f32,
@@ -182,7 +331,11 @@ fn append_source_ribbons(
 ) {
     let mut push = |line, width, ink| edges.extend(ribbon(line, ink, width, center, extent));
     let style = app.drawing_visibility;
+    let solid_slabs = slab_solids_active(app);
     for c in app.contours.iter().filter(|c| app.contour_visible(c)) {
+        if c.kind == Kind::Slab && solid_slabs {
+            continue;
+        }
         if source_outline_kind(c.kind) && style.border(c.kind) {
             let ink = app.object_ink(c.id, c.kind);
             if c.kind == Kind::Support {
@@ -221,6 +374,13 @@ fn append_source_ribbons(
         }
     }
     for beam in draw.beams.iter().map(|&i| &scene.beams[i]) {
+        if style.beam_extents
+            && app
+                .view_contour(beam.id)
+                .is_some_and(|c| c.kind == Kind::Beam)
+        {
+            continue;
+        }
         let arm = beam.rigid_arm(&scene.xyz).unwrap_or([0.; 3]);
         let axis = beam
             .nodes
@@ -305,6 +465,7 @@ pub(super) fn geometry(
         }
     }
     let mut out = vec![];
+    let slab_solids = slab_solids_active(app);
     let lengths = app.length_world_colors();
     let draw = app.spatial_draw_list(scene);
     let distributed_loads = range
@@ -312,26 +473,24 @@ pub(super) fn geometry(
         .and_then(|range| {
             let case = app.selected_result()?;
             let mesh = app.fe_mesh.as_ref()?;
-            Some((
-                case.loads_kn_m2.as_slice(),
-                mesh.elements.len(),
-                range,
-                app.result_display_factor(),
-            ))
+            Some((case, mesh.elements.len(), range))
         });
     for &index in &draw.surfaces {
         let surface = &scene.surfaces[index];
+        if slab_solids && surface.support.is_none() {
+            continue;
+        }
         let schema_ink = app.schema_surface_ink(scene, surface);
-        if let (None, None, Some((pressures, element_count, range, factor))) =
+        if let (None, None, Some((case, element_count, range))) =
             (schema_ink, surface.support, distributed_loads)
         {
-            if let Some(&display) = surface.display.first().filter(|&&i| i < element_count) {
-                let value = pressures.get(display).copied().unwrap_or(f64::NAN) * factor;
-                let ink = if value.is_finite() {
-                    app.result_scales[7].color(value, range)
-                } else {
-                    Some(Color32::from_rgb(230, 45, 45))
-                };
+            if let Some(value) = surface
+                .display
+                .first()
+                .filter(|&&i| i < element_count)
+                .and_then(|&i| app.area_mosaic_value(case, i))
+            {
+                let ink = app.result_scales[7].color(value, range);
                 if let Some(ink) = ink {
                     let nodes = &surface.nodes;
                     for i in 1..nodes.len().saturating_sub(1) {
@@ -495,6 +654,9 @@ pub(super) fn geometry(
         }
     }
     let mut edges = Vec::new();
+    if slab_solids {
+        append_slab_solids(app, center, extent, &mut out, &mut edges);
+    }
     if app.fe_mesh.is_some() && app.show_mesh {
         let mut seen =
             std::collections::HashSet::with_capacity(draw.surfaces.len().saturating_mul(2));
@@ -512,6 +674,37 @@ pub(super) fn geometry(
     if app.fe_mesh.is_none() {
         append_source_ribbons(app, scene, &draw, center, extent, &mut edges);
     }
+    if app.drawing_visibility.beam_extents {
+        for beam in draw.beams.iter().map(|&i| &scene.beams[i]) {
+            if !app
+                .view_contour(beam.id)
+                .is_some_and(|c| c.kind == Kind::Beam)
+            {
+                continue;
+            }
+            let ends = beam.nodes.map(|n| scene.xyz[n]);
+            let Some(faces) = beam_box(
+                ends,
+                &beam.section,
+                beam.roll_angle_rad,
+                beam.rigid_offset_mm,
+            ) else {
+                continue;
+            };
+            let color = app.object_ink(beam.id, Kind::Beam);
+            for face in faces {
+                for triangle in [[0, 1, 2], [0, 2, 3]] {
+                    out.extend(triangle.map(|i| vertex(face[i], color, center, extent)));
+                }
+                if app.drawing_visibility.structure_edges {
+                    for edge in ring_edges(&face) {
+                        edges.extend(ribbon(edge, STRUCTURE_EDGE_INK, 1.6, center, extent));
+                    }
+                }
+            }
+        }
+    }
+    local_axes::append_world(app, center, extent, &mut edges);
     let mut direction_labels = Vec::new();
     if app.reinforcement_directions {
         if let Some(result) = &app.reinforcement.result {
@@ -568,8 +761,12 @@ pub(super) fn geometry(
             }
         }
     }
+    beam_diagrams::append_world(
+        app, scene, &draw, center, extent, range, &mut out, &mut edges,
+    );
     app.column_world(center, extent, &lengths, &mut out);
     spatial_loads::geometry(app, center, extent, &mut out);
+    app.space_volume_faces(center, extent, &mut out);
     if app.drawing_visibility.rigid_bodies {
         let ink = app.contour_color(Kind::RigidLink);
         let fill = ink.gamma_multiply(0.28);
@@ -668,7 +865,9 @@ fn structure_edges(app: &App, _scene: &shell::Scene, _surfaces: &[usize]) -> Vec
     let planes = &app.sections;
     for c in app.contours.iter().filter(|_| !app.fe_isolated()) {
         let visible = if c.kind == Kind::Support {
-            !app.object_hidden_without_sections(c) && app.on_view_floor(c)
+            app.drawing_visibility.contours[2]
+                && !app.object_hidden_without_sections(c)
+                && app.on_view_floor(c)
         } else {
             app.contour_visible(c)
         };
@@ -684,7 +883,7 @@ fn structure_edges(app: &App, _scene: &shell::Scene, _surfaces: &[usize]) -> Vec
         }
         let (lo, hi) = (heights[0], *heights.last().unwrap());
         if c.kind == Kind::Column {
-            if app.drawing_visibility.support_extents {
+            if app.drawing_visibility.columns && app.drawing_visibility.support_extents {
                 if let Some(section) = app.support_height.columns.get(&c.id) {
                     let ring = crate::plan_trace::columns::section_corners(c, section);
                     prism_edges(&ring, lo, hi, planes, &mut lines);
@@ -971,6 +1170,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn beam_box_uses_the_rolled_section_and_offsets() {
+        let section = crate::plan_trace::fem::beam::Section {
+            width_mm: 240.,
+            material: crate::plan_trace::fem::element::Material {
+                thickness_mm: 600.,
+                ..Default::default()
+            },
+        };
+        let faces = beam_box(
+            [[0., 0., 0.], [3000., 0., 0.]],
+            &section,
+            std::f64::consts::FRAC_PI_2,
+            [0., 100.],
+        )
+        .unwrap();
+        let bounds = |axis: usize| {
+            faces[0]
+                .iter()
+                .map(|p| p[axis])
+                .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], x| {
+                    [lo.min(x), hi.max(x)]
+                })
+        };
+        for (actual, expected) in bounds(1)
+            .into_iter()
+            .chain(bounds(2))
+            .zip([-400., 200., -120., 120.])
+        {
+            assert!((actual - expected).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn slab_solid_has_physical_thickness_and_an_open_shaft() {
+        let mut app = App::default();
+        for (kind, a, b) in [
+            (Kind::Slab, [0., 0.], [4000., 4000.]),
+            (Kind::Hole, [1000., 1000.], [3000., 3000.]),
+        ] {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click(a, false);
+            app.sketch_click(b, false);
+        }
+        let slab = &mut app.contours[0];
+        slab.placement.slab_rigid_z_mm = 50.;
+        app.materials.insert(
+            slab.id,
+            crate::plan_trace::fem::element::Material {
+                thickness_mm: 400.,
+                ..Default::default()
+            },
+        );
+        app.drawing_visibility.slab_thickness = true;
+        assert!(slab_solids_active(&app));
+        let mut faces = vec![];
+        let mut edges = vec![];
+        append_slab_solids(&app, [0.; 3], 1., &mut faces, &mut edges);
+        let upper_area = faces
+            .chunks_exact(3)
+            .filter(|t| t.iter().all(|v| v.position[2] == 250.))
+            .map(|t| {
+                geometry::area(
+                    &t.iter()
+                        .map(|v| [f64::from(v.position[0]), f64::from(v.position[1])])
+                        .collect::<Vec<_>>(),
+                )
+                .abs()
+            })
+            .sum::<f64>();
+        assert_eq!(upper_area, 12e6);
+        assert!(faces.iter().any(|v| v.position[2] == -150.));
+        assert!(faces
+            .chunks_exact(3)
+            .any(|t| t.iter().all(|v| v.position[0] == 1000.)
+                && t.iter().any(|v| v.position[2] == -150.)));
+    }
+
+    #[test]
     fn wall_opening_thickness_caps_use_only_real_boundary_parts() {
         let mut app = App::new_project();
         app.begin(Kind::Support);
@@ -1085,7 +1363,8 @@ mod tests {
                 .iter()
                 .filter(|e| e[0].color == black)
                 .count(),
-            4
+            0,
+            "hidden walls must not retain their structure edges"
         );
         assert!(outlined.edges.iter().all(|e| e[0].color != wall));
     }

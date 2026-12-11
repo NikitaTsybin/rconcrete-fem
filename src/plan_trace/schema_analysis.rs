@@ -1,9 +1,18 @@
 //! View-only source diagnostics, available before the structural solve.
 use super::*;
+use crate::plan_trace::wall_openings::Patch;
+use std::collections::BTreeSet;
+
+#[path = "schema_analysis_icons.rs"]
+mod icons;
+
+type ThicknessCenters = BTreeMap<u64, Vec<[f64; 3]>>;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Thickness,
     Modulus,
+    Materials,
     Stiffness,
     Lengths,
     MovementLocks,
@@ -11,6 +20,30 @@ pub(super) enum Mode {
     Floors,
 }
 impl Mode {
+    const ALL: [Self; 8] = [
+        Self::Thickness,
+        Self::Modulus,
+        Self::Materials,
+        Self::Stiffness,
+        Self::Lengths,
+        Self::MovementLocks,
+        Self::MeshSize,
+        Self::Floors,
+    ];
+
+    fn ribbon_label(self) -> &'static str {
+        match self {
+            Self::Thickness => "Толщина",
+            Self::Modulus => "Модуль E",
+            Self::Materials => "Материалы",
+            Self::Stiffness => "Жёсткость",
+            Self::Lengths => "Расчёт длин",
+            Self::MovementLocks => "Блокировки",
+            Self::MeshSize => "Шаг сетки",
+            Self::Floors => "Этажи",
+        }
+    }
+
     fn scale_index(self) -> Option<usize> {
         match self {
             Self::Thickness => Some(0),
@@ -24,8 +57,9 @@ impl Mode {
         match self {
             Self::Thickness => "Мозаика толщин, мм",
             Self::Modulus => "Мозаика модулей упругости, МПа",
+            Self::Materials => "Мозаика материалов",
             Self::Stiffness => "Мозаика жёсткостей",
-            Self::Lengths => "Вычисление расчетных длин",
+            Self::Lengths => "Вычисление расчётных длин",
             Self::MovementLocks => "Блокировка перемещения",
             Self::MeshSize => "Шаг триангуляции, мм",
             Self::Floors => "Мозаика этажей",
@@ -40,6 +74,8 @@ pub(super) struct State {
     scales: [crate::plan_trace::result_scale::Scale; 4],
     inks: BTreeMap<u64, Color32>,
     legend: Vec<(String, Color32)>,
+    show_thickness_values: bool,
+    thickness_centers: std::cell::RefCell<Option<(usize, ThicknessCenters)>>,
     revision: u64,
     mesh: std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<egui::Mesh>)>>,
 }
@@ -60,6 +96,13 @@ impl App {
     }
     pub(super) fn schema_hover(&self, id: u64) -> Option<String> {
         let mode = self.schema_analysis.mode?;
+        if mode == Mode::Materials {
+            let material = self.stiffnesses.material_id(id)?;
+            return Some(format!(
+                "Материал: {}",
+                self.stiffnesses.elastic[&material].name
+            ));
+        }
         let &value = self.schema_analysis.values.get(&id)?;
         if mode == Mode::MovementLocks {
             return Some(format!("Перемещение: {}", movement_status(value != 0.)));
@@ -71,8 +114,130 @@ impl App {
         ))
     }
     pub(super) fn schema_legend(&self, p: &egui::Painter, r: Rect) {
-        if let Some(i) = self.schema_analysis.mode.and_then(Mode::scale_index) {
-            self.schema_analysis.scales[i].legend(p, r, self.schema_range(), self.display_text);
+        if let Some(mode) = self.schema_analysis.mode {
+            if let Some(i) = mode.scale_index() {
+                self.schema_analysis.scales[i].legend_with_category_labels(
+                    p,
+                    r,
+                    self.schema_range(),
+                    self.display_text,
+                    mode == Mode::Thickness,
+                );
+            }
+        }
+    }
+    pub(super) fn thickness_values_visible(&self) -> bool {
+        self.schema_analysis.mode == Some(Mode::Thickness)
+            && self.schema_analysis.show_thickness_values
+    }
+    fn thickness_centers(&self) -> ThicknessCenters {
+        use mini_fem::geo::Centroid;
+        let mut holes = BTreeMap::<u64, Vec<&Contour>>::new();
+        for hole in self.contours.iter().filter(|c| c.active_hole()) {
+            if let Some(slab) = hole.parent {
+                holes.entry(slab).or_default().push(hole);
+            }
+        }
+        self.contours
+            .iter()
+            .filter_map(|c| {
+                let points = match c.kind {
+                    Kind::Slab => {
+                        let material = model::slab_material(
+                            c,
+                            holes.get(&c.id).into_iter().flatten().copied(),
+                        );
+                        let center = material.centroid()?;
+                        vec![[center.x(), center.y(), self.source_heights(c)[0]]]
+                    }
+                    Kind::Support => {
+                        let z = self.source_heights(c);
+                        let bottom = z[0];
+                        let top = *z.last()?;
+                        let z = (bottom + top) * 0.5;
+                        let geometry = self.wall_geometry(c).ok();
+                        let mut centers = c
+                            .straight_edges()
+                            .into_iter()
+                            .filter_map(|(_, a, b)| {
+                                if let Some(geometry) = &geometry {
+                                    wall_segment_centroid(a, b, &geometry.patches)
+                                } else {
+                                    Some([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, z])
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        for curve in c
+                            .curves
+                            .iter()
+                            .filter(|c| !matches!(c, model::Curve::Line(_, _)))
+                        {
+                            if let Ok(points) = curve.sample() {
+                                let mut total = 0.;
+                                let mut first_moment = [0.; 2];
+                                for edge in points.windows(2) {
+                                    let [a, b] = [edge[0], edge[1]];
+                                    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                                    total += length;
+                                    for i in 0..2 {
+                                        first_moment[i] += (a[i] + b[i]) * 0.5 * length;
+                                    }
+                                }
+                                if total > 0. {
+                                    centers.push([
+                                        first_moment[0] / total,
+                                        first_moment[1] / total,
+                                        z,
+                                    ]);
+                                }
+                            }
+                        }
+                        centers
+                    }
+                    _ => return None,
+                };
+                Some((c.id, points))
+            })
+            .collect()
+    }
+    pub(super) fn paint_thickness_values(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        to_screen: impl Fn([f64; 3]) -> Option<(Pos2, f64)>,
+    ) {
+        if !self.thickness_values_visible() {
+            return;
+        }
+        let revision = self.spatial.source_revision;
+        let mut centers = self.schema_analysis.thickness_centers.borrow_mut();
+        if centers.as_ref().is_none_or(|(rev, _)| *rev != revision) {
+            *centers = Some((revision, self.thickness_centers()));
+        }
+        let centers = &centers.as_ref().unwrap().1;
+        let mut labels = Vec::new();
+        for c in self
+            .contours
+            .iter()
+            .filter(|c| self.contour_visible(c) && self.schema_ink(c.id).is_some())
+        {
+            let (Some(&thickness), Some(points)) =
+                (self.schema_analysis.values.get(&c.id), centers.get(&c.id))
+            else {
+                continue;
+            };
+            for &point in points {
+                if let Some((at, depth)) = to_screen(point).filter(|(at, _)| rect.contains(*at)) {
+                    labels.push((at, depth, thickness));
+                }
+            }
+        }
+        labels.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut occupied = BTreeSet::new();
+        for (at, _, thickness) in labels {
+            if occupied.insert(((at.x / 48.) as i32, (at.y / 18.) as i32)) {
+                self.load_caption(painter, at, self.display_text.number(thickness));
+            }
         }
     }
     pub(super) fn schema_legend_selection(&self, rect: Rect, pointer: Pos2) -> Option<Vec<u64>> {
@@ -97,17 +262,47 @@ impl App {
         })
     }
     pub(super) fn schema_scale_controls(&mut self, ui: &mut egui::Ui) -> bool {
-        let Some(i) = self.schema_analysis.mode.and_then(Mode::scale_index) else {
+        let Some(mode) = self.schema_analysis.mode else {
             return false;
+        };
+        let Some(i) = mode.scale_index() else {
+            egui::CollapsingHeader::new("Условные обозначения")
+                .id_salt("schema_legend")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(180.)
+                        .show(ui, |ui| {
+                            for (label, ink) in &self.schema_analysis.legend {
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(15., 12.),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(rect, 1., *ink);
+                                    ui.label(label);
+                                });
+                            }
+                        });
+                });
+            return true;
         };
         let before = serde_json::to_vec(&self.schema_analysis.scales[i].state()).ok();
         let range = self.schema_range();
-        egui::CollapsingHeader::new("Шкала").show(ui, |ui| {
-            if self.schema_analysis.mode == Some(Mode::MeshSize) && range[0] == 0. {
-                ui.label(format!("0 — проектный размер ({:.0} мм)", self.mesh_size));
-            }
-            self.schema_analysis.scales[i].ui(ui, range, self.display_text);
-        });
+        egui::CollapsingHeader::new("Шкала")
+            .default_open(mode == Mode::Thickness)
+            .show(ui, |ui| {
+                if mode == Mode::Thickness {
+                    ui.checkbox(
+                        &mut self.schema_analysis.show_thickness_values,
+                        "Значения на объектах",
+                    );
+                }
+                if self.schema_analysis.mode == Some(Mode::MeshSize) && range[0] == 0. {
+                    ui.label(format!("0 — проектный размер ({:.0} мм)", self.mesh_size));
+                }
+                self.schema_analysis.scales[i].ui(ui, range, self.display_text);
+            });
         if before != serde_json::to_vec(&self.schema_analysis.scales[i].state()).ok() {
             self.schema_analysis.revision = self.schema_analysis.revision.wrapping_add(1);
             self.schema_analysis.mesh.borrow_mut().take();
@@ -122,6 +317,10 @@ impl App {
         let Some(mode) = self.schema_analysis.mode else {
             return;
         };
+        if mode == Mode::Materials {
+            self.schema_refresh_materials();
+            return;
+        }
         let mut values = BTreeMap::new();
         let mut range = [f64::INFINITY, f64::NEG_INFINITY];
         let scale_index = mode.scale_index();
@@ -240,6 +439,42 @@ impl App {
             .iter()
             .filter_map(|(&id, v)| colors.get(&v.to_bits()).map(|&ink| (id, ink)))
             .collect::<BTreeMap<_, _>>();
+        self.update_schema_colors(values, inks, legend, scale_changed);
+    }
+
+    fn schema_refresh_materials(&mut self) {
+        let library = &self.stiffnesses;
+        let mut legend = BTreeMap::new();
+        let inks = self
+            .contours
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    Kind::Slab | Kind::Support | Kind::Column | Kind::Beam
+                )
+            })
+            .filter_map(|c| {
+                let material = library.material_id(c.id)?;
+                let ink = drawing_flags::material_ink(library, material);
+                if self.contour_visible(c) {
+                    legend
+                        .entry(material)
+                        .or_insert_with(|| (library.elastic[&material].name.clone(), ink));
+                }
+                Some((c.id, ink))
+            })
+            .collect();
+        self.update_schema_colors(BTreeMap::new(), inks, legend.into_values().collect(), false);
+    }
+
+    fn update_schema_colors(
+        &mut self,
+        values: BTreeMap<u64, f64>,
+        inks: BTreeMap<u64, Color32>,
+        legend: Vec<(String, Color32)>,
+        scale_changed: bool,
+    ) {
         if scale_changed
             || self.schema_analysis.values != values
             || self.schema_analysis.inks != inks
@@ -248,79 +483,43 @@ impl App {
             self.schema_analysis.inks = inks;
             self.schema_analysis.legend = legend;
             self.schema_analysis.values = values;
-            self.schema_analysis.revision = self.schema_analysis.revision.wrapping_add(1);
-            self.schema_analysis.mesh.borrow_mut().take();
-            self.slab_cache = None;
-            self.invalidate_scene_buffers();
-            self.spatial.cache_reset();
+            self.invalidate_schema_colors();
         }
     }
-    pub(super) fn schema_analysis_controls(&mut self, ui: &mut egui::Ui) {
-        let previous = self.schema_analysis.mode;
-        if self.show_results {
-            self.schema_analysis.mode = None;
-        }
-        ui.collapsing("Анализ схемы", |ui| {
-            if ui.button("Диагностика").clicked() {
+    pub(super) fn schema_analysis_ribbon(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if icons::button(ui, None, self.diagnostics.is_open()) {
                 self.open_diagnostics(ui.ctx());
             }
-            for mode in [
-                Mode::Thickness,
-                Mode::Modulus,
-                Mode::Stiffness,
-                Mode::Lengths,
-                Mode::MovementLocks,
-                Mode::MeshSize,
-                Mode::Floors,
-            ] {
-                if ui
-                    .add(
-                        egui::Button::new(mode.label())
-                            .selected(self.schema_analysis.mode == Some(mode)),
-                    )
-                    .clicked()
-                {
-                    self.schema_analysis.mode = if self.schema_analysis.mode == Some(mode) {
-                        None
-                    } else {
-                        Some(mode)
-                    };
+            ui.separator();
+            for mode in Mode::ALL {
+                let selected = self.schema_analysis.mode == Some(mode);
+                if icons::button(ui, Some(mode), selected) {
+                    self.set_schema_analysis_mode((!selected).then_some(mode));
                 }
             }
-            if self
-                .schema_analysis
-                .mode
-                .is_some_and(|m| m.scale_index().is_none())
-            {
-                egui::ScrollArea::vertical()
-                    .id_salt("schema_legend")
-                    .max_height(180.)
-                    .show(ui, |ui| {
-                        for (label, ink) in &self.schema_analysis.legend {
-                            ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(15., 12.),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(rect, 1., *ink);
-                                ui.label(label);
-                            });
-                        }
-                    });
-            }
         });
-        if previous != self.schema_analysis.mode {
-            self.schema_analysis.revision = self.schema_analysis.revision.wrapping_add(1);
-            if self.schema_analysis.mode.is_some() {
-                self.show_results = false;
-                self.punching_view = None;
-                self.length_view = 0;
-            }
-            self.schema_analysis.mesh.borrow_mut().take();
-            self.slab_cache = None;
-            self.invalidate_scene_buffers();
-            self.spatial.cache_reset();
+    }
+
+    pub(super) fn set_schema_analysis_mode(&mut self, mode: Option<Mode>) {
+        if self.schema_analysis.mode == mode {
+            return;
         }
+        self.schema_analysis.mode = mode;
+        if mode.is_some() {
+            self.show_results = false;
+            self.punching_view = None;
+            self.length_view = 0;
+        }
+        self.invalidate_schema_colors();
+    }
+
+    fn invalidate_schema_colors(&mut self) {
+        self.schema_analysis.revision = self.schema_analysis.revision.wrapping_add(1);
+        self.schema_analysis.mesh.borrow_mut().take();
+        self.slab_cache = None;
+        self.invalidate_scene_buffers();
+        self.spatial.cache_reset();
     }
     pub(super) fn schema_surface_ink(
         &self,
@@ -430,6 +629,35 @@ impl App {
     }
 }
 
+fn wall_segment_centroid(a: Point, b: Point, patches: &[Patch]) -> Option<[f64; 3]> {
+    let tangent = [b[0] - a[0], b[1] - a[1]];
+    let length = tangent[0].hypot(tangent[1]);
+    if length <= 1e-6 {
+        return None;
+    }
+    let [tx, ty] = tangent.map(|v| v / length);
+    let on_segment = |p: Point| {
+        let [x, y] = [p[0] - a[0], p[1] - a[1]];
+        (x * ty - y * tx).abs() <= 1e-5 && (-1e-5..=length + 1e-5).contains(&(x * tx + y * ty))
+    };
+    let mut area = 0.;
+    let mut first_moment = [0.; 3];
+    for patch in patches
+        .iter()
+        .filter(|p| p.ends.into_iter().all(on_segment))
+    {
+        let [a, b] = patch.ends;
+        let [lo, hi] = patch.z;
+        let weight = (b[0] - a[0]).hypot(b[1] - a[1]) * (hi - lo);
+        let center = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (lo + hi) * 0.5];
+        area += weight;
+        for i in 0..3 {
+            first_moment[i] += center[i] * weight;
+        }
+    }
+    (area > 0.).then(|| first_moment.map(|v| v / area))
+}
+
 fn movement_status(locked: bool) -> &'static str {
     if locked {
         "Заблокировано"
@@ -520,6 +748,35 @@ mod tests {
                 .unwrap(),
             [180., 200., 600.]
         );
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 200.));
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("thickness_legend"),
+            ));
+            app.schema_legend(&painter, rect);
+        });
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 3);
+        for (i, label) in labels.iter().enumerate() {
+            let center = 12. + (i as f32 + 0.5) * (976. / 3.);
+            assert!((label.pos.x + label.galley.size().x * 0.5 - center).abs() < 1.);
+            assert_eq!(
+                label.galley.job.text,
+                app.display_text.number([180., 200., 600.][i])
+            );
+        }
         app.view_visibility.contours.insert(app.contours[2].id);
         app.schema_refresh();
         assert_eq!(
@@ -530,6 +787,42 @@ mod tests {
                 .unwrap(),
             [180., 200.]
         );
+    }
+
+    #[test]
+    fn thickness_centers_follow_plate_openings_and_individual_wall_segments() {
+        let mut app = App::default();
+        app.begin(Kind::Slab);
+        app.choose_tool(Tool::Rectangle);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([1000., 1000.], false);
+        app.cancel();
+        let plate = app.contours[0].clone();
+        app.contours.push(Contour {
+            id: plate.id + 1,
+            kind: Kind::Hole,
+            parent: Some(plate.id),
+            points: vec![[100., 400.], [300., 400.], [300., 600.], [100., 600.]],
+            ..plate.clone()
+        });
+        let wall = Contour {
+            id: plate.id + 2,
+            kind: Kind::Support,
+            parent: None,
+            support_open: true,
+            points: vec![[0., 0.], [1000., 0.], [1000., 1500.]],
+            ..plate.clone()
+        };
+        let heights = app.source_heights(&wall);
+        let z = (heights[0] + heights[1]) * 0.5;
+        app.contours.push(wall.clone());
+        let centers = app.thickness_centers();
+        let [point] = centers[&plate.id].as_slice() else {
+            panic!("one plate label")
+        };
+        assert!((point[0] - 512.5).abs() < 1e-6);
+        assert!((point[1] - 500.).abs() < 1e-6);
+        assert_eq!(centers[&wall.id], [[500., 0., z], [1000., 750., z]]);
     }
 
     #[test]

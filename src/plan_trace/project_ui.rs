@@ -1,4 +1,6 @@
 //! Self-contained, versioned ZIP project; derived FE mesh/results are rebuilt.
+#[path = "project_merge.rs"]
+pub(super) mod merge;
 #[cfg(test)]
 #[path = "../../verification/project_roundtrip.rs"]
 mod reference_models;
@@ -28,12 +30,13 @@ const LOAD_CONTOUR_KINDS: [Kind; 4] = [
     Kind::LoadPoint,
     Kind::LoadHole,
 ];
-const CONTOUR_TREE_GROUPS: [(Kind, &str); 13] = [
+const CONTOUR_TREE_GROUPS: [(Kind, &str); 14] = [
     (Kind::Slab, "Плиты"),
     (Kind::Hole, "Отверстия"),
     (Kind::Support, "Стены"),
     (Kind::WallOpening, "Отверстия в стенах"),
     (Kind::Auxiliary, "Вспомогательные линии"),
+    (Kind::Space, "Пространства"),
     (Kind::Punching, "Области суммирования"),
     (Kind::Foundation, "Основания"),
     (Kind::Column, "Колонны"),
@@ -77,7 +80,7 @@ mod wall_opening_project_tests {
         json["settings"]["selection_filter"]
             .as_array_mut()
             .unwrap()
-            .pop();
+            .truncate(15);
         let decoded: Project = serde_json::from_value(json.clone()).unwrap();
         assert!(decoded.settings.selection_filter[15]);
         json["settings"]["drawing_visibility"]
@@ -164,9 +167,17 @@ fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 pub(super) struct Project {
     #[serde(default)]
+    spaces: spaces::Data,
+    #[serde(default)]
+    wind: wind::Data,
+    #[serde(default)]
     generator: generator::Data,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generators: Option<generator::Collection>,
     #[serde(default)]
     revit_identity: revit_bridge::Identity,
+    #[serde(default)]
+    external_editor: external_editor::Ledger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lir_source: Option<lir_import::Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +208,8 @@ struct Settings {
     #[serde(default)]
     stiffness_variant: usize,
     #[serde(default)]
+    sketch_sections: sketch_sections::Choices,
+    #[serde(default)]
     reinforcement_method: crate::plan_trace::reinforcement::Method,
     #[serde(default)]
     reinforcement_area_view: crate::plan_trace::reinforcement::AreaView,
@@ -226,6 +239,8 @@ struct Settings {
     boundary_alignment_options: boundary_alignment::Options,
     #[serde(default)]
     sections: sections::State,
+    #[serde(default)]
+    editing_views: editing_views::Data,
     #[serde(default = "rounding::default_step")]
     wall_connection_tolerance: f64,
     #[serde(default = "rounding::default_tolerance")]
@@ -236,6 +251,8 @@ struct Settings {
     camera: Camera,
     fit: bool,
     load_units: ForceUnits,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    load_table_filters: Vec<load_table::Filter>,
     gravity: f64,
     new_load: Magnitude,
     active_load: u64,
@@ -244,6 +261,8 @@ struct Settings {
     variant: Variant,
     #[serde(default)]
     iso_efforts: bool,
+    #[serde(default)]
+    beam_diagrams: beam_diagrams::Options,
     #[serde(default)]
     membrane_area: bool,
     #[serde(default = "default_true")]
@@ -288,7 +307,7 @@ struct Settings {
         default = "selection::all_enabled",
         deserialize_with = "selection::read_filter"
     )]
-    selection_filter: [bool; 16],
+    selection_filter: [bool; 17],
     #[serde(default)]
     selection_all_floors: bool,
     #[serde(default = "default_underlay_filter")]
@@ -338,7 +357,22 @@ impl Project {
         self.validate_impl(true)
     }
     fn validate_impl(&mut self, preserve_self_intersections: bool) -> Result<(), String> {
+        self.spaces.validate(&self.cases)?;
+        if self.contours.iter().any(|c| {
+            c.kind == Kind::Space
+                && c.placement
+                    .space_type_id
+                    .is_some_and(|id| !self.spaces.types.contains_key(&id))
+        }) {
+            return Err("Не найден тип пространства".into());
+        }
+        self.wind.validate()?;
+        self.settings.editing_views.validate()?;
         self.generator.validate()?;
+        if let Some(collection) = &self.generators {
+            collection.validate()?;
+        }
+        self.external_editor.validate()?;
         self.building.validate()?;
         if !self.building.enabled && self.contours.iter().any(|c| c.kind == Kind::RigidLink) {
             return Err("АЖТ требуют режима здания".into());
@@ -404,6 +438,8 @@ impl Project {
             || !s.camera.angle.is_finite()
             || s.camera.center.iter().any(|x| !x.is_finite())
             || !s.drawing_visibility.load_opacity.is_finite()
+            || !s.drawing_visibility.space_transparency.is_finite()
+            || !(0. ..=1.).contains(&s.drawing_visibility.space_transparency)
             || !(0. ..=1.).contains(&s.drawing_visibility.load_opacity)
             || !s.slab_opacity.is_finite()
             || !(0.0..=1.).contains(&s.slab_opacity)
@@ -592,9 +628,21 @@ impl Project {
             .building
             .underlay_floors
             .keys()
+            .chain(self.building.underlay_offsets.keys())
+            .chain(self.building.underlay_views.keys())
             .any(|id| !underlay_ids.contains(id))
         {
             return Err("Этаж назначен отсутствующему объекту".into());
+        }
+        if self.building.underlay_views.values().any(|id| {
+            !self
+                .settings
+                .editing_views
+                .items
+                .iter()
+                .any(|v| v.id == *id)
+        }) {
+            return Err("Подложка ссылается на отсутствующий вид".into());
         }
         for d in self
             .drawing
@@ -607,6 +655,12 @@ impl Project {
                 }
             }))
         {
+            if d.original
+                .as_ref()
+                .is_some_and(|s| s.bytes.is_empty() || s.bytes.len() > 64 * 1024 * 1024)
+            {
+                return Err("Некорректный исходный файл CAD-подложки".into());
+            }
             let valid_color = |c: crate::plan_trace::source_dxf::Color| match c {
                 crate::plan_trace::source_dxf::Color::Aci(n) => n <= 255,
                 crate::plan_trace::source_dxf::Color::Rgb(n) => n <= 0xffffff,
@@ -677,7 +731,7 @@ impl Project {
         Ok(project)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn write(&mut self, path: &Path) -> Result<(), String> {
+    pub(super) fn write(&mut self, path: &Path) -> Result<(), String> {
         self.validate_source()?;
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_JSON {
@@ -742,6 +796,14 @@ impl Project {
 
     fn state_bytes(&self) -> Option<Vec<u8>> {
         let mut value = serde_json::to_value(self).ok()?;
+        if value.get("generators").is_some_and(|v| !v.is_null()) {
+            // The legacy alias follows the active editor; only the canonical named graphs are source data.
+            value.as_object_mut()?.remove("generator");
+            value
+                .get_mut("generators")?
+                .as_object_mut()?
+                .remove("active");
+        }
         if let Some(building) = value.get_mut("building").and_then(|v| v.as_object_mut()) {
             building.remove("active");
             building.remove("hidden_floors");
@@ -769,6 +831,7 @@ impl Project {
                 .and_then(|v| v.as_object_mut())
             {
                 visibility.remove("axes_locked");
+                visibility.remove("spaces_locked");
             }
         }
         serde_json::to_vec(&value).ok()
@@ -793,7 +856,7 @@ mod tests {
         source.drawing_visibility.load_colors = [[1, 2, 3], [40, 50, 60], [70, 80, 90]];
         source.selection_filter = [
             true, false, true, false, true, false, true, true, true, true, true, true, true, false,
-            true, true,
+            true, true, true,
         ];
         source.contour_colors = [[1, 2, 3], [40, 50, 60], [200, 210, 220]];
         source.display_text = drawing_flags::TextStyle {
@@ -869,7 +932,7 @@ mod tests {
         assert_eq!(app.display_text.decimals, 2);
         assert_eq!(app.display_text.size, 12.);
         assert_eq!(app.display_text.color, [255; 3]);
-        assert_eq!(app.selection_filter, [true; 16]);
+        assert_eq!(app.selection_filter, [true; 17]);
         assert_eq!(app.contour_colors, drawing_flags::default_contour_colors());
     }
     #[test]
@@ -962,6 +1025,12 @@ mod tests {
             .thickness_mm = 310.;
         restored.sync_stiffness_sources();
         assert_eq!(restored.materials[&1].thickness_mm, 310.);
+        let wall_weights = restored
+            .support_height
+            .materials
+            .iter()
+            .map(|(&id, m)| (id, m.weight))
+            .collect::<BTreeMap<_, _>>();
         let bytes = serde_json::to_vec(&restored.project_snapshot()).unwrap();
         let mut reopened = App::default();
         reopened
@@ -976,15 +1045,31 @@ mod tests {
             "Перекрытие"
         );
         assert_eq!(reopened.materials[&1].thickness_mm, 310.);
-        assert!(reopened
-            .support_height
-            .materials
-            .values()
-            .all(|m| m.weight.value == 0.));
+        assert_eq!(
+            reopened
+                .support_height
+                .materials
+                .iter()
+                .map(|(&id, m)| (id, m.weight))
+                .collect::<BTreeMap<_, _>>(),
+            wall_weights
+        );
         // A direct legacy App cache remains migratable when no reference exists.
         a.stiffnesses.assignments.clear();
         a.sync_stiffness_sources();
         assert_eq!(a.materials[&1].thickness_mm, 220.);
+    }
+    #[test]
+    fn switching_named_generators_is_navigation_but_renaming_is_a_source_edit() {
+        let mut app = App::new_project();
+        app.generator.add_named().unwrap();
+        app.generator.add_named().unwrap();
+        let before = app.project_snapshot().state_bytes().unwrap();
+        app.generator.activate(1).unwrap();
+        assert_eq!(before, app.project_snapshot().state_bytes().unwrap());
+        let mut renamed = app.project_snapshot();
+        renamed.generators.as_mut().unwrap().entries[0].name = "Другое имя".into();
+        assert_ne!(before, renamed.state_bytes().unwrap());
     }
     #[test]
     fn close_request_is_cancelled_only_for_unsaved_changes() {
@@ -1408,6 +1493,7 @@ mod tests {
             geometry_nodes: false,
             nearest: false,
             polar: true,
+            right_angle: true,
             angle_step: 22.5,
         };
         let mut data = serde_json::to_value(a.project_snapshot()).unwrap();
@@ -1420,6 +1506,7 @@ mod tests {
         assert_eq!(b.snap_settings.angle_step, 22.5);
         assert!(
             b.snap_settings.polar
+                && b.snap_settings.right_angle
                 && !b.snap_settings.grid_nodes
                 && !b.snap_settings.geometry_nodes
                 && !b.snap_settings.nearest
@@ -1445,6 +1532,7 @@ mod tests {
                 && b.snap_settings.geometry_nodes
                 && b.snap_settings.nearest
                 && !b.snap_settings.polar
+                && !b.snap_settings.right_angle
         );
     }
     #[test]
@@ -1797,8 +1885,12 @@ impl App {
         let mut support_height = self.support_height.clone();
         support_height.materials = library.resolve(&self.contours, Kind::Support);
         Project {
+            spaces: self.spaces.data.clone(),
             generator: self.generator.data.clone(),
+            wind: self.wind.data.clone(),
+            generators: Some(self.generator.collection()),
             revit_identity: self.revit_identity.clone(),
+            external_editor: self.external_editor.ledger.clone(),
             lir_source: self.lir_source.clone(),
             spf_source: self.spf_source.clone(),
             building: self.building.snapshot(&self.contours, &self.underlays),
@@ -1821,6 +1913,7 @@ impl App {
             scales: self.result_scales.iter().map(Scale::state).collect(),
             settings: Settings {
                 stiffness_variant: self.stiffness_variant,
+                sketch_sections: self.sketch_sections,
                 reinforcement_method: self.reinforcement_method,
                 reinforcement_area_view: self.reinforcement_area_view,
                 support_height,
@@ -1836,7 +1929,11 @@ impl App {
                 rounding_step: self.rounding_step,
                 rounding_options: self.rounding_options.clone(),
                 boundary_alignment_options: self.boundary_alignment.options.clone(),
-                sections: self.sections.clone(),
+                sections: sections::State {
+                    view: None,
+                    ..self.sections.clone()
+                },
+                editing_views: self.editing_views.data.clone(),
                 wall_connection_tolerance: self.intersections.tolerance,
                 simplify_tolerance: self.simplify_tolerance,
                 grid: self.construction_grid,
@@ -1844,6 +1941,7 @@ impl App {
                 camera: self.camera,
                 fit: self.fit,
                 load_units: self.load_units,
+                load_table_filters: self.load_table.filters.clone(),
                 gravity: self.gravity,
                 new_load: self.new_load,
                 active_load: self.active_load,
@@ -1851,6 +1949,7 @@ impl App {
                 by_combinations: self.result_by_combinations,
                 variant: self.combination_variant,
                 iso_efforts: self.iso_efforts,
+                beam_diagrams: self.beam_diagrams,
                 membrane_area: self.membrane_area,
                 iso_displacements: self.iso_displacements,
                 point_size: self.point_size,
@@ -1874,7 +1973,7 @@ impl App {
                 underlays_locked: self.underlays_locked,
                 draw_order: self.draw_order.items.clone(),
                 selection_filter: self.selection_filter,
-                selection_all_floors: self.selection_all_floors,
+                selection_all_floors: self.persistent_selection_all_floors(),
                 underlay_filter: self.underlay_filter,
                 show_loads: self.show_loads,
                 show_load_values: self.show_load_values,
@@ -1923,8 +2022,10 @@ impl App {
             scales.try_into().map_err(|_| "Некорректные шкалы")?;
         let s = p.settings;
         let mut next = Self {
-            generator: generator::State::restore(p.generator, &p.contours),
+            generator: generator::State::restore_collection(p.generators, p.generator, &p.contours),
+            wind: wind::State::restore(p.wind),
             revit_identity: p.revit_identity,
+            external_editor: external_editor::State::restore(p.external_editor),
             building: p.building,
             lir_source: p.lir_source,
             spf_source: p.spf_source,
@@ -1939,6 +2040,7 @@ impl App {
                 0
             },
             stiffnesses: p.stiffnesses.unwrap_or_default(),
+            sketch_sections: s.sketch_sections,
             support_height: s.support_height,
             underlays: p.underlays,
             drawing: p.drawing,
@@ -1982,6 +2084,7 @@ impl App {
                 .collect(),
             materials: p.materials,
             load_cases: p.cases,
+            spaces: spaces::State::restore(p.spaces),
             combinations: p.combinations,
             scale_store: scale_context::Store {
                 saved: p.saved_scales,
@@ -2005,6 +2108,7 @@ impl App {
                 s.boundary_alignment_options,
             ),
             sections: s.sections,
+            editing_views: editing_views::State::from_data(s.editing_views),
             intersections: intersections_ui::State::with_tolerance(s.wall_connection_tolerance),
             simplify_tolerance: s.simplify_tolerance,
             mesh_built_size: s.mesh_size,
@@ -2020,6 +2124,7 @@ impl App {
             result_by_combinations: s.by_combinations,
             combination_variant: s.variant,
             iso_efforts: s.iso_efforts,
+            beam_diagrams: s.beam_diagrams,
             membrane_area: s.membrane_area,
             iso_displacements: s.iso_displacements,
             point_size: s.point_size,
@@ -2087,7 +2192,11 @@ impl App {
             ..Self::default()
         };
         next.measurements.selectable = s.select_measurements;
+        next.load_table.filters = s.load_table_filters;
         next.next_id = s.counters[0].max(next.contours.iter().map(|c| c.id).max().unwrap_or(0) + 1);
+        next.next_id = next
+            .next_id
+            .max(next.generator.max_reserved_id().saturating_add(1));
         next.next_load =
             s.counters[1].max(next.load_cases.iter().map(|c| c.id).max().unwrap_or(0) + 1);
         next.next_combination =
@@ -2137,9 +2246,23 @@ impl App {
         next.mesh_generation = self.mesh_generation.wrapping_add(1);
         next.result_generation = self.result_generation.wrapping_add(1);
         next.sync_stiffness_sources();
+        next.migrate_space_types();
+        if let Err(error) = next.sync_space_loads() {
+            next.status = format!("Проект открыт. Нагрузки пространств: {error}");
+        }
         next.saved_project_state = next.project_state_bytes();
         *self = next;
         Ok(())
+    }
+    pub(super) fn open_project_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Проект Mini FEM", &["zip"])
+            .pick_file()
+        {
+            if let Err(e) = Project::read(&path).and_then(|p| self.apply_project(p, path)) {
+                self.status = format!("Проект: {e}");
+            }
+        }
     }
     pub(super) fn project_controls(&mut self, ui: &mut egui::Ui) {
         let ready = self.load.is_none()
@@ -2155,15 +2278,7 @@ impl App {
                 )
                 .clicked()
             {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Проект Mini FEM", &["zip"])
-                    .pick_file()
-                {
-                    match Project::read(&path).and_then(|p| self.apply_project(p, path)) {
-                        Ok(()) => {}
-                        Err(e) => self.status = format!("Проект: {e}"),
-                    }
-                }
+                self.open_project_dialog();
             }
             let save = ui.add_enabled(ready, egui::Button::new("Сохранить"));
             if save.clicked() {
@@ -2281,10 +2396,18 @@ impl App {
     }
     pub(super) fn contour_list_controls(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Добавленные объекты")
+            .open(self.smoke_space_types.then_some(true))
             .default_open(false)
             .show(ui, |ui| {
+                self.generators_tree(ui);
+                self.editing_views_tree(ui);
+                self.space_types_tree(ui);
                 self.soil_models_controls(ui);
                 self.axis_tree(ui);
+                self.floor_list = None;
+                egui::CollapsingHeader::new("Подложки")
+                    .id_salt("project_underlays")
+                    .show(ui, |ui| self.underlay_list_controls(ui));
                 if self.building.enabled {
                     let floors = self.building.floors.clone();
                     for floor in floors {
@@ -2401,7 +2524,6 @@ impl App {
                 &mut selection,
             );
         }
-        self.underlay_list_controls(ui);
         if let Some(ids) = selection {
             self.select_contour_tree(ids);
         }
@@ -2620,6 +2742,8 @@ impl App {
                     Ok(())
                 }
                 "dxf" => import::from_bytes(&bytes, &name).map(|d| self.append_dxf(d)),
+                "dwg" => crate::plan_trace::dwg_import::from_bytes(&bytes, &name)
+                    .map(|d| self.accept_dwg(d)),
                 "pdf" => underlay_ui::prepare_pdf(bytes, name).map(|p| self.accept_pdf_import(p)),
                 "json" => {
                     if let Some(index) = self.length_scale_index() {

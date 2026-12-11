@@ -2,7 +2,8 @@
 # Start the PLAXIS Input scripting server. Run with PLAXIS Python (plxscripting).
 # Work in a COPY: importing modifies geometry and is not transactional.
 # Credentials: PLAXIS_HOST, PLAXIS_PORT, PLAXIS_PASSWORD, or interactive prompts.
-import os, re, json, math, getpass, sys, traceback
+# Use normal PLAXIS Input. This script never disables GUI updates/regeneration.
+import os, json, math, getpass, sys, traceback
 from pathlib import Path
 
 def _pause():
@@ -54,24 +55,18 @@ def _value(x):
 def _name(x):
     return str(_value(x.Name))
 
-def _ref(token):
-    obj = g_i
-    for part in token.split('.'):
-        m = re.fullmatch(r'([A-Za-z_][A-Za-z_0-9]*)(?:\[(-?\d+)\])?', part)
-        if not m: raise RuntimeError('Unsupported generated object reference: '+token)
-        obj = getattr(obj, m[1])
-        if m[2] is not None: obj = obj[int(m[2])]
-    return obj
+def _identity(x):
+    # The PLAXIS wrapper already carries the object's GUID locally. Reading
+    # every Name adds one HTTP query per surface on every ownership snapshot.
+    # A GUID also remains unambiguous if intersect recycles an object's name.
+    guid = getattr(x, '_guid', None)
+    return str(guid) if guid is not None else _name(x)
 
 def _exec(line):
-    tokens = re.findall(r'"(?:\\.|[^"\\])*"|\S+', line)
-    args = []
-    for t in tokens[1:]:
-        if t.startswith('"'): args.append(json.loads(t))
-        else:
-            try: args.append(float(t))
-            except ValueError: args.append(_ref(t))
-    return getattr(g_i, tokens[0].lstrip('_'))(*args)
+    # Send the same native command as the TXT export. Resolving every object
+    # reference through Python first causes several extra HTTP requests per
+    # element and becomes very expensive for entire buildings.
+    return s_i.call_and_handle_command(line)
 
 def _area(points):
     return abs(sum(a[0]*b[1]-a[1]*b[0] for a,b in zip(points,points[1:]+points[:1])))/2
@@ -114,7 +109,7 @@ def _surfaces():
         if count!=0:
             raise RuntimeError('PLAXIS Surfaces returned no items but reports %s surfaces; stopped before geometry changes'%count)
         return {}
-    return {_name(o):o for o in items}
+    return {_identity(o):o for o in items}
 
 def _make_surface(points):
     # PLAXIS defines the plane from the first three vertices.
@@ -131,10 +126,24 @@ def _make_surface(points):
     if len(added)!=1: raise RuntimeError('Surface creation did not yield exactly one identifiable surface; stopped.')
     return added[0]
 
-def _slab(source, outer, holes, assign):
-    if any(n.startswith('RCFSlab%sPart'%source) for n in _surfaces()):
+def _slab_already_imported(source):
+    objects=list(_surfaces().values())
+    if not objects: return False
+    # The official wrapper can fetch the entire property list in one request.
+    # Querying each Name separately is quadratic over a building's slab count.
+    batch=getattr(s_i,'get_objects_property',None)
+    if batch is None:
+        names=[_name(o) for o in objects]
+    else:
+        names=batch(objects,'Name')
+        if names is None or len(names)!=len(objects) or any(n is None for n in names):
+            raise RuntimeError('Incomplete PLAXIS surface names; stopped before geometry changes')
+    return any(str(_value(n)).startswith('RCFSlab%sPart'%source) for n in names)
+
+def _slab(source, outer, holes, assign, material_index=-1):
+    if _slab_already_imported(source):
         raise RuntimeError('Slab %s already imported; use a fresh model copy'%source)
-    material = g_i.Materials[-1] if assign else None
+    material = g_i.Materials[material_index] if assign else None
     retained=[_make_surface(outer)]
     expected=_area(outer)
     for hole_index,ring in enumerate(holes,1):
@@ -142,18 +151,18 @@ def _slab(source, outer, holes, assign):
         if not all(_inside(p,outer) for p in ring): raise RuntimeError('Slab %s: hole is not contained in parent'%source)
         cutter=_make_surface(ring)
         before=_surfaces()
-        protected=set(before)-{_name(o) for o in retained+[cutter]}
+        protected=set(before)-{_identity(o) for o in retained+[cutter]}
         inputs=retained+[cutter]
         result=g_i.intersect(*inputs)
         # Command return references are the ownership boundary, not global last-object indices.
         flat=list(result) if isinstance(result,(tuple,list)) else [result]
         returned={}
         for obj in flat:
-            try: returned[_name(obj)]=obj
+            try: returned[_identity(obj)]=obj
             except (AttributeError,TypeError): pass
         after=_surfaces()
         candidates=[obj for name,obj in after.items() if name in returned]
-        if any(_name(o) in protected for o in candidates): raise RuntimeError('Intersect returned unrelated geometry; stopped before deletion')
+        if any(_identity(o) in protected for o in candidates): raise RuntimeError('Intersect returned unrelated geometry; stopped before deletion')
         if not candidates: raise RuntimeError('Slab %s: intersect did not return identifiable surface references; stopped before deletion'%source)
         hole_area=_area(ring)
         tol=max(1.,expected)*1e-7
@@ -180,8 +189,8 @@ def _slab(source, outer, holes, assign):
             matches=[obj for obj,area,inside,vertices in records
                 if inside is not False and abs(area-hole_area)<=tol]
             if len(matches)==1:
-                inner_name=_name(matches[0])
-                rest=[obj for obj in candidates if _name(obj)!=inner_name]
+                inner_id=_identity(matches[0])
+                rest=[obj for obj in candidates if _identity(obj)!=inner_id]
                 if balanced(matches,rest): interior,exterior=matches,rest
         if not balanced(interior,exterior):
             details={'slab':source,'hole':hole_index,'plate_area':expected,

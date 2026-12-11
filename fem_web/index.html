@@ -2,12 +2,13 @@
 <html lang="ru">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <title>RConcrete · МКЭ</title>
     <link rel="icon" href="icon.png">
     <style>
         html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #1b2028; color: #f0f3f8; font: 16px/1.5 system-ui, sans-serif; }
-        canvas { width: 100%; height: 100%; display: block; }
+        body { position: fixed; inset: 0; height: 100dvh; box-sizing: border-box; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+        canvas { width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
         .startup { position: fixed; inset: 0; display: grid; place-items: safe center; overflow: auto; box-sizing: border-box; padding: 20px; background: #1b2028; }
         .startup-panel { box-sizing: border-box; width: 100%; max-width: 34rem; padding: 20px; background: #242c36; border: 1px solid #414c5a; border-radius: 10px; overflow-wrap: anywhere; }
         .startup-panel h1 { font-size: 1.25rem; margin: 0 0 0.5em; }
@@ -18,7 +19,7 @@
     </style>
 </head>
 <body>
-    <canvas id="canvas"></canvas>
+    <canvas id="canvas" tabindex="0"></canvas>
     <main id="status" class="startup" role="status" aria-live="polite" data-state="loading">
         <div class="startup-panel">
             <h1 id="startup-title">Запуск Rconcrete FEM</h1>

@@ -58,6 +58,7 @@ pub struct Load {
     pub case: u32,
     pub shape: Shape,
     pub points: Vec<P>,
+    pub holes: Vec<Vec<P>>,
     pub value: f64,
     pub direction: P,
 }
@@ -523,7 +524,8 @@ pub fn encode(scene: &Scene) -> R<Vec<u8>> {
         return Err("SPF: потеряна ссылка на этаж, материал или загружение".into());
     }
     let mut floors = Vec::new();
-    let mut sections = Vec::new();
+    let mut section_specs = Vec::<(f64, f64, Vec<(u32, u32)>)>::new();
+    let mut section_index_by_size = BTreeMap::new();
     for f in &scene.floors {
         let mut models = vec![];
         for elem in scene.elements.iter().filter(|e| e.floor == f.id) {
@@ -637,9 +639,21 @@ pub fn encode(scene: &Scene) -> R<Vec<u8>> {
                     {
                         return Err("SPF: неверное сечение стержня".into());
                     }
-                    let section_index = sections.len() as u32 + 1;
-                    let section = section(id, floor_ids[&f.id], *width, *height, section_index)?;
-                    sections.push(section);
+                    if !width.is_finite() || !height.is_finite() {
+                        return Err("SPF: неверное сечение стержня".into());
+                    }
+                    // Same geometry shares a library profile across floors,
+                    // materials and member rolls. b/h are ordered, not swapped.
+                    let key = (
+                        (width * 1e9).round().to_bits(),
+                        (height * 1e9).round().to_bits(),
+                    );
+                    let index = *section_index_by_size.entry(key).or_insert_with(|| {
+                        section_specs.push((*width, *height, Vec::new()));
+                        section_specs.len() - 1
+                    });
+                    section_specs[index].2.push((id, floor_ids[&f.id]));
+                    let section_index = index as u32 + 1;
                     bar(
                         id,
                         &elem.name,
@@ -655,7 +669,10 @@ pub fn encode(scene: &Scene) -> R<Vec<u8>> {
             models.push(record);
         }
         for load in scene.loads.iter().filter(|e| e.floor == f.id) {
-            models.push(load_record(ids.take()?, load, f.level)?);
+            models.push(
+                load_record(ids.take()?, load, f.level)
+                    .map_err(|e| format!("{} · {}: {e}", f.name, load.name))?,
+            );
         }
         let s = name(BASE, floor_template, &nn)?;
         let comment = texts(BASE, s.end, floor_template.start + 208)
@@ -713,6 +730,11 @@ pub fn encode(scene: &Scene) -> R<Vec<u8>> {
     let root_bytes = block(2, r[16..].to_vec());
     let material_section = tables::materials(BASE, &scene.materials)?;
     let case_section = tables::cases(BASE, &scene.cases, &scene.combinations)?;
+    let sections = section_specs
+        .iter()
+        .enumerate()
+        .map(|(i, (w, h, owners))| section(owners, *w, *h, i as u32 + 1))
+        .collect::<R<Vec<_>>>()?;
     let catalog = nn.iter().find(|n| n.kind == 8).ok_or("SPF: library")?;
     let mut body = BASE[catalog.start + 16..catalog.end - 16].to_vec();
     set32(&mut body, 12, sections.len() as u32)?;
@@ -748,7 +770,8 @@ pub fn encode(scene: &Scene) -> R<Vec<u8>> {
     Ok(out)
 }
 
-fn section(id: u32, floor: u32, width: f64, height: f64, code: u32) -> R<Vec<u8>> {
+fn section(owners: &[(u32, u32)], width: f64, height: f64, code: u32) -> R<Vec<u8>> {
+    let &(id, _) = owners.first().ok_or("SPF: section without owners")?;
     let d = include_bytes!("../../assets/spf_2021/section.bin");
     let n = nodes(d)?;
     let ss = texts(d, 16, n[0].end - 16);
@@ -771,9 +794,19 @@ fn section(id: u32, floor: u32, width: f64, height: f64, code: u32) -> R<Vec<u8>
         .windows(6)
         .rposition(|v| v == [7, 0, 0, 0, 3, 0])
         .ok_or("SPF: section owner")?;
-    e.push(i32e(link + 6, id));
-    e.push(i32e(link + 10, floor));
-    e.push(i32e(link + 14, 3));
+    if u32v(d, link - 4)? != 1 {
+        return Err("SPF: section reference template".into());
+    }
+    // Native shared sections carry a counted list of 28-byte owner references.
+    let mut refs = (owners.len() as u32).to_le_bytes().to_vec();
+    for &(model, floor) in owners {
+        let mut reference = d[link..link + 28].to_vec();
+        set32(&mut reference, 6, model)?;
+        set32(&mut reference, 10, floor)?;
+        set32(&mut reference, 14, 3)?;
+        refs.extend(reference);
+    }
+    e.push(edit(link - 4, link + 28, refs));
     if let Some(s) = ss.last() {
         // CMultiContour has a library Code independent of its owning model ID.
         // Reusing code 1 makes later bar references silently fall back to 200x200.
@@ -853,7 +886,59 @@ fn bar(
     }
     finish(d, e)
 }
+// Boolean operations can leave adjacent vertices less than a nanometre
+// apart. Pack only load copies; do not alter source objects or load intensity.
+const LOAD_POINT_EPS_M: f64 = 1e-8;
+fn load_path(points: &[P], closed: bool) -> R<Vec<P>> {
+    let distance2 = |a: P, b: P| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>();
+    let mut packed = Vec::<P>::with_capacity(points.len());
+    for &p in points {
+        if p.iter().any(|v| !v.is_finite()) {
+            return Err("SPF: неконечная координата нагрузки".into());
+        }
+        if packed
+            .last()
+            .is_none_or(|&last| distance2(last, p) > LOAD_POINT_EPS_M.powi(2))
+        {
+            packed.push(p);
+        }
+    }
+    if closed {
+        while packed.len() > 1
+            && distance2(packed[0], *packed.last().unwrap()) <= LOAD_POINT_EPS_M.powi(2)
+        {
+            packed.pop();
+        }
+        let area = |ps: &[P]| -> f64 {
+            if ps.len() < 3 {
+                return 0.;
+            }
+            let o = ps[0];
+            ps.windows(2)
+                .map(|p| (p[0][0] - o[0]) * (p[1][1] - o[1]) - (p[0][1] - o[1]) * (p[1][0] - o[0]))
+                .sum::<f64>()
+                * 0.5
+        };
+        let perimeter = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| distance2(a, b).sqrt())
+            .sum::<f64>();
+        if (area(points) - area(&packed)).abs()
+            > perimeter * LOAD_POINT_EPS_M + 1e-12 * area(points).abs().max(1.)
+        {
+            return Err("SPF: очистка повторных вершин изменила площадь нагрузки".into());
+        }
+    }
+    if packed.len() < if closed { 3 } else { 2 } {
+        return Err("SPF: вырожденная граница нагрузки".into());
+    }
+    Ok(packed)
+}
 fn load_record(id: u32, load: &Load, base: f64) -> R<Vec<u8>> {
+    if load.shape != Shape::Area && !load.holes.is_empty() {
+        return Err("SPF: отверстия допустимы только у площадной нагрузки".into());
+    }
     let d: &[u8] = match load.shape {
         Shape::Point => include_bytes!("../../assets/spf_2021/point.bin"),
         Shape::Moment => include_bytes!("../../assets/spf_2021/moment.bin"),
@@ -882,7 +967,12 @@ fn load_record(id: u32, load: &Load, base: f64) -> R<Vec<u8>> {
     e.push(num(q + 24, 0.)?);
     e.push(i32e(q + 32, load.case));
     e.push(edit(q + 96, q + 120, axis_point(load.direction)?));
-    let pts = local(&load.points, base);
+    let path = if matches!(load.shape, Shape::Line | Shape::Area) {
+        load_path(&load.points, load.shape == Shape::Area)?
+    } else {
+        load.points.clone()
+    };
+    let pts = local(&path, base);
     if matches!(load.shape, Shape::Point | Shape::Moment) {
         if pts.len() != 1 {
             return Err("SPF: неверная точечная нагрузка".into());
@@ -904,7 +994,28 @@ fn load_record(id: u32, load: &Load, base: f64) -> R<Vec<u8>> {
             .into_iter()
             .next()
             .ok_or("SPF: load boundary")?;
-        e.push(poly(d, p, k, &pts, load.shape == Shape::Area)?);
+        let mut boundary = poly(d, p, k, &pts, load.shape == Shape::Area)?;
+        if load.shape == Shape::Area {
+            if u32v(d, p - 8)? != 2 || u32v(d, p - 4)? != 1 {
+                return Err("SPF: area contour list template".into());
+            }
+            let count = 1usize
+                .checked_add(load.holes.len())
+                .filter(|n| *n <= 100000)
+                .ok_or("SPF: слишком много отверстий нагрузки")?;
+            e.push(i32e(p - 4, count as u32));
+            for hole in &load.holes {
+                let hole = load_path(hole, true)?;
+                if hole.iter().any(|q| (q[2] - path[0][2]).abs() > 1e-8) {
+                    return Err("SPF: отверстие нагрузки вне её плоскости".into());
+                }
+                let mut h = poly(d, p, k, &local(&hole, base), true)?.bytes;
+                let flags = u32v(&h, 38)?;
+                set32(&mut h, 38, flags | 0x80)?; // Native HoleCont flag, measured in SAPFIR 2021.
+                boundary.bytes.extend(h);
+            }
+        }
+        e.push(boundary);
     }
     finish(d, e)
 }
@@ -912,6 +1023,246 @@ fn load_record(id: u32, load: &Load, base: f64) -> R<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn control_scene() -> Scene {
+        Scene {
+            name: "SPF load holes and shared sections".into(),
+            floors: vec![
+                Floor {
+                    id: 1,
+                    name: "Lower".into(),
+                    level: -3.,
+                    height: 3.,
+                },
+                Floor {
+                    id: 2,
+                    name: "Upper".into(),
+                    level: 0.,
+                    height: 3.,
+                },
+            ],
+            materials: vec![Material {
+                id: 100,
+                guid: guid(100),
+                name: "Elastic".into(),
+                e_mpa: 30000.,
+                nu: 0.2,
+                density: 2500.,
+                alpha: 1e-5,
+            }],
+            elements: vec![Element {
+                floor: 1,
+                name: "Slab".into(),
+                material: 0,
+                geometry: Geometry::Slab {
+                    points: vec![[0., 0., -3.], [6., 0., -3.], [6., 4., -3.], [0., 4., -3.]],
+                    thickness: 0.2,
+                    holes: vec![],
+                },
+            }],
+            loads: vec![],
+            cases: vec![Case {
+                id: 1,
+                name: "Case".into(),
+                action: 6,
+                gamma: 1.3,
+                long_factor: 1.,
+            }],
+            combinations: vec![],
+        }
+    }
+    #[test]
+    fn free_line_polyline_keeps_all_segments_after_native_byte_roundtrip() {
+        let mut scene = control_scene();
+        let points = vec![[0., 0., -3.], [3., 0., -3.], [3., 4., -3.], [0., 0., -3.]];
+        scene.loads.push(Load {
+            floor: 1,
+            name: "Bent line".into(),
+            case: 1,
+            shape: Shape::Line,
+            points: points.clone(),
+            holes: vec![],
+            value: 2.,
+            direction: [0., 0., -1.],
+        });
+        let bytes = encode(&scene).unwrap();
+        let decoded = super::super::spf_reader::decode(&bytes).unwrap();
+        assert_eq!(decoded.loads.len(), 1);
+        assert_eq!(
+            decoded.loads[0]
+                .points_m
+                .iter()
+                .map(|p| [p.x, p.y, p.z])
+                .collect::<Vec<_>>(),
+            points
+        );
+        assert_eq!(decoded.loads[0].intensity_1_tf, 2.);
+    }
+    #[test]
+    fn area_holes_are_native_rings_and_preserve_levels_and_directions() {
+        for z in [-2.8, 0., 4.2] {
+            for axis in 0..3 {
+                let mut scene = control_scene();
+                let mut direction = [0.; 3];
+                direction[axis] = if axis == 2 { -1. } else { 1. };
+                let points = vec![[0., 0., z], [6., 0., z], [6., 4., z], [0., 4., z]];
+                let holes = vec![
+                    vec![[1., 1., z], [2., 1., z], [2., 2., z], [1., 2., z]],
+                    vec![[4., 2., z], [5., 2., z], [5., 3., z], [4., 3., z]],
+                ];
+                scene.loads.push(Load {
+                    floor: 1,
+                    name: "Perforated load".into(),
+                    case: 1,
+                    shape: Shape::Area,
+                    points: points.clone(),
+                    holes: holes.clone(),
+                    value: 2.,
+                    direction,
+                });
+                let bytes = encode(&scene).unwrap();
+                let nn = nodes(&bytes).unwrap();
+                let load = nn
+                    .iter()
+                    .find(|n| n.kind == 6 && u32v(&bytes, n.start + 16).unwrap() == 21)
+                    .unwrap();
+                let rings = polygons(&bytes, load.start, load.end);
+                assert_eq!(rings.len(), 3);
+                assert_eq!(u32v(&bytes, rings[0].0 - 4).unwrap(), 3);
+                assert_eq!(u32v(&bytes, rings[0].0 + 38).unwrap() & 0x80, 0);
+                assert!(rings[1..]
+                    .iter()
+                    .all(|&(p, _)| u32v(&bytes, p + 38).unwrap() & 0x80 != 0));
+                let decoded = super::super::spf_reader::decode(&bytes).unwrap();
+                assert_eq!(decoded.loads.len(), 1);
+                let restored = &decoded.loads[0];
+                assert_eq!(
+                    restored
+                        .points_m
+                        .iter()
+                        .map(|p| [p.x, p.y, p.z])
+                        .collect::<Vec<_>>(),
+                    points
+                );
+                assert_eq!(
+                    restored
+                        .holes_m
+                        .iter()
+                        .map(|r| r.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                    holes
+                );
+                assert_eq!(restored.direction, direction);
+                assert_eq!(restored.intensity_1_tf, 2.);
+            }
+        }
+    }
+    #[test]
+    fn near_duplicate_boolean_vertices_are_packed_without_force_or_hole_loss() {
+        let mut scene = control_scene();
+        scene.loads.push(Load {
+            floor: 1,
+            name: "Packed load".into(),
+            case: 1,
+            shape: Shape::Area,
+            points: vec![
+                [0., 0., 0.],
+                [6., 0., 0.],
+                [6., 4., 0.],
+                [6. + 1e-10, 4., 0.],
+                [0., 4., 0.],
+            ],
+            holes: vec![vec![
+                [1., 1., 0.],
+                [2., 1., 0.],
+                [2., 2., 0.],
+                [2. + 1e-10, 2., 0.],
+                [1., 2., 0.],
+            ]],
+            value: 2.,
+            direction: [0., 0., -1.],
+        });
+        let bytes = encode(&scene).unwrap();
+        let p = super::super::spf_reader::decode(&bytes).unwrap();
+        assert_eq!(p.loads.len(), 1);
+        assert_eq!(p.loads[0].points_m.len(), 4);
+        assert_eq!(p.loads[0].holes_m.len(), 1);
+        assert_eq!(p.loads[0].holes_m[0].len(), 4);
+        assert_eq!(p.loads[0].intensity_1_tf, 2.);
+        assert_eq!(
+            load_path(&[[0.; 3], [0.; 3]], false).unwrap_err(),
+            "SPF: вырожденная граница нагрузки"
+        );
+    }
+    #[test]
+    fn identical_rectangles_share_one_profile_and_all_owner_links_across_floors() {
+        let mut scene = control_scene();
+        for i in 0..6 {
+            let floor = if i % 2 == 0 { 1 } else { 2 };
+            let z = if floor == 1 { -3. } else { 0. };
+            let column = i % 2 == 1;
+            let axis = if column {
+                [[i as f64, 0., z], [i as f64, 0., z + 3.]]
+            } else {
+                [[0., i as f64, z], [6., i as f64, z]]
+            };
+            let (width, height) = if i == 5 {
+                (0.7, 0.4)
+            } else {
+                (0.4 + if i == 4 { 1e-12 } else { 0. }, 0.7)
+            };
+            scene.elements.push(Element {
+                floor,
+                name: format!("Member {i}"),
+                material: 0,
+                geometry: Geometry::Bar {
+                    axis,
+                    width,
+                    height,
+                    angle: if i == 2 { 0.4 } else { 0. },
+                    column,
+                },
+            });
+        }
+        let bytes = encode(&scene).unwrap();
+        let nn = nodes(&bytes).unwrap();
+        let sections = nn
+            .iter()
+            .filter(|n| n.kind == 6 && u32v(&bytes, n.start + 16).unwrap() == 83)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sections.len(),
+            2,
+            "ordered b/h dimensions define the shared profile, not floor or roll"
+        );
+        let reference_counts = sections
+            .iter()
+            .map(|n| {
+                let link = bytes[n.start..n.end]
+                    .windows(6)
+                    .position(|p| p == [7, 0, 0, 0, 3, 0])
+                    .unwrap()
+                    + n.start;
+                u32v(&bytes, link - 4).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reference_counts, vec![5, 1]);
+        let restored = super::super::spf_reader::decode(&bytes).unwrap();
+        assert_eq!(restored.elements.len(), 7);
+        assert!(restored
+            .elements
+            .iter()
+            .filter(|e| matches!(
+                e.geometry,
+                super::super::spf_reader::Geometry::Column { .. }
+                    | super::super::spf_reader::Geometry::Beam { .. }
+            ))
+            .all(|e| match &e.geometry {
+                super::super::spf_reader::Geometry::Column { section, .. }
+                | super::super::spf_reader::Geometry::Beam { section, .. } => section.is_some(),
+                _ => false,
+            }));
+    }
     #[test]
     fn spf_slab_analytical_top_keeps_source_level_at_any_floor_and_thickness() {
         for (base, z, thickness) in [(-3.1, -2.9, 0.2), (0., 0., 0.2), (3.7, 4.2, 0.65)] {

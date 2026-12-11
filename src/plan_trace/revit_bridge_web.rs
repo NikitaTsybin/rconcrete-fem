@@ -185,7 +185,8 @@ impl App {
         let result = if self.revit_update_blocked(ctx) {
             Err("Изменения Revit ожидают завершения редактирования/расчёта и снятия блокировки исходных данных.".into())
         } else if change.revision != self.revit_bridge.revision
-            || self.revit_bridge.published.as_ref() != Some(&current)
+            || (change.model.sync.direction != "revit2fem"
+                && self.revit_bridge.published.as_ref() != Some(&current))
         {
             Err("Геометрия FEM изменилась после публикации. Верните исходную геометрию или начните обмен с новым кодом.".into())
         } else {

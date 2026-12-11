@@ -182,6 +182,7 @@ pub(super) fn paint(
     extent: f64,
     range: [f64; 2],
     matrix: [[f32; 4]; 4],
+    deformation: Option<spatial_results::StaticDeformation<'_>>,
 ) {
     let scale = &app.result_scales[app.result_field];
     let mut key = app.view_key().to_vec();
@@ -191,6 +192,9 @@ pub(super) fn paint(
     key.extend(range.map(f64::to_bits));
     key.extend(center.map(f64::to_bits));
     key.push(extent.to_bits());
+    if let Some(deformation) = deformation {
+        key.push(deformation.scale.to_bits());
+    }
     let cached = app
         .spatial
         .point_geometry
@@ -203,9 +207,14 @@ pub(super) fn paint(
         let instances: Arc<Vec<Instance>> = Arc::new(
             values
                 .iter()
-                .filter(|&&(node, _)| app.spatial_node_view_visible(node, scene))
                 .filter_map(|&(node, value)| {
-                    let xyz = scene.xyz.get(node)?;
+                    let xyz = match deformation {
+                        Some(deformation) => deformation.position(scene, node)?,
+                        None => *scene.xyz.get(node)?,
+                    };
+                    if !app.sections.contains(xyz) {
+                        return None;
+                    }
                     let color = scale.color(value, range)?;
                     Some(Instance {
                         position: std::array::from_fn(|a| ((xyz[a] - center[a]) / extent) as f32),

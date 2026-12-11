@@ -26,7 +26,7 @@ class Tests(unittest.TestCase):
     def runtime(self,g):
         # Execute only helper definitions; never connect to PLAXIS.
         s=RUNTIME.read_text(encoding='utf-8-sig');s=s[s.index('def _value'):s.index('# Validate units')]
-        ns=dict(g_i=g,os=__import__('os'),re=__import__('re'),json=__import__('json'),math=__import__('math'))
+        ns=dict(g_i=g,s_i=types.SimpleNamespace(),os=__import__('os'),re=__import__('re'),json=__import__('json'),math=__import__('math'))
         exec(compile(s,str(RUNTIME),'exec'),ns);return ns
     def test_two_holes_keep_unrelated_geometry_and_recycled_names(self):
         g=Fake();ns=self.runtime(g)
@@ -45,6 +45,65 @@ class Tests(unittest.TestCase):
         ns['_slab'](1,[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],[],False)
         self.assertEqual(len(g.Surfaces),1)
         self.assertEqual(g.Surfaces[0].Name,'RCFSlab1Part1')
+
+    def test_slab_reuses_selected_material_instead_of_last_material(self):
+        g=Fake();g.Materials=['shared plate','different beam'];assigned=[]
+        g.plate=lambda obj:setattr(obj,'Plate',types.SimpleNamespace(Material='slot'))
+        g.set=lambda slot,material:assigned.append(material)
+        ns=self.runtime(g)
+        ns['_slab'](30,[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],
+            [[[1,1,0],[2,1,0],[2,2,0],[1,2,0]]],True,-2)
+        self.assertEqual(assigned,['shared plate'])
+        self.assertEqual(len(g.Materials),2)
+
+    def test_native_commands_are_sent_once_without_resolving_remote_objects(self):
+        ns=self.runtime(Fake());calls=[]
+        ns['s_i']=types.SimpleNamespace(call_and_handle_command=lambda line:calls.append(line) or 'OK')
+        command='_set Surfaces[-1].Plate.Material Materials[-20]'
+        self.assertEqual(ns['_exec'](command),'OK')
+        self.assertEqual(calls,[command])
+
+    def test_surface_snapshots_use_local_guids_without_querying_names(self):
+        class Remote:
+            def __init__(self,guid):self._guid=guid
+            @property
+            def Name(self):raise AssertionError('unexpected HTTP name query')
+        g=Fake();g.Surfaces=[Remote('guid-1'),Remote('guid-2')]
+        ns=self.runtime(g)
+        self.assertEqual(list(ns['_surfaces']()),['guid-1','guid-2'])
+
+    def test_duplicate_check_batches_names_and_rejects_existing_slab(self):
+        class Remote:
+            def __init__(self,guid):self._guid=guid
+            @property
+            def Name(self):raise AssertionError('unexpected individual name query')
+        g=Fake();g.Surfaces=[Remote(str(i)) for i in range(2000)]
+        ns=self.runtime(g);calls=[]
+        def names(objects,prop):
+            calls.append((objects,prop));return ['Other']*1999+['RCFSlab30Part1']
+        ns['s_i']=types.SimpleNamespace(get_objects_property=names)
+        with self.assertRaisesRegex(RuntimeError,'already imported'):
+            ns['_slab'](30,[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],[],False)
+        self.assertEqual(calls,[(g.Surfaces,'Name')])
+        self.assertEqual(len(g.Surfaces),2000)
+
+    def test_incomplete_batch_names_stop_before_geometry_changes(self):
+        g=Fake();ns=self.runtime(g)
+        for result in (None,[],[None]):
+            ns['s_i']=types.SimpleNamespace(get_objects_property=lambda objects,prop:result)
+            with self.assertRaisesRegex(RuntimeError,'Incomplete PLAXIS surface names'):
+                ns['_slab'](30,[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],[],False)
+            self.assertEqual(len(g.Surfaces),1)
+            self.assertEqual(g.deleted,[])
+
+    def test_batch_names_without_duplicate_allow_new_slab(self):
+        g=Fake();ns=self.runtime(g);calls=[]
+        def names(objects,prop):
+            calls.append(prop);return [o.Name for o in objects]
+        ns['s_i']=types.SimpleNamespace(get_objects_property=names)
+        ns['_slab'](30,[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],[],False)
+        self.assertEqual(calls,['Name'])
+        self.assertEqual(g.Surfaces[-1].Name,'RCFSlab30Part1')
 
     def test_nonempty_remote_surface_slice_none_is_not_treated_as_empty(self):
         class BrokenList(list):

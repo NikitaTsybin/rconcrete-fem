@@ -123,7 +123,13 @@ impl App {
         self.fit = true;
     }
     fn next_underlay_id(&self) -> u64 {
-        self.underlays.iter().map(|u| u.id).max().unwrap_or(0) + 1
+        self.underlays
+            .iter()
+            .map(|u| u.id)
+            .max()
+            .unwrap_or(0)
+            .max(self.generator.max_underlay_reference())
+            + 1
     }
     pub(super) fn migrate_underlay(&mut self) {
         if self.underlays.is_empty() {
@@ -148,6 +154,7 @@ impl App {
         }
     }
     pub(super) fn sync_underlays(&mut self) {
+        self.spatial.cad_underlays.borrow_mut().clear();
         if self.underlays.is_empty() {
             self.drawing = None;
             self.layers.clear();
@@ -164,6 +171,7 @@ impl App {
                 d.paths.extend(source.paths);
                 d.fills.extend(source.fills);
                 d.labels.extend(source.labels);
+                d.hatch_lines.extend(source.hatch_lines);
                 d.nodes.extend(source.nodes);
                 d.node_layers.extend(source.node_layers);
                 d.layers.extend(source.layers);
@@ -243,8 +251,11 @@ impl App {
         let mut changed = false;
         let mut layers_changed = false;
         let mut remove = None;
+        let mut save = None;
+        let mut reload = None;
         let mut select = None;
         let locked = self.underlays_locked || self.input_locked;
+        let can_reload = !locked && self.load.is_none() && !self.pdf_busy();
         let selected = self.selected_underlay;
         let selected_ids = self.underlay_selection.clone();
         if self
@@ -268,7 +279,7 @@ impl App {
         let floor_list = self.floor_list;
         let building = self.building.clone();
         for is_dxf in [true, false] {
-            let label = if is_dxf { "DXF" } else { "PDF" };
+            let label = if is_dxf { "DXF / DWG" } else { "PDF" };
             let count = self
                 .underlays
                 .iter()
@@ -391,20 +402,34 @@ impl App {
                                     });
                                     if !is_dxf {if let Some(info)=pdf_info.get(&object.id) {ui.add(egui::Label::new(info).wrap());}}
                                     if is_dxf {
-                                        egui::CollapsingHeader::new("Слои DXF")
+                                        egui::CollapsingHeader::new("Слои DXF / DWG")
                                             .default_open(false)
                                             .show(ui, |ui| {
                                                 layers_changed |=
                                                     layer_controls(ui, &mut self.layers, object.id);
                                             });
                                     }
+                                }).header_response.context_menu(|ui| {
+                                    if is_dxf && ui.add_enabled(can_reload, egui::Button::new("Обновить из…")).clicked() {reload=Some(object.id);ui.close_menu();}
+                                    if ui.add_enabled(underlay_export::available(object),egui::Button::new("Сохранить как…")).on_disabled_hover_text("Исходный файл не сохранён в проекте. Импортируйте подложку заново.").clicked() {save=Some(object.id);ui.close_menu();}
+                                    if ui.button(if object.visible {"Скрыть"} else {"Показать"}).clicked() {object.visible=!object.visible;changed=true;ui.close_menu();}
+                                    if ui.add_enabled(visible && object.visible && object.transparency<1.,egui::Button::new("Выделить")).clicked() {select=Some(object.id);ui.close_menu();}
+                                    if ui.add_enabled(!locked,egui::Button::new("Удалить")).clicked() {remove=Some(object.id);ui.close_menu();}
                                 });
                         });
                     }
                 });
         }
+        if let Some(id) = save {
+            self.save_underlay_as(id);
+        }
+        if let Some(id) = reload {
+            self.reload_cad_underlay(ui.ctx(), id);
+        }
         if let Some(id) = select {
-            if self.building.enabled {
+            if let Some(view) = self.building.underlay_views.get(&id).copied() {
+                self.open_editing_view(view);
+            } else if self.building.enabled {
                 self.change_floor(
                     self.building
                         .underlay_floors
@@ -700,7 +725,7 @@ mod tests {
         else {
             panic!("PDF")
         };
-        assert_eq!((*width, *height, *page), (1024, 2048, 20));
+        assert_eq!((*width, *height, *page), (1024, 2048, 1));
         assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
         assert!((size_mm[0] - 100. * 25.4 / 72.).abs() < 1e-5);
     }

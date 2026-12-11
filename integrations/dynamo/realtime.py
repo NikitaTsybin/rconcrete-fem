@@ -1,4 +1,4 @@
-"""Experimental CPython3 controller. Revit API is used ONLY on Idling callbacks."""
+"""Experimental CPython3 controller. Model access runs in ExternalEvent.Execute."""
 import queue
 import copy
 import sys
@@ -12,48 +12,25 @@ _REGISTRY = "_rconcrete_fem_live_controller"
 
 
 def external_wakeup(callback):
-    # CPython/Python.NET versions differ in Python interface implementation.
-    # A cached, tiny in-memory CLR adapter avoids installing/loading an add-in DLL.
     clr.AddReference("RevitAPIUI")
     from Autodesk.Revit import UI
-    from System import Action, Activator, Type, Void
-    from System.Reflection import AssemblyName, TypeAttributes, MethodAttributes, FieldAttributes
-    from System.Reflection.Emit import AssemblyBuilder, AssemblyBuilderAccess, OpCodes
-    registry = sys.modules.setdefault(_REGISTRY, types.ModuleType(_REGISTRY))
-    handler_type = getattr(registry, "handler_type", None)
-    action_type = clr.GetClrType(Action[UI.UIApplication])
-    interface = clr.GetClrType(UI.IExternalEventHandler)
-    if handler_type is None:
-        assembly = AssemblyBuilder.DefineDynamicAssembly(AssemblyName("RconcreteDynamoCallback"), AssemblyBuilderAccess.Run)
-        module = assembly.DefineDynamicModule("Callback")
-        builder = module.DefineType("RconcreteDynamoCallback.Handler", TypeAttributes.Public | TypeAttributes.Class)
-        builder.AddInterfaceImplementation(interface)
-        builder.DefineDefaultConstructor(MethodAttributes.Public)
-        field = builder.DefineField("Callback", action_type, FieldAttributes.Public)
-        execute = builder.DefineMethod("Execute", MethodAttributes.Public | MethodAttributes.Virtual,
-                                       clr.GetClrType(Void), Array[Type]([clr.GetClrType(UI.UIApplication)]))
-        il = execute.GetILGenerator()
-        il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldfld, field); il.Emit(OpCodes.Ldarg_1)
-        il.Emit(OpCodes.Callvirt, action_type.GetMethod("Invoke")); il.Emit(OpCodes.Ret)
-        builder.DefineMethodOverride(execute, interface.GetMethod("Execute"))
-        name = builder.DefineMethod("GetName", MethodAttributes.Public | MethodAttributes.Virtual,
-                                   clr.GetClrType(String), Array[Type]([]))
-        il = name.GetILGenerator(); il.Emit(OpCodes.Ldstr, "Rconcrete FEM Dynamo sync"); il.Emit(OpCodes.Ret)
-        builder.DefineMethodOverride(name, interface.GetMethod("GetName"))
-        handler_type = builder.CreateType()
-        registry.handler_type = handler_type
-    handler = Activator.CreateInstance(handler_type)
-    handler_type.GetField("Callback").SetValue(handler, Action[UI.UIApplication](lambda app: callback(app, None)))
-    return UI.ExternalEvent.Create(handler), handler
+    handler = create_callback(callback, clr.GetClrType(UI.IExternalEventHandler), clr.GetClrType(UI.UIApplication))
+    try:
+        return UI.ExternalEvent.Create(handler), handler
+    except Exception:
+        release_callback(handler)
+        raise
 
 
 class LiveController:
-    def __init__(self, site, code, realtime):
+    def __init__(self, site, code, realtime, direction=None):
         self.site, self.code = site, code
+        self.build = globals().get("FEM_SYNC_BUILD", "development")
         self.session, _ = open_session(site, code)
         self.doc, uidoc = active_document()
         self.uiapp = DocumentManager.Instance.CurrentUIApplication
         self.realtime = bool(realtime)
+        self.direction = direction
         self.stop_event = threading.Event()
         self.jobs, self.results = queue.Queue(maxsize=1), queue.Queue()
         self.inflight = False
@@ -61,38 +38,55 @@ class LiveController:
         self.outbox = None
         self.waiting_revision = None
         self.next_poll = 0.
-        self.last_tick = 0.
         self.changed_at = 0.
         self.dirty = True
         self.applying = False
         self.extra = set(uidoc.Selection.GetElementIds())
         self.revision = None
         self.project = None
+        self.failed_revision = None
+        self.failed_edit = None
         self.checkpoint = None
         self.status = "Подключение к FEM…"
         self.last_error = None
         self.rearmed = False
         self._subscriptions = []
+        self._callback_roots = []
+        self._events_ready = False
         self.external_event = None
         self.external_handler = None
         self.worker = threading.Thread(target=self.network_loop, name="FEM Dynamo exchange", daemon=True)
 
     def start(self):
-        from System import EventHandler
-        from Autodesk.Revit.UI.Events import IdlingEventArgs
-        from Autodesk.Revit.DB.Events import DocumentChangedEventArgs, DocumentClosingEventArgs
-        self.idling_handler = EventHandler[IdlingEventArgs](self.on_idling)
-        self.changed_handler = EventHandler[DocumentChangedEventArgs](self.on_changed)
-        self.closing_handler = EventHandler[DocumentClosingEventArgs](self.on_closing)
+        # Dynamo itself can execute inside UIApplication.Idling. Register only
+        # the external event here; install document listeners on its first
+        # Execute, after the current Dynamo/Idling callback has returned.
         try:
-            self.external_event, self.external_handler = external_wakeup(self.on_idling)
-            self.uiapp.Idling += self.idling_handler
-            self._subscriptions.append("idle")
-            self.uiapp.Application.DocumentChanged += self.changed_handler
-            self._subscriptions.append("changed")
-            self.uiapp.Application.DocumentClosing += self.closing_handler
-            self._subscriptions.append("closing")
+            self.external_event, self.external_handler = external_wakeup(self.on_external)
             self.worker.start()
+            self.wake()
+        except Exception:
+            self.stop("Не удалось запустить обмен Revit")
+            raise
+
+    def attach_document_events(self):
+        if self._events_ready:
+            return
+        from System import EventHandler
+        from Autodesk.Revit.DB.Events import DocumentChangedEventArgs, DocumentClosingEventArgs
+        try:
+            for attribute, args_type, callback in [
+                ("changed_handler", DocumentChangedEventArgs, self.on_changed),
+                ("closing_handler", DocumentClosingEventArgs, self.on_closing),
+            ]:
+                delegate, root = event_callback(callback, EventHandler[args_type])
+                self._callback_roots.append(root)
+                setattr(self, attribute, delegate)
+            bind_clr_event(self.uiapp.Application, "DocumentChanged", self.changed_handler)
+            self._subscriptions.append("changed")
+            bind_clr_event(self.uiapp.Application, "DocumentClosing", self.closing_handler)
+            self._subscriptions.append("closing")
+            self._events_ready = True
         except Exception:
             self.stop("Не удалось подписаться на события Revit")
             raise
@@ -102,23 +96,37 @@ class LiveController:
         self.status = message
         for name in reversed(self._subscriptions):
             try:
-                if name == "idle":
-                    self.uiapp.Idling -= self.idling_handler
-                elif name == "changed":
-                    self.uiapp.Application.DocumentChanged -= self.changed_handler
+                if name == "changed":
+                    bind_clr_event(self.uiapp.Application, "DocumentChanged", self.changed_handler, False)
                 else:
-                    self.uiapp.Application.DocumentClosing -= self.closing_handler
+                    bind_clr_event(self.uiapp.Application, "DocumentClosing", self.closing_handler, False)
             except Exception:
                 pass
         self._subscriptions = []
+        self._events_ready = False
         if self.external_event is not None:
             try:
                 self.external_event.Dispose()
-            finally:
-                self.external_event = None
-                if self.external_handler is not None:
-                    self.external_handler.GetType().GetField("Callback").SetValue(self.external_handler, None)
-                self.external_handler = None
+            except Exception:
+                pass  # Revit may already have disposed it while closing.
+            self.external_event = None
+        if self.external_handler is not None:
+            release_callback(self.external_handler)
+            self.external_handler = None
+        for root in self._callback_roots:
+            release_callback(root)
+        self._callback_roots = []
+
+    def request_stop(self, message):
+        # Removing a handler inside its own Revit event is prohibited too.
+        # Stop networking now and defer listener/CLR cleanup to Execute.
+        self.stop_event.set()
+        self.status = message
+        if self.external_event is not None:
+            try:
+                self.external_event.Raise()
+            except Exception:
+                pass  # Revit can already be shutting down; no event edits here.
 
     def on_changed(self, sender, args):
         if self.stop_event.is_set() or self.applying:
@@ -129,11 +137,11 @@ class LiveController:
                 self.changed_at = time.monotonic()
                 self.extra.update(args.GetAddedElementIds())
         except Exception as error:
-            self.stop(show_error(error))
+            self.request_stop(show_error(error))
 
     def on_closing(self, sender, args):
         if args.Document.Equals(self.doc):
-            self.stop("Документ Revit закрыт. После открытия запустите граф снова.")
+            self.request_stop("Документ Revit закрыт. После открытия запустите граф снова.")
 
     def network_loop(self):
         # No DB.*, DocumentManager or document access in this thread.
@@ -142,7 +150,7 @@ class LiveController:
             try:
                 kind, body = self.jobs.get(timeout=0.25)
             except queue.Empty:
-                if not self.inflight and time.monotonic() >= self.next_poll:
+                if not self.results.empty() or (not self.inflight and time.monotonic() >= self.next_poll):
                     self.wake()
                 continue
             try:
@@ -192,7 +200,7 @@ class LiveController:
                     raise BridgeError("Сервер не подтвердил изменения.")
                 self.waiting_revision = self.outbox["revision"]
                 self.outbox = None
-                self.status = "Изменения Revit доставлены, ожидается подтверждение FEM…"
+                self.status = sync_notice("Изменения доставлены, ожидается подтверждение FEM…", self.checkpoint)
                 self.next_poll = now + 0.5
                 return
         if self.snapshot is not None:
@@ -209,6 +217,15 @@ class LiveController:
             else:
                 if self.waiting_revision is not None:
                     if response["revision"] <= self.waiting_revision:
+                        if self.direction is not None:
+                            self.waiting_revision = None
+                            self.last_error = "FEM отклонил изменения: проверьте статус в открытой вкладке FEM."
+                            self.status = self.last_error + "\nОбмен ожидает новой правки основной модели."
+                            self.failed_revision = response["revision"]
+                            self.failed_edit = self.changed_at
+                            self.snapshot = None
+                            self.next_poll = now + 1.
+                            return
                         raise BridgeError("FEM отклонил отправленные изменения. Сверьте модели и запустите синхронизацию снова.")
                     self.waiting_revision = None
                     self.dirty = True
@@ -219,19 +236,42 @@ class LiveController:
                 if self.project is not None and self.project != project:
                     raise BridgeError("Код теперь относится к другому проекту FEM. Синхронизация остановлена.")
                 self.project = project
+                if self.failed_revision == response["revision"] and self.failed_edit == self.changed_at:
+                    self.snapshot = None
+                    self.next_poll = now + 1.
+                    return
                 if self.dirty or self.revision != response["revision"]:
                     self.applying = True
                     try:
                         scope = stable_scope(self.site, model)
                         if self.checkpoint is None:
                             self.checkpoint = load_checkpoint(scope, str(self.doc.ProjectInformation.UniqueId))
-                        scope, count = apply_live_model(self.doc, model, self.site, self.checkpoint)
+                        if self.direction == "fem2revit":
+                            scope, count = apply_live_model(self.doc, model, self.site, self.checkpoint, authority=self.direction)
+                            local = fem_binding_ack(model, self.checkpoint, str(self.doc.ProjectInformation.UniqueId))
+                        elif self.direction == "revit2fem":
+                            bind_revit_master(self.doc, model, self.site, self.checkpoint)
+                            local = collect_revit_master(self.doc, uidoc, model, self.site, self.checkpoint)
+                        else:
+                            scope, count = apply_live_model(self.doc, model, self.site, self.checkpoint)
+                            extra = [self.doc.GetElement(id_) for id_ in self.extra]
+                            local, warnings = collect_revit_model(self.doc, uidoc, model, scope,
+                                                                 [e for e in extra if e is not None], False)
+                            if warnings:
+                                raise BridgeError(report("Не все элементы прочитаны; автоматическая отправка остановлена.", warnings))
                         save_checkpoint(self.checkpoint)
-                        extra = [self.doc.GetElement(id_) for id_ in self.extra]
-                        local, warnings = collect_revit_model(self.doc, uidoc, model, scope,
-                                                             [e for e in extra if e is not None], False)
-                        if warnings:
-                            raise BridgeError(report("Не все элементы прочитаны; автоматическая отправка остановлена.", warnings))
+                        self.failed_revision = None
+                        self.last_error = None
+                    except Exception as error:
+                        if self.direction is None:
+                            raise
+                        self.last_error = show_error(error)
+                        self.status = self.last_error + "\nОбмен не завершён: ожидается исправление модели или новая ревизия."
+                        self.failed_revision = response["revision"]
+                        self.failed_edit = self.changed_at
+                        self.snapshot = None
+                        self.next_poll = now + 1.
+                        return
                     finally:
                         self.applying = False
                     self.dirty = False
@@ -239,9 +279,10 @@ class LiveController:
                     if not models_equal(model, local):
                         self.outbox = {"revision": response["revision"], "model": local,
                                        "operation_id": uuid.uuid4().hex}
+                        self.status = sync_notice("{}: подготовлены изменения.".format(self.direction or "Обмен"),self.checkpoint)
                     else:
                         self.extra.clear()
-                        self.status = "Модели синхронизированы · ревизия {}".format(self.revision)
+                        self.status = sync_notice("Модели синхронизированы · ревизия {} · {}".format(self.revision,self.direction or "обмен"), self.checkpoint)
                         if not self.realtime:
                             self.stop(self.status)
                             return
@@ -251,14 +292,15 @@ class LiveController:
             return
         self.schedule("post", self.outbox) if self.outbox else self.schedule("fetch")
 
-    def on_idling(self, sender, args):
+    def on_external(self, sender, args):
         if self.stop_event.is_set():
+            self.stop(self.status)
             return
         now = time.monotonic()
-        if now-self.last_tick < 0.1:
-            return
-        self.last_tick = now
+        # Never drop a network completion wake-up: the worker remains inflight
+        # until Execute consumes that result, even when replies arrive <100ms.
         try:
+            self.attach_document_events()
             if not self.rearmed:
                 self.rearmed = True
                 # Manual Dynamo can cache a Python node with unchanged inputs.
@@ -286,16 +328,29 @@ class LiveController:
             self.stop(self.last_error)
 
 
-def synchronize_models(code, realtime, site=FEM_SITE):
+def synchronize_models(code, realtime, revit_primary=False, site=FEM_SITE):
     registry = sys.modules.setdefault(_REGISTRY, types.ModuleType(_REGISTRY))
+    code = str(code or "").strip()
+    direction = sync_direction(revit_primary)
     previous = getattr(registry, "controller", None)
     previous_status = previous.status if previous is not None else ""
+    if (previous is not None and realtime and previous.realtime and
+            getattr(previous, "build", None) == globals().get("FEM_SYNC_BUILD", "development") and
+            previous.direction == direction and
+            previous.site == site and previous.code == code and not previous.stop_event.is_set()):
+        doc, _ = active_document()
+        if previous.doc.IsValidObject and previous.doc.Equals(doc):
+            # Automatic Dynamo reruns may follow our own Revit transactions.
+            # Reuse the live controller, preserving queues and acknowledgements.
+            return "Синхронизация уже работает.\n{}\nDynamo можно оставить в ручном режиме; realtime выполняет обмен самостоятельно.".format(previous.status)
+    if previous is not None and previous.direction != direction and not previous.stop_event.is_set() and (previous.outbox or previous.waiting_revision is not None):
+        return "Дождитесь подтверждения предыдущего обмена перед сменой направления.\n{}".format(previous.status)
     if previous is not None:
         previous.stop()
-    controller = LiveController(site, str(code or "").strip(), realtime)
+    controller = LiveController(site, code, realtime, direction)
     registry.controller = controller  # Strong root for the controller and .NET delegates.
     controller.start()
-    return ("Синхронизация моделей запущена.\n{}\n"
+    return ("Синхронизация моделей запущена: " + direction + ".\n{}\n"
             "Соединение работает после завершения графа. Для остановки снимите realtime и нажмите ▶.\n"
             "Сохраните проект FEM и документ Revit: постоянные связи хранятся в них.{}".format(
                 "Realtime включён" if realtime else "Разовая синхронизация, затем остановка",

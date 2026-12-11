@@ -37,25 +37,33 @@ fn count(update: impl FnOnce(&mut Stats)) {
         s.set(value);
     });
 }
+pub(super) fn concrete_segments(
+    rb: f64,
+    eb: f64,
+    rt: f64,
+    tension: bool,
+) -> impl Iterator<Item = [f64; 4]> {
+    let eb1 = 0.6 * rb / eb;
+    let cb = 0.4 * rb / (0.002 - eb1);
+    let et1 = 0.6 * rt / eb;
+    let ct = 0.4 * rt / (0.0001 - et1);
+    [
+        [-0.0035, -0.002, 0., -rb],
+        [-0.002, -eb1, cb, -0.6 * rb + cb * eb1],
+        [-eb1, 0., eb, 0.],
+        [0., et1, eb, 0.],
+        [et1, 0.0001, ct, 0.6 * rt - ct * et1],
+        [0.0001, 0.00015, 0., rt],
+    ]
+    .into_iter()
+    .take(if tension { 6 } else { 3 })
+}
 impl Section {
     pub fn steel(self, e: f64) -> f64 {
         (200000. * e).clamp(-self.rsc, self.rs)
     }
     fn segments(self, tension: bool) -> impl Iterator<Item = [f64; 4]> {
-        let eb1 = 0.6 * self.rb / self.eb;
-        let cb = 0.4 * self.rb / (0.002 - eb1);
-        let et1 = 0.6 * self.rt / self.eb;
-        let ct = 0.4 * self.rt / (0.0001 - et1);
-        [
-            [-0.0035, -0.002, 0., -self.rb],
-            [-0.002, -eb1, cb, -0.6 * self.rb + cb * eb1],
-            [-eb1, 0., self.eb, 0.],
-            [0., et1, self.eb, 0.],
-            [et1, 0.0001, ct, 0.6 * self.rt - ct * et1],
-            [0.0001, 0.00015, 0., self.rt],
-        ]
-        .into_iter()
-        .take(if tension { 6 } else { 3 })
+        concrete_segments(self.rb, self.eb, self.rt, tension)
     }
     pub fn concrete(self, e: f64, tension: bool) -> f64 {
         if e >= 0. && !tension {

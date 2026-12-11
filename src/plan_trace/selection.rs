@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(super) const KINDS: [Kind; 16] = [
+pub(super) const KINDS: [Kind; 17] = [
     Kind::Slab,
     Kind::Hole,
     Kind::Support,
@@ -18,13 +18,17 @@ pub(super) const KINDS: [Kind; 16] = [
     Kind::RigidLink,
     Kind::WallOpening,
     Kind::Axis,
+    Kind::Space,
 ];
-pub(super) fn all_enabled() -> [bool; 16] {
-    [true; 16]
+pub(super) fn all_enabled() -> [bool; 17] {
+    [true; 17]
 }
 
 impl App {
     pub(super) fn selectable(&self, c: &Contour) -> bool {
+        if c.kind == Kind::LoadArea && c.placement.space_load.is_some() {
+            return false;
+        }
         self.contour_visible(c)
             && (!self.spatial.enabled || self.selection_all_floors || self.on_active_floor(c))
             && if c.kind == Kind::Foundation {
@@ -382,6 +386,7 @@ impl App {
         hovered: Option<Pos2>,
     ) -> bool {
         if self.scaling_op.is_some()
+            || self.cad_edit.operation.is_some()
             || self.mode.is_some()
             || self.arc_placement.is_some()
             || self.clipboard_op.is_some()
@@ -493,9 +498,9 @@ fn segment_hits(r: Rect, a: Pos2, b: Pos2) -> bool {
     true
 }
 
-pub(super) fn read_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; 16], D::Error> {
+pub(super) fn read_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; 17], D::Error> {
     let values = <Vec<bool> as serde::Deserialize>::deserialize(d)?;
-    if !(7..=16).contains(&values.len()) {
+    if !(7..=17).contains(&values.len()) {
         return Err(serde::de::Error::custom("Некорректный фильтр выделения"));
     }
     let mut result = all_enabled();

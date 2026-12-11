@@ -1,5 +1,14 @@
 use super::*;
 use crate::plan_trace::underlay::{Data as UnderlayData, Transform as UnderlayTransform, Underlay};
+#[cfg(test)]
+#[path = "editing_view_transform_tests.rs"]
+mod editing_view_transform_tests;
+#[cfg(test)]
+#[path = "spatial_polar_tests.rs"]
+mod spatial_polar_tests;
+#[cfg(test)]
+#[path = "view_underlay_transform_tests.rs"]
+mod view_underlay_transform_tests;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
     Factor,
@@ -11,18 +20,23 @@ pub(super) enum Mode {
 pub(super) enum SpatialPreview {
     Move(Point),
     Rotate { center: Point, angle: f64 },
+    Scale { center: Point, factor: f64 },
 }
 impl SpatialPreview {
     fn point(&self, point: Point) -> Point {
         match *self {
             Self::Move(delta) => [point[0] + delta[0], point[1] + delta[1]],
             Self::Rotate { center, angle } => rotate_point(point, center, angle),
+            Self::Scale { center, factor } => {
+                std::array::from_fn(|i| center[i] + (point[i] - center[i]) * factor)
+            }
         }
     }
 }
 pub(super) struct Operation {
     mode: Mode,
     center: Option<Point>,
+    plane_z: Option<f64>,
     reference: Option<Point>,
     factor: f64,
     ids: std::collections::BTreeSet<u64>,
@@ -209,6 +223,7 @@ pub(super) struct Undo {
     dimensions: Vec<measurements::Measurement>,
     geometry: bool,
     calculation: bool,
+    underlay_levels: Vec<(u64, Option<f64>)>,
 }
 fn transform(c: &Contour, center: Point, factor: f64, delta: Point) -> Result<Contour, String> {
     let mut c = c.clone();
@@ -295,6 +310,11 @@ fn rotate_contour(c: &Contour, center: Point, angle: f64) -> Result<Contour, Str
     Ok(c)
 }
 impl App {
+    pub(super) fn skip_underlay_transform_snap(&self, id: u64) -> bool {
+        self.scaling_op
+            .as_ref()
+            .is_some_and(|op| op.center.is_some() && op.underlays.contains(&id))
+    }
     fn draw_move_preview(
         &self,
         painter: &egui::Painter,
@@ -457,6 +477,27 @@ impl App {
                         }
                     }
                 }
+                for line in &d.hatch_lines {
+                    let layer_style = style(&line.layer);
+                    if layer_style.is_some_and(|s| !s.visible) {
+                        continue;
+                    }
+                    let rgb = line
+                        .color
+                        .rgb_for_background(self.drawing_visibility.canvas_background);
+                    let ink = layer_style
+                        .map_or(Color32::from_rgb(rgb[0], rgb[1], rgb[2]), |s| s.ink(rgb))
+                        .gamma_multiply(opacity);
+                    let pair = line.points.map(|p| camera.screen(point(p), rect));
+                    if pair[0].distance(pair[1]) < 1e-5 {
+                        painter.circle_filled(pair[0], 0.5, ink);
+                    } else {
+                        painter.line_segment(
+                            pair,
+                            Stroke::new(layer_style.map_or(1., |s| s.width), ink),
+                        );
+                    }
+                }
                 if self.show_text {
                     for label in &d.labels {
                         let s = style(&label.layer);
@@ -474,28 +515,9 @@ impl App {
                         ink = ink.gamma_multiply(opacity);
                         let mut label = label.clone();
                         transform.transform_label(&mut label);
-                        let galley = painter.layout_no_wrap(
-                            label.text,
-                            egui::FontId::proportional(
-                                (label.height * camera.zoom).clamp(7., 120.) as f32,
-                            ),
-                            ink,
-                        );
-                        let offset = egui::vec2(
-                            galley.size().x * label.anchor[0],
-                            galley.size().y * label.anchor[1],
-                        );
-                        let angle = -(label.angle + camera.angle) as f32;
-                        let rotated = egui::vec2(
-                            angle.cos() * offset.x - angle.sin() * offset.y,
-                            angle.sin() * offset.x + angle.cos() * offset.y,
-                        );
-                        let at = camera.screen(label.point, rect) - rotated;
-                        if at.x.is_finite() && at.y.is_finite() {
-                            painter.add(
-                                egui::epaint::TextShape::new(at, galley, ink).with_angle(angle),
-                            );
-                        }
+                        crate::plan_trace::cad_text::paint(painter, rect, &label, ink, |p| {
+                            camera.screen(p, rect)
+                        });
                     }
                 }
             }
@@ -539,7 +561,29 @@ impl App {
             }
         });
     }
-    fn begin_scaling(&mut self, mode: Mode) {
+    pub(super) fn begin_scaling(&mut self, mode: Mode) {
+        if self
+            .underlay_selection
+            .iter()
+            .copied()
+            .chain(self.selected_underlay)
+            .any(|id| {
+                self.building.underlay_views.contains_key(&id) && !self.underlay_on_active_view(id)
+            })
+        {
+            self.status =
+                "Для этой операции с подложкой откройте вид, на котором она размещена".into();
+            return;
+        }
+        if self
+            .editing_view_frame()
+            .is_some_and(|f| f.n[2].abs() < 0.5)
+            && mode != Mode::Move
+            && !self.view_underlays_only()
+        {
+            self.status="В вертикальном виде доступно перемещение; для поворота и масштаба откройте план XY или общий вид".into();
+            return;
+        }
         self.prune_selection();
         let mut ids = self.selection_ids.clone();
         ids.extend(self.selected);
@@ -589,6 +633,7 @@ impl App {
         self.scaling_op = Some(Operation {
             mode,
             center: None,
+            plane_z: None,
             reference: None,
             factor: 1.,
             ids,
@@ -605,6 +650,42 @@ impl App {
             "Масштабирование: укажите базовую точку. Esc — отмена"
         }
         .into();
+        self.note_command(match mode {
+            Mode::Move => command_line::Command::Move,
+            Mode::Rotate => command_line::Command::Rotate,
+            Mode::Factor => command_line::Command::Scale,
+            Mode::Reference => command_line::Command::ScaleReference,
+        });
+    }
+
+    pub(super) fn command_scaling_mode(&self) -> Option<Mode> {
+        self.scaling_op.as_ref().map(|op| op.mode)
+    }
+
+    pub(super) fn command_move_base(&self) -> Option<Option<Point>> {
+        self.scaling_op
+            .as_ref()
+            .filter(|op| op.mode == Mode::Move)
+            .map(|op| op.center)
+    }
+
+    pub(super) fn accept_move_point(&mut self, target: Point) {
+        let Some(op) = self.scaling_op.as_mut().filter(|op| op.mode == Mode::Move) else {
+            return;
+        };
+        if op.center.is_none() {
+            op.center = Some(target);
+            self.status = "Перемещение: укажите точку размещения".into();
+            self.command_point_log("Базовая точка", target);
+        } else {
+            match self.commit_move(target) {
+                Ok(()) => self.command_point_log("Перемещено в", target),
+                Err(error) => {
+                    self.command_log(&error);
+                    self.status = error;
+                }
+            }
+        }
     }
     fn commit_scaling(&mut self, factor: f64) -> Result<(), String> {
         self.commit_transform(factor, [0., 0.])
@@ -626,8 +707,26 @@ impl App {
             .as_ref()
             .ok_or("Масштабирование не начато")?;
         let center = op.center.ok_or("Укажите базовую точку")?;
+        let frame = self.editing_view_frame();
+        if frame.is_some_and(|f| f.n[2].abs() < 0.5)
+            && op.mode != Mode::Move
+            && (!op.ids.is_empty()
+                || !op.dimensions.is_empty()
+                || !op
+                    .underlays
+                    .iter()
+                    .all(|id| self.underlay_on_active_view(*id)))
+        {
+            return Err("Поворот и масштаб этого типа элементов выполняются в плане XY".into());
+        }
+        let world_delta = frame.map_or([delta[0], delta[1], 0.], |f| f.vector(delta));
+        let view_center = center;
+        let center = frame.map_or(center, |f| {
+            let q = f.vector(center);
+            [f.origin[0] + q[0], f.origin[1] + q[1]]
+        });
         let rotating = op.mode == Mode::Rotate;
-        let angle = op.factor;
+        let angle = op.factor * frame.map_or(1., |f| if f.n[2] < 0. { -1. } else { 1. });
         if rotating && !angle.is_finite() {
             return Err("Некорректные параметры поворота".into());
         }
@@ -654,8 +753,15 @@ impl App {
                 *c = if rotating {
                     rotate_contour(c, center, angle)?
                 } else {
-                    transform(c, center, factor, delta)?
+                    transform(c, center, factor, [world_delta[0], world_delta[1]])?
                 };
+                if frame.is_some() {
+                    self.shift_editing_view_z(
+                        c,
+                        world_delta[2],
+                        c.parent.is_some_and(|p| op.ids.contains(&p)),
+                    )?;
+                }
             }
             for c in contours.iter() {
                 model::validate_candidate(contours, c)?;
@@ -664,22 +770,35 @@ impl App {
         let mut changes = Vec::new();
         let mut updates = Vec::new();
         for id in &op.underlays {
+            if self.building.underlay_views.contains_key(id) && !self.underlay_on_active_view(*id) {
+                return Err(
+                    "Откройте вид размещения подложки для преобразования в его плоскости".into(),
+                );
+            }
             let u = self
                 .underlays
                 .iter()
                 .find(|u| u.id == *id)
                 .ok_or("Подложка удалена")?;
             let previous = u.transform();
+            let (underlay_center, underlay_delta, underlay_angle) =
+                if self.underlay_on_active_view(*id) {
+                    (view_center, delta, op.factor)
+                } else {
+                    (center, [world_delta[0], world_delta[1]], angle)
+                };
             let updated = if rotating {
-                rotate_underlay(previous, center, angle)
+                rotate_underlay(previous, underlay_center, underlay_angle)
             } else {
                 UnderlayTransform {
                     origin: std::array::from_fn(|axis| {
                         let value = previous.origin[axis];
                         if factor == 1. {
-                            value + delta[axis]
+                            value + underlay_delta[axis]
                         } else {
-                            center[axis] + (value - center[axis]) * factor + delta[axis]
+                            underlay_center[axis]
+                                + (value - underlay_center[axis]) * factor
+                                + underlay_delta[axis]
                         }
                     }),
                     scale: previous.scale.map(|scale| scale * factor),
@@ -714,14 +833,33 @@ impl App {
                 }
                 for axis in 0..2 {
                     p[axis] = if factor == 1. {
-                        p[axis] + delta[axis]
+                        p[axis] + world_delta[axis]
                     } else {
-                        center[axis] + (p[axis] - center[axis]) * factor + delta[axis]
+                        center[axis] + (p[axis] - center[axis]) * factor + world_delta[axis]
                     };
                 }
             }
             if let Some(offset) = &mut m.offset {
                 *offset *= factor;
+            }
+            if world_delta[2].abs() > 1e-9 {
+                let z = if self.building.enabled {
+                    self.building.floor(self.building.active).elevation_mm
+                } else {
+                    0.
+                };
+                let spatial = m.spatial.get_or_insert_with(|| {
+                    let d = [m.b[0] - m.a[0], m.b[1] - m.a[1]];
+                    let length = d[0].hypot(d[1]).max(1e-9);
+                    let offset = m.offset.unwrap_or(0.);
+                    measurements::Spatial {
+                        z: [z; 2],
+                        shift: [-d[1] * offset / length, d[0] * offset / length, 0.],
+                    }
+                });
+                for z in &mut spatial.z {
+                    *z += world_delta[2];
+                }
             }
             m.validate()?;
         }
@@ -731,6 +869,15 @@ impl App {
             return Ok(());
         }
         let has_underlays = !op.underlays.is_empty();
+        let underlay_levels = if world_delta[2].abs() > 1e-9 {
+            op.underlays
+                .iter()
+                .filter(|id| !self.underlay_on_active_view(**id))
+                .map(|id| (*id, self.building.underlay_offsets.get(id).copied()))
+                .collect()
+        } else {
+            vec![]
+        };
         self.history.push(self.contours.clone());
         self.scaling_history.push(Undo {
             depth: self.history.len(),
@@ -738,6 +885,7 @@ impl App {
             dimensions: before_dimensions,
             geometry,
             calculation,
+            underlay_levels,
         });
         if let Some(next) = next {
             self.contours = next;
@@ -749,6 +897,9 @@ impl App {
         }
         for (id, transform) in updates {
             self.set_underlay_transform(id, transform);
+            if world_delta[2].abs() > 1e-9 && !self.underlay_on_active_view(id) {
+                *self.building.underlay_offsets.entry(id).or_default() += world_delta[2];
+            }
         }
         if has_underlays {
             self.sync_underlays();
@@ -788,11 +939,27 @@ impl App {
         let Some(op) = &self.scaling_op else {
             return;
         };
-        let screen = |p, z| {
-            let [x, y] = preview.point(p);
-            project([x, y, z]).0
+        let move_world = |p: Point, z: f64| {
+            let world = [p[0], p[1], z];
+            if let Some(f) = self.editing_view_frame() {
+                let uv = f.coords(world);
+                let next = preview.point(uv);
+                let d = f.vector([next[0] - uv[0], next[1] - uv[1]]);
+                std::array::from_fn(|i| world[i] + d[i])
+            } else {
+                let [x, y] = preview.point(p);
+                [x, y, z]
+            }
         };
+        let screen = |p: Point, z: f64| project(move_world(p, z)).0;
         for c in self.contours.iter().filter(|c| op.ids.contains(&c.id)) {
+            if c.is_free_beam() {
+                for edge in self.source_beam_path(c).windows(2) {
+                    let q = [edge[0], edge[1]].map(|p| screen([p[0], p[1]], p[2]));
+                    painter.line_segment(q, Stroke::new(2_f32, Color32::WHITE));
+                }
+                continue;
+            }
             let section = self
                 .support_height
                 .columns
@@ -810,6 +977,7 @@ impl App {
             let ink = match preview {
                 SpatialPreview::Move(_) => self.object_ink(c.id, c.kind).gamma_multiply(0.85),
                 SpatialPreview::Rotate { .. } => Color32::WHITE,
+                SpatialPreview::Scale { .. } => Color32::WHITE,
             };
             let stroke = Stroke::new(2_f32, ink);
             let mut heights = self.source_heights(c);
@@ -849,19 +1017,12 @@ impl App {
             let Some(corners) = self.underlay_corners(id) else {
                 continue;
             };
-            let z = if self.building.enabled {
-                let floor = self
-                    .building
-                    .underlay_floors
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(self.building.floors[0].id);
-                self.building.floor(floor).elevation_mm
-            } else {
-                0.
-            };
             for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
-                painter.line_segment([screen(a, z), screen(b, z)], stroke);
+                let screen_point = |p| {
+                    let [x, y, z] = self.underlay_world(id, p);
+                    screen([x, y], z)
+                };
+                painter.line_segment([screen_point(a), screen_point(b)], stroke);
             }
         }
         let floor_z = if self.building.enabled {
@@ -879,8 +1040,7 @@ impl App {
             let [sx, sy, sz] = m.spatial.as_ref().map_or([0.; 3], |s| s.shift);
             let ends = [a, b].map(|[x, y, z]| {
                 let z = if m.spatial.is_some() { z } else { floor_z };
-                let [x, y] = preview.point([x, y]);
-                [x, y, z]
+                move_world([x, y], z)
             });
             let shifted = ends.map(|[x, y, z]| project([x + sx, y + sy, z + sz]).0);
             painter.line_segment(shifted, stroke);
@@ -897,6 +1057,7 @@ impl App {
             dimensions: vec![before],
             geometry: false,
             calculation: false,
+            underlay_levels: vec![],
         });
     }
     pub(super) fn undo_scaling(&mut self) -> bool {
@@ -925,6 +1086,13 @@ impl App {
         }
         let undo = self.scaling_history.pop().unwrap();
         self.contours = self.history.pop().unwrap();
+        for (id, z) in undo.underlay_levels {
+            if let Some(z) = z {
+                self.building.underlay_offsets.insert(id, z);
+            } else {
+                self.building.underlay_offsets.remove(&id);
+            }
+        }
         for (id, transform) in undo.underlays {
             self.set_underlay_transform(id, transform);
         }
@@ -992,10 +1160,21 @@ impl App {
             if let Err(e) = self.commit_scaling(factor) {
                 self.status = e;
             }
+            self.command_log(self.status.clone());
         }
     }
     pub(super) fn transform_snap_anchor(&self) -> Option<Point> {
         self.scaling_op.as_ref().and_then(|op| op.center)
+    }
+    pub(super) fn transform_plane_z(&self) -> Option<f64> {
+        self.scaling_op.as_ref().and_then(|op| op.plane_z)
+    }
+    pub(super) fn remember_transform_plane(&mut self, z: f64) {
+        if let Some(op) = &mut self.scaling_op {
+            if op.center.is_some() && op.plane_z.is_none() {
+                op.plane_z = Some(z);
+            }
+        }
     }
     pub(super) fn scaling_canvas(
         &mut self,
@@ -1010,7 +1189,13 @@ impl App {
         let raw = self.camera.world(pointer, rect);
         let found = self
             .transform_snap
-            .or_else(|| self.snap(raw, None))
+            .or_else(|| {
+                self.editing_views
+                    .active
+                    .is_none()
+                    .then(|| self.snap(raw, None))
+                    .flatten()
+            })
             .or_else(|| self.polar_snap(raw));
         let target = found.map_or(raw, |s| s.point);
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -1162,6 +1347,9 @@ impl App {
                 1.
             };
             if factor.is_finite() && factor > 0. {
+                if self.spatial.enabled {
+                    spatial_preview = Some(SpatialPreview::Scale { center, factor });
+                }
                 for c in self.contours.iter().filter(|c| op.ids.contains(&c.id)) {
                     if let Ok(c) = transform(c, center, factor, [0., 0.]) {
                         let stroke = Stroke::new(2_f32, Color32::WHITE);
@@ -1238,22 +1426,21 @@ impl App {
             // Give keyboard shortcuts back to the canvas. A sidebar TextEdit
             // can otherwise retain focus and consume Ctrl+Z after rotation.
             response.request_focus();
+            if self.command_move_base().is_some() {
+                self.accept_move_point(target);
+                return self.scaling_op.as_ref().and(spatial_preview);
+            }
             let op = self.scaling_op.as_mut().unwrap();
             if op.center.is_none() {
                 op.center = Some(target);
                 op.dialog_at = pointer + egui::vec2(12., 12.);
                 self.status = if op.mode == Mode::Rotate {
                     "Поворот: укажите начальную точку направления"
-                } else if op.mode == Mode::Move {
-                    "Перемещение: укажите точку размещения"
                 } else {
                     "Укажите конец опорного отрезка или коэффициент масштаба"
                 }
                 .into();
-            } else if op.mode == Mode::Move {
-                if let Err(e) = self.commit_move(target) {
-                    self.status = e;
-                }
+                self.command_point_log("Базовая точка", target);
             } else if op.mode == Mode::Rotate {
                 let center = op.center.unwrap();
                 if (target[0] - center[0]).hypot(target[1] - center[1]) <= 1e-6 {
@@ -1266,10 +1453,12 @@ impl App {
                         if let Err(e) = self.commit_transform(1., [0., 0.]) {
                             self.status = e;
                         }
+                        self.command_log(self.status.clone());
                     }
                 } else {
                     op.reference = Some(target);
                     self.status = "Поворот: укажите конечную точку направления".into();
+                    self.command_point_log("Начальное направление", target);
                 }
             } else if op.mode == Mode::Reference {
                 let center = op.center.unwrap();
@@ -1284,9 +1473,11 @@ impl App {
                     if let Err(e) = self.commit_scaling(factor) {
                         self.status = e;
                     }
+                    self.command_log(self.status.clone());
                 } else {
                     op.reference = Some(target);
                     self.status = "Укажите новую конечную точку опорного отрезка".into();
+                    self.command_point_log("Конец опорного отрезка", target);
                 }
             }
         }

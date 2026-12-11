@@ -1,35 +1,55 @@
 use super::*;
 
-fn joined_path(first: &Contour, second: &Contour, prepend: bool) -> Result<Contour, String> {
+pub(super) fn joined_path(
+    first: &Contour,
+    second: &Contour,
+    prepend: bool,
+) -> Result<Contour, String> {
     let (left, right) = if prepend {
         (second, first)
     } else {
         (first, second)
     };
+    joined_paths(first, [left, right].into_iter())
+}
+
+pub(super) fn joined_paths<'a>(
+    first: &Contour,
+    paths: impl Iterator<Item = &'a Contour> + Clone,
+) -> Result<Contour, String> {
     let mut merged = first.clone();
-    if left.curves.is_empty() && right.curves.is_empty() {
-        merged.points = left
-            .points
-            .iter()
-            .chain(&right.points[1..])
-            .copied()
+    if paths.clone().all(|c| c.curves.is_empty()) {
+        merged.points = paths
+            .clone()
+            .enumerate()
+            .flat_map(|(i, c)| c.points.iter().skip(usize::from(i > 0)).copied())
             .collect();
-        if let (Some(left_z), Some(right_z)) =
-            (&left.placement.beam_z_mm, &right.placement.beam_z_mm)
-        {
-            merged.placement.beam_z_mm =
-                Some(left_z.iter().chain(&right_z[1..]).copied().collect());
+        if first.is_free_beam() {
+            merged.placement.beam_z_mm = Some(
+                paths
+                    .enumerate()
+                    .flat_map(|(i, c)| {
+                        c.placement
+                            .beam_z_mm
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .skip(usize::from(i > 0))
+                            .copied()
+                    })
+                    .collect(),
+            );
         }
     } else {
-        let segments = |c: &Contour| {
-            if c.curves.is_empty() {
-                contour_reuse::curves(&c.points, false)
-            } else {
-                c.curves.clone()
-            }
-        };
-        merged.curves = segments(left);
-        merged.curves.extend(segments(right));
+        merged.curves = paths
+            .flat_map(|c| {
+                if c.curves.is_empty() {
+                    contour_reuse::curves(&c.points, false)
+                } else {
+                    c.curves.clone()
+                }
+            })
+            .collect();
     }
     merged.rebuild()?;
     if merged.points.len() > 4096 || merged.curves.len() > 4096 {
@@ -38,17 +58,59 @@ fn joined_path(first: &Contour, second: &Contour, prepend: bool) -> Result<Conto
     Ok(merged)
 }
 
+pub(super) fn chain_order(
+    ends: impl Iterator<Item = [[f64; 3]; 2]>,
+) -> Result<Vec<(usize, bool)>, String> {
+    let mut joints = BTreeMap::<_, Vec<(usize, usize)>>::new();
+    let mut links = Vec::new();
+    for (i, ends) in ends.enumerate() {
+        for (side, point) in ends.into_iter().enumerate() {
+            let key = point.map(|v| if v == 0. { 0 } else { v.to_bits() });
+            joints.entry(key).or_default().push((i, side));
+        }
+        links.push([None; 2]);
+    }
+    let mut start = None;
+    for joint in joints.values() {
+        match joint.as_slice() {
+            [end] => {
+                start.get_or_insert(*end);
+            }
+            &[a, b] => {
+                links[a.0][a.1] = Some(b);
+                links[b.0][b.1] = Some(a);
+            }
+            _ => return Err("Выделенные контуры образуют разветвление".into()),
+        }
+    }
+    let mut order = Vec::with_capacity(links.len());
+    let mut next = start;
+    while let Some((i, side)) = next {
+        order.push((i, side == 1));
+        next = links[i][1 - side];
+    }
+    if order.len() != links.len() {
+        return Err("Конечные вершины должны образовывать одну незамкнутую цепочку".into());
+    }
+    // Keep the original direction of the contour that retains its identity.
+    if order.contains(&(0, true)) {
+        order.reverse();
+        for (_, reverse) in &mut order {
+            *reverse = !*reverse;
+        }
+    }
+    Ok(order)
+}
+
 impl App {
-    fn contour_merge_selection(&self) -> Option<[&Contour; 2]> {
+    fn contour_merge_selection(&self) -> bool {
         let mut ids = self
             .selection_ids
             .iter()
             .copied()
             .chain(self.selected.filter(|id| !self.selection_ids.contains(id)));
-        let first = self.view_contour(ids.next()?)?;
-        let second = self.view_contour(ids.next()?)?;
-        (ids.next().is_none() && self.selectable(first) && self.selectable(second))
-            .then_some([first, second])
+        ids.clone().nth(1).is_some()
+            && ids.all(|id| self.view_contour(id).is_some_and(|c| self.selectable(c)))
     }
 
     fn contour_merge_ready(&self) -> bool {
@@ -59,14 +121,14 @@ impl App {
             && self.clipboard_op.is_none()
             && self.scaling_op.is_none()
             && !self.measurements.active
-            && self.contour_merge_selection().is_some()
+            && self.contour_merge_selection()
     }
 
     pub(super) fn contour_merge_controls(&mut self, ui: &mut egui::Ui) {
         if ui
             .add_enabled(self.contour_merge_ready(), egui::Button::new("Объединить объекты"))
-            .on_hover_text("Соединить два выделенных незамкнутых объекта одного типа по общей конечной вершине. Ctrl+Z — отменить.")
-            .on_disabled_hover_text("Выделите два объекта и завершите текущее редактирование.")
+            .on_hover_text("Соединить выделенные незамкнутые объекты одного типа в одну цепочку по общим конечным вершинам. Ctrl+Z — отменить.")
+            .on_disabled_hover_text("Выделите два или больше объектов и завершите текущее редактирование.")
             .clicked()
         {
             if let Err(error) = self.merge_open_contours() {
@@ -76,124 +138,7 @@ impl App {
     }
 
     fn merge_open_contours(&mut self) -> Result<(), String> {
-        if !self.contour_merge_ready() {
-            return Err("Выделите два объекта и завершите текущее редактирование".into());
-        }
-        let [a, b] = self.contour_merge_selection().unwrap();
-        if a.kind != b.kind || [a, b].into_iter().any(|c| c.closed() || c.points.len() < 2) {
-            return Err("Выберите два незамкнутых объекта одного типа".into());
-        }
-        if [a, b].into_iter().any(|c| self.is_kind_locked(c.kind)) {
-            return Err("Снимите блокировку выбранных объектов".into());
-        }
-        let movement_locked = self.movement_locked_contours();
-        if [a, b].into_iter().any(|c| movement_locked.contains(&c.id)) {
-            return Err("Снимите блокировку перемещения выбранных объектов".into());
-        }
-        if a.kind == Kind::RigidLink || a.grid.is_some() || b.grid.is_some() {
-            return Err("Объединение доступно для ломаных и открытых кривых. Для АЖТ и параметрических сеток используется отдельная геометрия".into());
-        }
-        if a.kind == Kind::WallOpening {
-            return Err("Отверстие стены задаётся двумя границами ширины; объединение отверстий пока недоступно".into());
-        }
-        if self.contours.iter().any(|c| {
-            c.kind == Kind::WallOpening && c.parent.is_some_and(|id| id == a.id || id == b.id)
-        }) {
-            return Err("Стены с отверстиями пока нельзя объединить по конечной вершине. Сначала перенесите или удалите отверстия".into());
-        }
-        if self.contours.iter().any(|c| {
-            let selected = |id| id == a.id || id == b.id;
-            c.parent.is_some_and(selected)
-                || c.placement.cut_source.is_some_and(selected)
-                || c.placement
-                    .rigid_link_targets
-                    .is_some_and(|ids| ids.into_iter().any(selected))
-        }) {
-            return Err("Один из объектов имеет зависимые объекты или связанные АЖТ".into());
-        }
-        if self.building.owner(a.id) != self.building.owner(b.id) {
-            return Err("Выбранные объекты должны находиться на одном этаже".into());
-        }
-        let ends = |c: &Contour| {
-            if c.kind == Kind::Beam {
-                let path = self.source_beam_path(c);
-                [path[0], *path.last().unwrap()]
-            } else {
-                [c.points[0], *c.points.last().unwrap()].map(|[x, y]| [x, y, 0.])
-            }
-        };
-        let [start_a, end_a] = ends(a);
-        let [start_b, end_b] = ends(b);
-        let matches = [
-            (start_a == start_b, true, true),
-            (start_a == end_b, true, false),
-            (end_a == start_b, false, false),
-            (end_a == end_b, false, true),
-        ];
-        let mut joints = matches.into_iter().filter(|(common, _, _)| *common);
-        let Some((_, prepend, reverse)) = joints.next().filter(|_| joints.next().is_none()) else {
-            return Err("Для объединения нужна ровно одна общая конечная вершина".into());
-        };
-        let mut second = b.clone();
-        if reverse {
-            second.points.reverse();
-            if let Some(z) = &mut second.placement.beam_z_mm {
-                z.reverse();
-            }
-            second.curves.reverse();
-            second.curves.iter_mut().for_each(contour_reuse::reverse);
-            if second.kind == Kind::Beam {
-                second.column_angle = -second.column_angle;
-                second.placement.rigid_yz_mm[0] = -second.placement.rigid_yz_mm[0];
-            }
-        }
-        let same_load = match (&a.load, &second.load) {
-            (Some(a), Some(b)) => {
-                a.case_id == b.case_id
-                    && a.magnitude == b.magnitude
-                    && a.mesh_constraint == b.mesh_constraint
-                    && a.additive == b.additive
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        let placement_matches = if a.is_free_beam() && second.is_free_beam() {
-            let mut first = a.placement.clone();
-            first.slab = second.placement.slab;
-            first.beam_z_mm.clone_from(&second.placement.beam_z_mm);
-            first == second.placement
-        } else {
-            a.placement == second.placement
-        };
-        if a.parent != second.parent
-            || !placement_matches
-            || a.mesh_size_mm != second.mesh_size_mm
-            || a.restraint_mask != second.restraint_mask
-            || a.calculate_effective_length != second.calculate_effective_length
-            || a.refinement != second.refinement
-            || a.column_angle != second.column_angle
-            || !same_load
-            || self.stiffnesses.assignments.get(&a.id) != self.stiffnesses.assignments.get(&b.id)
-            || self.stiffnesses.material_id(a.id) != self.stiffnesses.material_id(b.id)
-            || self.stiffnesses.design_id(a.id) != self.stiffnesses.design_id(b.id)
-        {
-            return Err(
-                "Свойства выбранных объектов различаются. Согласуйте их перед объединением".into(),
-            );
-        }
-        let merged = joined_path(a, &second, prepend)?;
-        model::validate_candidate(&self.contours, &merged)?;
-        let (keep, remove) = (merged.id, b.id);
-        self.push_contour_property_undo();
-        *self.contours.iter_mut().find(|c| c.id == keep).unwrap() = merged;
-        self.contours.retain(|c| c.id != remove);
-        self.clear_mesh();
-        self.slab_cache = None;
-        self.spatial.cache_reset();
-        self.rebuild_index();
-        self.select_only(Some(keep));
-        self.status = format!("Объекты {keep} и {remove} объединены. Ctrl+Z — отменить");
-        Ok(())
+        self.cad_join_selected()
     }
 }
 

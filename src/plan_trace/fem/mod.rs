@@ -7,6 +7,7 @@ mod line_quadrature;
 mod rigid;
 // Native plate analysis. Geometry input is mm, kernel units are m and kN.
 pub(super) mod beam;
+mod beam_line_loads;
 mod dkq;
 pub mod element;
 mod foundation;
@@ -885,6 +886,8 @@ pub(super) fn solve_with_buckling(
     if !g.is_finite() || g <= 0. || !step.is_finite() || step < 100. {
         return Err("Проверьте g и размер КЭ".into());
     }
+    let sources = mesh.calculation_sources(all)?;
+    let all = sources.as_ref();
     let cells = prepare_cells(mesh, all, materials, step, g)?;
     shell::solve(
         mesh,
@@ -1540,6 +1543,7 @@ mod tests {
                     backend: Default::default(),
                     merge: quads,
                     optimise: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1631,6 +1635,7 @@ mod tests {
                     backend: Default::default(),
                     merge: true,
                     optimise: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1918,6 +1923,12 @@ pub(super) fn source_area_projection_cases(
     mixed::source_area_projection_cases(mesh, &cells, all, cases, g, step, consume)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiraLineProjection {
+    Consistent,
+    NearestNode,
+}
+
 /// Physical geometry and separated nodal/area/beam loads, before analysis.
 pub(super) fn lira_model(
     mesh: &Mesh,
@@ -1928,9 +1939,33 @@ pub(super) fn lira_model(
     step: f64,
     settings: &shell::Settings,
 ) -> Result<(shell::Scene, Vec<super::lira_export::CaseLoads>), String> {
+    lira_model_with_line_projection(
+        mesh,
+        all,
+        materials,
+        cases,
+        g,
+        step,
+        settings,
+        LiraLineProjection::Consistent,
+    )
+}
+
+pub(super) fn lira_model_with_line_projection(
+    mesh: &Mesh,
+    all: &[Contour],
+    materials: &BTreeMap<u64, Material>,
+    cases: &[super::loads::LoadCase],
+    g: f64,
+    step: f64,
+    settings: &shell::Settings,
+    line_projection: LiraLineProjection,
+) -> Result<(shell::Scene, Vec<super::lira_export::CaseLoads>), String> {
     if !g.is_finite() || g <= 0. || !step.is_finite() || step < 100. {
         return Err("Проверьте g и размер КЭ".into());
     }
+    let sources = mesh.calculation_sources(all)?;
+    let all = sources.as_ref();
     let cells = prepare_cells(mesh, all, materials, step, g)?;
     let scene = shell::scene(
         mesh,
@@ -1939,7 +1974,17 @@ pub(super) fn lira_model(
         step,
         all,
     )?;
-    let loads = lira_loads_for_scene(mesh, all, materials, cases, g, step, &scene, &cells)?;
+    let loads = project_lira_loads(
+        mesh,
+        all,
+        materials,
+        cases,
+        g,
+        step,
+        &scene,
+        &cells,
+        line_projection,
+    )?;
     Ok((scene, loads))
 }
 
@@ -1952,6 +1997,30 @@ pub(super) fn lira_loads_for_scene(
     step: f64,
     scene: &shell::Scene,
     cells: &[Cell],
+) -> Result<Vec<super::lira_export::CaseLoads>, String> {
+    project_lira_loads(
+        mesh,
+        all,
+        materials,
+        cases,
+        g,
+        step,
+        scene,
+        cells,
+        LiraLineProjection::Consistent,
+    )
+}
+
+fn project_lira_loads(
+    mesh: &Mesh,
+    all: &[Contour],
+    materials: &BTreeMap<u64, Material>,
+    cases: &[super::loads::LoadCase],
+    g: f64,
+    step: f64,
+    scene: &shell::Scene,
+    cells: &[Cell],
+    line_projection: LiraLineProjection,
 ) -> Result<Vec<super::lira_export::CaseLoads>, String> {
     use super::loads::{Direction, LoadType};
     // Couples are true nodal loads, kept separate from scalar force projection.
@@ -1966,8 +2035,17 @@ pub(super) fn lira_loads_for_scene(
             .filter(|c| !c.load.as_ref().is_some_and(|l| l.moment))
             .cloned()
             .collect::<Vec<_>>();
-        let mut output =
-            lira_loads_for_scene(mesh, &forces, materials, cases, g, step, scene, cells)?;
+        let mut output = project_lira_loads(
+            mesh,
+            &forces,
+            materials,
+            cases,
+            g,
+            step,
+            scene,
+            cells,
+            line_projection,
+        )?;
         let nodes = rstar::RTree::bulk_load(
             scene
                 .xyz
@@ -2067,7 +2145,7 @@ pub(super) fn lira_loads_for_scene(
                 scalar_sources[axis].push(source);
             }
         }
-        let mut output = lira_loads_for_scene(
+        let mut output = project_lira_loads(
             mesh,
             &scalar_sources[2],
             materials,
@@ -2076,6 +2154,7 @@ pub(super) fn lira_loads_for_scene(
             step,
             scene,
             cells,
+            line_projection,
         )?;
         let mut horizontal_cases = cases.to_vec();
         for case in &mut horizontal_cases {
@@ -2084,7 +2163,7 @@ pub(super) fn lira_loads_for_scene(
             }
         }
         for axis in 0..2 {
-            let projected = lira_loads_for_scene(
+            let projected = project_lira_loads(
                 mesh,
                 &scalar_sources[axis],
                 materials,
@@ -2093,6 +2172,7 @@ pub(super) fn lira_loads_for_scene(
                 step,
                 scene,
                 cells,
+                line_projection,
             )?;
             for (target, component) in output.iter_mut().zip(projected) {
                 target.components.push(super::lira_export::ComponentLoads {
@@ -2114,9 +2194,27 @@ pub(super) fn lira_loads_for_scene(
         .cloned()
         .collect::<Vec<_>>();
     let mut loads = if mesh.building.is_some() {
-        building_lira_loads(mesh, &projected_sources, materials, cases, g, step, scene)?
+        building_lira_loads(
+            mesh,
+            &projected_sources,
+            materials,
+            cases,
+            g,
+            step,
+            scene,
+            line_projection,
+        )?
     } else {
-        mixed::export_loads(mesh, cells, &projected_sources, cases, g, step, scene)?
+        mixed::export_loads(
+            mesh,
+            cells,
+            &projected_sources,
+            cases,
+            g,
+            step,
+            scene,
+            line_projection,
+        )?
     };
     for (case, load) in cases.iter().zip(&mut loads) {
         load.nodal.resize(scene.xyz.len(), 0.);
@@ -2169,6 +2267,7 @@ fn building_lira_loads(
     g: f64,
     step: f64,
     scene: &shell::Scene,
+    line_projection: LiraLineProjection,
 ) -> Result<Vec<super::lira_export::CaseLoads>, String> {
     let data = mesh.building.as_ref().ok_or("Нет этажной топологии")?;
     let slab_count = scene
@@ -2252,8 +2351,16 @@ fn building_lira_loads(
                 .map(|&i| scene.beams[i].clone())
                 .collect(),
         };
-        let local_loads =
-            mixed::export_loads(&local, &geometry, &sources, cases, g, step, &local_scene)?;
+        let local_loads = mixed::export_loads(
+            &local,
+            &geometry,
+            &sources,
+            cases,
+            g,
+            step,
+            &local_scene,
+            line_projection,
+        )?;
         // Both global and local physical order is Q4 first, then standalone T3.
         let surface_indices = scene
             .surfaces

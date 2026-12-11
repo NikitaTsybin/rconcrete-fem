@@ -439,6 +439,17 @@ impl Scale {
         auto: [f64; 2],
         style: super::app::drawing_flags::TextStyle,
     ) {
+        self.legend_with_category_labels(painter, rect, auto, style, false);
+    }
+
+    pub(super) fn legend_with_category_labels(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        auto: [f64; 2],
+        style: super::app::drawing_flags::TextStyle,
+        center_labels: bool,
+    ) {
         let edges = if let Some(values) = &self.discrete {
             let Some(first) = values.first() else {
                 return;
@@ -489,6 +500,21 @@ impl Scale {
                 painter.rect_filled(area, 0., Color32::from_gray(45));
             }
         }
+        let y = bounds.top() + style.size * 0.5 + 4.;
+        if let Some(values) = self.discrete.as_ref().filter(|_| center_labels) {
+            for (i, &value) in values.iter().enumerate() {
+                if width >= 35. || i == 0 || i == n - 1 {
+                    painter.text(
+                        egui::pos2(bounds.left() + 4. + (i as f32 + 0.5) * width, y),
+                        egui::Align2::CENTER_CENTER,
+                        style.number(value),
+                        egui::FontId::proportional(style.size),
+                        style.ink(),
+                    );
+                }
+            }
+            return;
+        }
         for i in 0..=n {
             if self.discrete.is_some() && i == 0 {
                 continue;
@@ -503,7 +529,7 @@ impl Scale {
                     egui::Align2::CENTER_CENTER
                 };
                 painter.text(
-                    egui::pos2(x, bounds.top() + style.size * 0.5 + 4.),
+                    egui::pos2(x, y),
                     align,
                     if self.reinforcement && i > 0 {
                         self.committed_labels

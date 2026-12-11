@@ -1,12 +1,13 @@
 //! Summation contours and their result fields at the owning storey elevation.
 use super::*;
 impl App {
-    pub(super) fn spatial_summation(
+    pub(super) fn spatial_summation<'a>(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
-        projected: &[(Pos2, f64)],
+        projected: &impl Fn() -> &'a [(Pos2, f64)],
+        raw_depth: &[(Pos2, f64)],
         scene: &crate::plan_trace::fem::shell::Scene,
     ) -> Option<(usize, [f64; 2])> {
         let field = self.punching_view.filter(|_| self.show_results);
@@ -17,7 +18,7 @@ impl App {
             4 => Some(3),
             _ => None,
         });
-        let mut builder = spatial_depth::Builder::new(rect, projected);
+        let mut builder = spatial_depth::Builder::new(rect, raw_depth);
         let mut labels = Vec::<((Pos2, f64), String, bool)>::new();
         let mut hover = None::<(f64, String)>;
         let pointer = painter
@@ -108,7 +109,7 @@ impl App {
                         p.distance(ends[0].0 + d * t) <= 8.
                     }) && occlusion
                         .get_or_insert_with(|| {
-                            spatial_results::Occlusion::new_visible(rect, scene, projected, self)
+                            spatial_results::Occlusion::new_visible(rect, scene, projected(), self)
                         })
                         .visible(mid.0, mid.1)
                     {
@@ -167,7 +168,7 @@ impl App {
                 if pointer.is_some_and(|p| p.distance(at.0) <= 16.)
                     && occlusion
                         .get_or_insert_with(|| {
-                            spatial_results::Occlusion::new_visible(rect, scene, projected, self)
+                            spatial_results::Occlusion::new_visible(rect, scene, projected(), self)
                         })
                         .visible(at.0, at.1)
                 {
@@ -198,7 +199,7 @@ impl App {
             if rect.contains(at.0)
                 && occlusion
                     .get_or_insert_with(|| {
-                        spatial_results::Occlusion::new_visible(rect, scene, projected, self)
+                        spatial_results::Occlusion::new_visible(rect, scene, projected(), self)
                     })
                     .visible(at.0, at.1)
             {
@@ -339,6 +340,7 @@ mod tests {
                         &painter,
                         Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.)),
                         &project,
+                        &|| &[],
                         &[(Pos2::ZERO, 2900.), (Pos2::new(400., 300.), 3100.)],
                         &scene,
                     );

@@ -28,6 +28,52 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<[Point]>,
 {
+    quadrature_spans(a, b, polygons, |samples| {
+        for (point, weight) in samples {
+            emit(point, weight)?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn quadrature_spans<I, P>(
+    a: Point,
+    b: Point,
+    polygons: I,
+    mut emit: impl FnMut([(Point, f64); 5]) -> Result<(), String>,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<[Point]>,
+{
+    // Five-point Gauss integrates edge shape functions (including cubic
+    // Kirchhoff virtual work), with extra accuracy inside non-affine quads.
+    const GAUSS: [(f64, f64); 5] = [
+        (-0.906179845938664, 0.2369268850561891),
+        (-0.5384693101056831, 0.4786286704993665),
+        (0., 0.5688888888888889),
+        (0.5384693101056831, 0.4786286704993665),
+        (0.906179845938664, 0.2369268850561891),
+    ];
+    let d = sub(b, a);
+    for_spans(a, b, polygons, |half, mid, length| {
+        emit(GAUSS.map(|(x, w)| {
+            let t = mid + half * x;
+            ([a[0] + t * d[0], a[1] + t * d[1]], length * half * w)
+        }))
+    })
+}
+
+fn for_spans<I, P>(
+    a: Point,
+    b: Point,
+    polygons: I,
+    mut emit: impl FnMut(f64, f64, f64) -> Result<(), String>,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<[Point]>,
+{
     let d = sub(b, a);
     let length = d[0].hypot(d[1]);
     if !length.is_finite() {
@@ -74,25 +120,13 @@ where
     }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-    // Five-point Gauss integrates edge shape functions (including cubic
-    // Kirchhoff virtual work), with extra accuracy inside non-affine quads.
-    const GAUSS: [(f64, f64); 5] = [
-        (-0.906179845938664, 0.2369268850561891),
-        (-0.5384693101056831, 0.4786286704993665),
-        (0., 0.5688888888888889),
-        (0.5384693101056831, 0.4786286704993665),
-        (0.906179845938664, 0.2369268850561891),
-    ];
     for (i, span) in cuts.windows(2).enumerate() {
         if i % 4096 == 0 {
             super::progress::check_cancel()?;
         }
         let half = (span[1] - span[0]) / 2.;
         let mid = (span[0] + span[1]) / 2.;
-        for (x, w) in GAUSS {
-            let t = mid + half * x;
-            emit([a[0] + t * d[0], a[1] + t * d[1]], length * half * w)?;
-        }
+        emit(half, mid, length)?;
     }
     Ok(())
 }

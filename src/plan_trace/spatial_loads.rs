@@ -22,6 +22,28 @@ impl App {
         path
     }
 
+    pub(super) fn displayed_load_label_positions(&self, load: &Contour) -> Vec<Point> {
+        if load.kind == Kind::LoadLine {
+            let view = self.line_load_display(load);
+            if view.clipped {
+                let middle = |[a, b]: [[f64; 3]; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                if load.curves.is_empty() {
+                    return view.edges.iter().copied().map(middle).collect();
+                }
+                let length = |[a, b]: [[f64; 3]; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+                return view
+                    .edges
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| length(a).total_cmp(&length(b)))
+                    .map(middle)
+                    .into_iter()
+                    .collect();
+            }
+        }
+        load.load_label_positions()
+    }
+
     pub(super) fn spatial_load_sources(&self) -> std::sync::Arc<Vec<Contour>> {
         if !self.show_loads && self.tree_load_selection.is_empty() {
             return std::sync::Arc::new(vec![]);
@@ -105,23 +127,6 @@ impl App {
         *self.spatial.load_sources.borrow_mut() = Some((key, out.clone()));
         out
     }
-}
-pub(super) fn boundary(triangles: &[[Point; 3]]) -> Vec<[Point; 2]> {
-    let mut edges = BTreeMap::<[[u64; 2]; 2], (usize, [Point; 2])>::new();
-    for t in triangles {
-        for i in 0..3 {
-            let edge = [t[i], t[(i + 1) % 3]];
-            let mut key = edge.map(|p| p.map(|v| if v == 0. { 0 } else { v.to_bits() }));
-            key.sort();
-            let entry = edges.entry(key).or_insert((0, edge));
-            entry.0 += 1;
-        }
-    }
-    edges
-        .into_values()
-        .filter(|e| e.0 == 1)
-        .map(|e| e.1)
-        .collect()
 }
 pub(super) fn offset(app: &App, c: &Contour) -> [f64; 3] {
     let direction = c
@@ -296,6 +301,7 @@ pub(super) fn geometry(
 ) {
     let vertex = |p, ink| spatial_world::vertex(p, ink, center, extent);
     for c in app.spatial_load_sources().iter() {
+        let line = (c.kind == Kind::LoadLine).then(|| app.line_load_display(c));
         let z = app.source_heights(&c)[0];
         let delta = offset(app, c);
         let raised = |p: [f64; 3]| std::array::from_fn(|i| p[i] + delta[i]);
@@ -304,7 +310,7 @@ pub(super) fn geometry(
         let ink = if c.kind == Kind::LoadPoint && app.is_selected(c.id) {
             Color32::YELLOW
         } else {
-            app.object_ink(c.id, c.kind)
+            app.source_ink(c)
         };
         let cap = ink.gamma_multiply(app.drawing_visibility.load_opacity);
         let side = cap;
@@ -315,9 +321,9 @@ pub(super) fn geometry(
         };
         match c.kind {
             Kind::LoadArea => {
-                let triangles = app.cached_load_fill(&c);
+                let fill = app.cached_load_fill(c);
                 // Render only clipped boundary walls, never interior tessellation edges.
-                for &[a, b] in app.cached_load_boundary(c.id, &triangles).iter() {
+                for &[a, b] in &fill.boundary {
                     quad(
                         [
                             [a[0], a[1], z],
@@ -328,12 +334,12 @@ pub(super) fn geometry(
                         side,
                     );
                 }
-                for t in triangles.iter() {
+                for t in &fill.triangles {
                     out.extend(t.map(|p| vertex(raised([p[0], p[1], z]), cap)));
                 }
             }
             Kind::LoadLine => {
-                for e in app.spatial_line_load_path(c).windows(2) {
+                for e in &line.as_ref().unwrap().edges {
                     let offset = line_offset(app, c, e[0], e[1]);
                     let end = |p: [f64; 3]| std::array::from_fn(|i| p[i] + offset[i]);
                     quad([e[0], e[1], end(e[1]), end(e[0])], side);
@@ -341,8 +347,8 @@ pub(super) fn geometry(
             }
             _ => {}
         }
-        if c.kind == Kind::LoadLine {
-            for edge in app.spatial_line_load_path(c).windows(2) {
+        if let Some(line) = line {
+            for edge in &line.edges {
                 let [dx, dy, dz] = line_offset(app, c, edge[0], edge[1]);
                 for t in [0., 0.5, 1.] {
                     let anchor: [f64; 3] =

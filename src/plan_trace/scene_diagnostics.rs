@@ -1,5 +1,6 @@
 //! Read-only source overlaps. Work on a snapshot off the UI thread.
 use super::*;
+use crate::plan_trace::loads;
 use mini_fem::geo::{Area, BooleanOps, LineString, MultiPolygon, Polygon};
 use rstar::{RTree, RTreeObject, AABB};
 use std::collections::BTreeSet;
@@ -19,6 +20,7 @@ struct Item {
     z: [f64; 2],
     bbox: AABB<[f64; 3]>,
     area: Option<MultiPolygon<f64>>,
+    load_group: Option<(u64, loads::Direction)>,
 }
 #[derive(Clone)]
 struct Index {
@@ -80,11 +82,20 @@ pub(super) fn find(
 ) -> Result<Vec<Issue>, String> {
     let mut out = vec![];
     let mut items = vec![];
+    let mut holes = BTreeMap::<u64, Vec<&Contour>>::new();
+    for hole in all
+        .iter()
+        .filter(|h| h.active_hole() || h.kind == Kind::LoadHole)
+    {
+        if let Some(parent) = hole.parent {
+            holes.entry(parent).or_default().push(hole);
+        }
+    }
     for c in all.iter().filter(|c| {
         matches!(
             c.kind,
             Kind::Slab | Kind::Support | Kind::Beam | Kind::Column
-        )
+        ) || (c.kind == Kind::LoadArea && c.load.as_ref().is_some_and(|l| !l.additive))
     }) {
         let p = c.mesh_boundary(step)?;
         let h = &heights[&c.id];
@@ -92,12 +103,15 @@ pub(super) fn find(
             continue;
         }
         let z = [h[0], *h.last().unwrap()];
-        if c.kind == Kind::Slab {
+        if matches!(c.kind, Kind::Slab | Kind::LoadArea) {
             let mut area = MultiPolygon(vec![polygon(&p)]);
-            for hole in all
-                .iter()
-                .filter(|h| h.active_hole() && h.parent == Some(c.id))
-            {
+            for hole in holes.get(&c.id).into_iter().flatten().filter(|h| {
+                if c.kind == Kind::Slab {
+                    h.active_hole()
+                } else {
+                    h.kind == Kind::LoadHole
+                }
+            }) {
                 area = area.difference(&polygon(&hole.mesh_boundary(step)?));
             }
             items.push(Item {
@@ -107,6 +121,7 @@ pub(super) fn find(
                 z,
                 bbox: bbox(&p, z),
                 area: Some(area),
+                load_group: c.load.as_ref().map(|l| (l.case_id, l.direction)),
             });
         } else if c.kind == Kind::Column {
             items.push(Item {
@@ -116,6 +131,7 @@ pub(super) fn find(
                 z,
                 bbox: bbox(&p[..1], z),
                 area: None,
+                load_group: None,
             });
         } else {
             let mut path = p;
@@ -131,6 +147,7 @@ pub(super) fn find(
                     z,
                     bbox: bbox(&p, z),
                     area: None,
+                    load_group: None,
                 });
             }
         }
@@ -152,6 +169,9 @@ pub(super) fn find(
             if a.kind != b.kind {
                 continue;
             }
+            if a.kind == Kind::LoadArea && a.load_group != b.load_group {
+                continue;
+            }
             let ids = vec![a.id.min(b.id), a.id.max(b.id)];
             let key = (App::kind_index(a.kind), ids[0], ids[1]);
             if seen.contains(&key) {
@@ -159,15 +179,25 @@ pub(super) fn find(
             }
             let lo = a.z[0].max(b.z[0]);
             let hi = a.z[1].min(b.z[1]);
-            let found = if a.kind == Kind::Slab && a.id != b.id && (a.z[0] - b.z[0]).abs() < 1e-5 {
+            let found = if matches!(a.kind, Kind::Slab | Kind::LoadArea)
+                && a.id != b.id
+                && (a.z[0] - b.z[0]).abs() < 1e-5
+            {
                 let area = a
                     .area
                     .as_ref()
                     .unwrap()
                     .intersection(b.area.as_ref().unwrap());
                 let value = area.unsigned_area();
-                (value>1e-3).then(|| {let p=area.0.iter().flat_map(|p|p.exterior().0.iter().map(|p|[p.x,p.y,a.z[0]])).collect();
-      (p,format!("Наложение плит {} и {}: {:.6} м², Z={:.3} мм. Вложенные участки/капители могут быть намеренными",a.id,b.id,value/1e6,a.z[0]))})
+                (value > 1e-3).then(|| {
+                    let points = area.0.iter().flat_map(|p| p.exterior().0.iter().map(|p| [p.x, p.y, a.z[0]])).collect();
+                    let message = if let Some((case, direction)) = a.load_group.filter(|_| a.kind == Kind::LoadArea) {
+                        format!("Пересечение площадных нагрузок {} и {} без «Наложения»: {:.6} м², загружение {}, направление {}, Z={:.3} мм", a.id, b.id, value / 1e6, case, direction.label(false), a.z[0])
+                    } else {
+                        format!("Наложение плит {} и {}: {:.6} м², Z={:.3} мм. Вложенные участки/капители могут быть намеренными", a.id, b.id, value / 1e6, a.z[0])
+                    };
+                    (points, message)
+                })
             } else if a.kind == Kind::Column
                 && a.id != b.id
                 && (a.p[0][0] - b.p[0][0]).hypot(a.p[0][1] - b.p[0][1]) < 1e-5
@@ -210,6 +240,99 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn area_load(id: u64, x: f64) -> Contour {
+        let mut load = c(
+            id,
+            "LoadArea",
+            None,
+            vec![[x, 0.], [x + 2000., 0.], [x + 2000., 2000.], [x, 2000.]],
+        );
+        load.load = Some(loads::LoadData {
+            direction: loads::Direction::Z,
+            moment: false,
+            additive: false,
+            name: String::new(),
+            mesh_constraint: false,
+            case_id: 7,
+            magnitude: loads::Magnitude {
+                value: 1.,
+                units: loads::ForceUnits::KiloNewton,
+            },
+            closed: true,
+        });
+        load
+    }
+    #[test]
+    fn area_load_overlap_reports_area_context_and_selectable_pair_without_mutation() {
+        let all = vec![area_load(10, 0.), area_load(20, 1000.)];
+        let original = all.clone();
+        let heights = BTreeMap::from([(10, vec![3000.]), (20, vec![3000.])]);
+        let issues = find(&all, &heights, 500.).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].ids, vec![10, 20]);
+        assert!(issues[0].message.contains("2.000000 м²"));
+        assert!(issues[0]
+            .message
+            .contains("загружение 7, направление Z, Z=3000.000"));
+        assert!(!issues[0].points.is_empty());
+        assert!(issues[0].points.iter().all(|p| p[2] == 3000.));
+        assert_eq!(all, original);
+    }
+    #[test]
+    fn area_load_overlap_skips_additive_loads_on_either_side_and_other_groups() {
+        let all = vec![area_load(10, 0.), area_load(20, 1000.)];
+        let heights = BTreeMap::from([(10, vec![0.]), (20, vec![0.])]);
+        for i in 0..2 {
+            let mut input = all.clone();
+            input[i].load.as_mut().unwrap().additive = true;
+            assert!(find(&input, &heights, 500.).unwrap().is_empty());
+        }
+        let mut input = all.clone();
+        input[1].load.as_mut().unwrap().case_id = 8;
+        assert!(find(&input, &heights, 500.).unwrap().is_empty());
+        input = all.clone();
+        input[1].load.as_mut().unwrap().direction = loads::Direction::X;
+        assert!(find(&input, &heights, 500.).unwrap().is_empty());
+        let mut heights = heights;
+        heights.insert(20, vec![3000.]);
+        assert!(find(&all, &heights, 500.).unwrap().is_empty());
+    }
+    #[test]
+    fn area_load_overlap_subtracts_only_own_holes() {
+        let mut all = vec![
+            area_load(10, 0.),
+            area_load(20, 1000.),
+            c(
+                30,
+                "LoadHole",
+                Some(10),
+                vec![[1000., 0.], [2000., 0.], [2000., 2000.], [1000., 2000.]],
+            ),
+        ];
+        let heights = BTreeMap::from([(10, vec![0.]), (20, vec![0.]), (30, vec![0.])]);
+        assert!(find(&all, &heights, 500.).unwrap().is_empty());
+        all[2].parent = Some(99);
+        assert_eq!(find(&all, &heights, 500.).unwrap().len(), 1);
+        all[2].parent = Some(20);
+        assert!(find(&all, &heights, 500.).unwrap().is_empty());
+    }
+    #[test]
+    fn area_load_overlap_excludes_shared_edges_and_corners_but_finds_containment() {
+        let mut all = vec![area_load(10, 0.), area_load(20, 2000.)];
+        let heights = BTreeMap::from([(10, vec![0.]), (20, vec![0.])]);
+        assert!(find(&all, &heights, 500.).unwrap().is_empty());
+        all[1].points = vec![
+            [2000., 2000.],
+            [3000., 2000.],
+            [3000., 3000.],
+            [2000., 3000.],
+        ];
+        assert!(find(&all, &heights, 500.).unwrap().is_empty());
+        all[1].points = vec![[500., 500.], [1500., 500.], [1500., 1500.], [500., 1500.]];
+        let issues = find(&all, &heights, 500.).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].message.contains("1.000000 м²"));
+    }
     fn c(id: u64, kind: &str, parent: Option<u64>, points: Vec<Point>) -> Contour {
         serde_json::from_value(serde_json::json!({"id":id,"kind":kind,"parent":parent,"points":points,"support_open":kind=="Beam"||kind=="Support","load":null,"refinement":null,"curves":[]})).unwrap()
     }

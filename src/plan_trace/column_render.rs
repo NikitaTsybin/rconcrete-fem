@@ -456,7 +456,7 @@ impl App {
         lengths: &BTreeMap<u64, Vec<(f64, f64, Color32, Option<[Point; 2]>)>>,
         out: &mut Vec<spatial_depth::Vertex>,
     ) {
-        if !self.drawing_visibility.support_extents {
+        if !self.drawing_visibility.columns || !self.drawing_visibility.support_extents {
             return;
         }
         for c in self
@@ -580,7 +580,10 @@ impl App {
                 b.line(axis, 3., self.object_ink(c.id, Kind::Column));
             }
         }
-        if self.drawing_visibility.support_extents && !self.drawing_visibility.structure_edges {
+        if self.drawing_visibility.columns
+            && self.drawing_visibility.support_extents
+            && !self.drawing_visibility.structure_edges
+        {
             for c in self
                 .contours
                 .iter()

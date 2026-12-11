@@ -521,6 +521,7 @@ pub struct Model {
     pub section_assignments: Vec<u16>,
     pub section_notes: Vec<String>,
     pub bar_angles_deg: BTreeMap<u32, f64>,
+    pub bar_end_releases: BTreeMap<u32, [u8; 2]>,
     pub foundations: BTreeMap<u32, FoundationAssignment>,
     pub inactive_elements: usize,
     pub inferred_types: usize,
@@ -551,6 +552,8 @@ pub fn read_model(bytes: &[u8]) -> Result<Model> {
     }
     let mut types = BTreeMap::new();
     let mut bar_angles_deg = BTreeMap::new();
+    let mut bar_end_releases = BTreeMap::new();
+    let mut unsupported_hinges = 0;
     let mut definitions = BTreeMap::<u16, BTreeSet<u16>>::new();
     let mut headers = BTreeMap::<u32, Vec<(usize, u16, usize)>>::new();
     for o in end.saturating_add(10)..bytes.len().saturating_sub(6) {
@@ -559,7 +562,7 @@ pub fn read_model(bytes: &[u8]) -> Result<Model> {
             10 => 2,
             42 => 3,
             41 | 44 => 4,
-            56 => 1,
+            56 | 57 => 1,
             _ => continue,
         };
         if r.u16(o + 2)? as usize != n {
@@ -607,6 +610,52 @@ pub fn read_model(bytes: &[u8]) -> Result<Model> {
                 });
             if !verified && !terminal {
                 continue;
+            }
+            if kind == 10 {
+                let read_release = || -> Result<Option<([u8; 2], bool)>> {
+                    let mut tail = o + 15;
+                    for _ in 0..r.u16(o + 13)? {
+                        let (_, next) = physical_loads::element_record(bytes, tail)?;
+                        tail = next;
+                    }
+                    let mask_offset = tail + 16;
+                    if r.span(mask_offset - 4, 4)? != [1, 0, 254, 255] {
+                        return Ok(None);
+                    }
+                    let masks = [r.u16(mask_offset)?, r.u16(mask_offset + 2)?];
+                    if masks == [0; 2] || masks.iter().any(|&m| m > 127) {
+                        return Ok(None);
+                    }
+                    let mut stiffness_at = mask_offset + 4;
+                    let mut ideal = [0; 2];
+                    let mut unsupported = false;
+                    for end in 0..2 {
+                        if masks[end] == 0 {
+                            continue;
+                        }
+                        let stiffnesses = r.span(stiffness_at, 24)?;
+                        stiffness_at += 24;
+                        unsupported |= masks[end] & 64 != 0;
+                        for axis in 0..6 {
+                            let bit = 1 << axis;
+                            if masks[end] & bit != 0 {
+                                let at = axis * 4;
+                                if stiffnesses[at..at + 4] == [0; 4] {
+                                    ideal[end] |= bit as u8;
+                                } else {
+                                    unsupported = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some((ideal, unsupported)))
+                };
+                if let Ok(Some((ideal, unsupported))) = read_release() {
+                    if ideal != [0; 2] {
+                        bar_end_releases.insert(key + 1, ideal);
+                    }
+                    unsupported_hinges += usize::from(unsupported);
+                }
             }
 
             // Observed type-10 orientation tail: f32 degrees, u16 tag2/tag5,
@@ -664,7 +713,7 @@ pub fn read_model(bytes: &[u8]) -> Result<Model> {
             10 => 2,
             42 => 3,
             41 | 44 => 4,
-            56 => 1,
+            56 | 57 => 1,
             _ => unreachable!(),
         };
         let mut ids = Vec::new();
@@ -687,12 +736,17 @@ pub fn read_model(bytes: &[u8]) -> Result<Model> {
             nodes: ids,
         });
     }
-    let (sections, section_assignments, section_notes) = sections::read(
+    let (sections, section_assignments, mut section_notes) = sections::read(
         bytes,
         end,
         &active,
         &elements.iter().map(|e| (e.id, e.kind)).collect(),
     );
+    if unsupported_hinges > 0 {
+        section_notes.push(format!(
+            "ЛИРА: пропущены упругие шарниры или шарниры W в {unsupported_hinges} стержнях"
+        ));
+    }
     let properties = sections
         .iter()
         .filter(|(_, p)| p.kind == 36)
@@ -823,6 +877,7 @@ pub fn read_model(bytes: &[u8]) -> Result<Model> {
         section_assignments,
         section_notes,
         bar_angles_deg,
+        bar_end_releases,
         inactive_elements: active.iter().filter(|live| !**live).count(),
         inferred_types,
         skipped_unknown,
@@ -908,6 +963,26 @@ mod model_tests {
         assert_eq!(model.elements.len(), 1);
         assert_eq!(model.elements[0].kind, 42);
         assert_eq!(model.elements[0].nodes, vec![1, 2, 3]);
+        assert_eq!(model.inferred_types, 0);
+    }
+    #[test]
+    fn one_node_type57_does_not_inherit_the_shell_type_or_stale_connectivity() {
+        let mut bytes = fixture();
+        let ns = 1 + bytes[0] as usize + 52;
+        let second_raw = ns + 4 * 28 + 38;
+        bytes[second_raw + 34..][..4].copy_from_slice(&1u32.to_le_bytes());
+        let header = bytes
+            .windows(6)
+            .rposition(|w| w == [42, 0, 3, 0, 0, 0])
+            .unwrap();
+        bytes[header - 4..header].copy_from_slice(&1u32.to_le_bytes());
+        bytes[header..header + 2].copy_from_slice(&57u16.to_le_bytes());
+        bytes[header + 2..header + 4].copy_from_slice(&1u16.to_le_bytes());
+        let model = read_model(&bytes).unwrap();
+        assert_eq!(model.elements.len(), 2);
+        assert_eq!(model.elements[0].kind, 42);
+        assert_eq!((model.elements[1].id, model.elements[1].kind), (2, 57));
+        assert_eq!(model.elements[1].nodes, [2]);
         assert_eq!(model.inferred_types, 0);
     }
     #[test]

@@ -1,7 +1,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
-pub(super) const DEFAULT: [u8; 23] = [
-    20, 19, 18, 13, 10, 9, 8, 7, 6, 5, 22, 21, 17, 16, 4, 3, 2, 11, 12, 1, 14, 15, 0,
+pub(super) const DEFAULT: [u8; 24] = [
+    20, 19, 18, 13, 10, 9, 8, 7, 6, 5, 22, 23, 21, 17, 16, 4, 3, 2, 11, 12, 1, 14, 15, 0,
 ];
 pub(super) fn default_order() -> Vec<u8> {
     DEFAULT.to_vec()
@@ -13,6 +13,7 @@ pub(super) fn category(kind: Kind) -> u8 {
         Kind::Support => 4,
         Kind::Auxiliary => 5,
         Kind::Axis => 22,
+        Kind::Space => 23,
         Kind::Punching => 18,
         Kind::Foundation => 20,
         Kind::MeshRegion => 6,
@@ -50,6 +51,7 @@ fn label(kind: u8) -> &'static str {
         20 => "Основания",
         21 => "Опоры",
         22 => "Оси",
+        23 => "Пространства",
         _ => "Ограничения триангуляции",
     }
 }

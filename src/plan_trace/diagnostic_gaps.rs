@@ -1,13 +1,18 @@
 //! Short positive distances between physical contour edges, in millimetres.
 use super::*;
 use glam::DVec3;
+const CONTACT_MM: f64 = 1e-5;
+type Gap = (f64, [[f64; 3]; 2]);
+
 struct Edge {
     id: u64,
     p: [DVec3; 2],
     bbox: AABB<[f64; 3]>,
+    slab_boundary: bool,
+    horizontal_beam: bool,
 }
 // Closest points on two finite segments, including zero-length column/point edges.
-fn closest(a: [DVec3; 2], b: [DVec3; 2]) -> (f64, [[f64; 3]; 2]) {
+fn closest(a: [DVec3; 2], b: [DVec3; 2]) -> Gap {
     let u = a[1] - a[0];
     let v = b[1] - b[0];
     let w = a[0] - b[0];
@@ -61,6 +66,40 @@ fn closest(a: [DVec3; 2], b: [DVec3; 2]) -> (f64, [[f64; 3]; 2]) {
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .unwrap()
 }
+
+// A beam can form a narrow strip even when one end joins the slab perimeter.
+fn beam_boundary_gap(beam: &Edge, slab: &Edge, threshold: f64) -> Option<Gap> {
+    let [start, end] = slab.p;
+    let [a, b] = beam.p;
+    if (a.z - start.z).abs() > CONTACT_MM || (b.z - start.z).abs() > CONTACT_MM {
+        return None;
+    }
+    let tangent = (end - start).try_normalize()?;
+    let axis = (b - a).try_normalize()?;
+    if tangent.cross(axis).length() > 1_f64.to_radians().sin() {
+        return None;
+    }
+    let u = (a - start).dot(tangent);
+    let v = (b - start).dot(tangent);
+    let lo = u.min(v).max(0.);
+    let hi = u.max(v).min(start.distance(end));
+    if hi <= lo {
+        return None;
+    }
+    let normal = DVec3::new(-tangent.y, tangent.x, 0.);
+    let at = |t| a.lerp(b, (t - u) / (v - u));
+    let d = [lo, hi].map(|t| (at(t) - start).dot(normal));
+    let width = (0.5 * (d[0] + d[1])).abs();
+    if (d[0].min(d[1]) < -CONTACT_MM && d[0].max(d[1]) > CONTACT_MM)
+        || hi - lo <= 2. * d[0].abs().max(d[1].abs())
+        || !(CONTACT_MM < width && width < threshold)
+    {
+        return None;
+    }
+    let t = 0.5 * (lo + hi);
+    Some((width, [at(t).to_array(), (start + tangent * t).to_array()]))
+}
+
 pub(in crate::plan_trace) fn nearby(
     all: &[Contour],
     heights: &BTreeMap<u64, Vec<f64>>,
@@ -92,6 +131,8 @@ pub(in crate::plan_trace) fn nearby(
                 id: c.id,
                 p,
                 bbox: AABB::from_corners(p[0].min(p[1]).to_array(), p[0].max(p[1]).to_array()),
+                slab_boundary: c.kind == Kind::Slab,
+                horizontal_beam: c.kind == Kind::Beam && hi - lo <= CONTACT_MM,
             });
         };
         if c.kind == Kind::Column {
@@ -118,7 +159,8 @@ pub(in crate::plan_trace) fn nearby(
             .map(|(i, e)| Index { i, bbox: e.bbox })
             .collect(),
     );
-    let mut pairs = BTreeMap::<[u64; 2], (f64, [[f64; 3]; 2])>::new();
+    let mut pairs = BTreeMap::<[u64; 2], Gap>::new();
+    let mut beam_gaps = BTreeMap::<[u64; 2], Gap>::new();
     for (i, a) in edges.iter().enumerate() {
         let query = AABB::from_corners(
             a.bbox.lower().map(|v| v - threshold),
@@ -130,7 +172,22 @@ pub(in crate::plan_trace) fn nearby(
                 continue;
             }
             let ids = [a.id.min(b.id), a.id.max(b.id)];
-            if pairs.get(&ids).is_some_and(|v| v.0 <= 1e-5) {
+            let beam_and_slab = if a.horizontal_beam && b.slab_boundary {
+                Some((a, b))
+            } else if b.horizontal_beam && a.slab_boundary {
+                Some((b, a))
+            } else {
+                None
+            };
+            if let Some((beam, slab)) = beam_and_slab {
+                if let Some(gap) = beam_boundary_gap(beam, slab, threshold) {
+                    let pair = [beam.id, slab.id];
+                    if beam_gaps.get(&pair).is_none_or(|v| gap.0 < v.0) {
+                        beam_gaps.insert(pair, gap);
+                    }
+                }
+            }
+            if pairs.get(&ids).is_some_and(|v| v.0 <= CONTACT_MM) {
                 continue;
             }
             let found = closest(a.p, b.p);
@@ -139,10 +196,22 @@ pub(in crate::plan_trace) fn nearby(
             }
         }
     }
-    Ok(pairs
+    let mut strips = beam_gaps.into_iter().collect::<Vec<_>>();
+    strips.sort_by(|(_, a), (_, b)| a.0.total_cmp(&b.0));
+    for &([beam, slab], _) in &strips {
+        pairs.remove(&[beam.min(slab), beam.max(slab)]);
+    }
+    let strips = strips.into_iter().map(|(ids, (d, p))| Issue {
+        ids: ids.to_vec(),
+        points: p.to_vec(),
+        message: format!(
+            "Балка {} и плита {} — зазор вдоль границы {:.3} мм (порог {:.3} мм)",
+            ids[0], ids[1], d, threshold
+        ),
+    });
+    let other_gaps = pairs
         .into_iter()
-        .filter(|(_, v)| v.0 > 1e-5)
-        .take(1000)
+        .filter(|(_, v)| v.0 > CONTACT_MM)
         .map(|(ids, (d, p))| Issue {
             ids: ids.to_vec(),
             points: p.to_vec(),
@@ -150,7 +219,10 @@ pub(in crate::plan_trace) fn nearby(
                 "Близкие объекты {} и {}: зазор {:.3} мм (порог {:.3} мм)",
                 ids[0], ids[1], d, threshold
             ),
-        })
+        });
+    Ok(strips
+        .chain(other_gaps)
+        .take(super::super::REPORT_LIMIT)
         .collect())
 }
 #[cfg(test)]
@@ -195,5 +267,34 @@ mod tests {
         assert!(nearby(&all, &h, 100., 10.).unwrap().is_empty());
         let h = BTreeMap::from([(1, vec![0.]), (2, vec![3000.]), (3, vec![0.])]);
         assert!(nearby(&all, &h, 100., 20.).unwrap().is_empty());
+    }
+
+    #[test]
+    fn beam_touching_slab_corner_retains_gap_along_edge() {
+        let slab: Contour = serde_json::from_value(serde_json::json!({
+            "id": 726, "kind": "Slab", "points": [[96820., 53720.], [98980., 54260.],
+                [98000., 56000.], [96000., 55200.]]
+        }))
+        .unwrap();
+        let mut beam: Contour = serde_json::from_value(serde_json::json!({
+            "id": 2802, "kind": "Beam", "support_open": true,
+            "points": [[96810., 53720.], [98980., 54260.]]
+        }))
+        .unwrap();
+        let scan = |beam: &Contour, slab_z, beam_z| {
+            let h = BTreeMap::from([(726, vec![slab_z]), (2802, vec![beam_z])]);
+            nearby(&[slab.clone(), beam.clone()], &h, 400., 2.).unwrap()
+        };
+        let gaps = scan(&beam, 0., 0.);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].ids, vec![2802, 726]);
+        assert!(gaps[0].message.contains("1.207 мм"));
+        assert!(gaps[0]
+            .points
+            .iter()
+            .all(|p| p[0] > 97000. && p[0] < 98000.));
+        assert!(scan(&beam, 0., 3000.).is_empty());
+        beam.points[0] = slab.points[0];
+        assert!(scan(&beam, 0., 0.).is_empty());
     }
 }

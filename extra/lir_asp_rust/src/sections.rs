@@ -50,13 +50,15 @@ pub(super) fn text(bytes: &[u8], mut o: usize) -> Result<(String, usize)> {
     };
     Ok((name, o + size))
 }
-fn table(bytes: &[u8], start: usize) -> Result<(Vec<Definition>, usize)> {
+type Table = (Vec<Definition>, usize, Vec<Vec<u8>>);
+fn table(bytes: &[u8], start: usize) -> Result<Table> {
     let r = Reader(bytes);
     let n = r.u16(start.checked_sub(2).ok_or("Section table boundary")?)? as usize;
     if n == 0 || n > 4096 {
         return Err("Unsupported section count".into());
     }
     let mut out = vec![];
+    let mut opaque = vec![];
     let mut o = start;
     for i in 1..=n {
         let kind = r.u16(o)?;
@@ -69,6 +71,12 @@ fn table(bytes: &[u8], start: usize) -> Result<(Vec<Definition>, usize)> {
         }
         let (name_offset, tail) = match kind {
             0 => (40, 22),
+            // Numerical bar stiffness, not a rectangular physical section.
+            // Both copies in LIR use the same counted CString framing.
+            14 => (84, 12),
+            // Scalar elastic-link record: selector u16, value f32, CString, COLORREF.
+            // Keep its exact bytes; this is not a rectangular physical section.
+            17 => (14, 4),
             36 => (34, 28),
             55 => (36, 4),
             _ => return Err("Unsupported section definition kind".into()),
@@ -80,7 +88,18 @@ fn table(bytes: &[u8], start: usize) -> Result<(Vec<Definition>, usize)> {
         {
             return Err("Unsupported physical section layout".into());
         }
-        let p = r.floats::<6>(o + 8, false)?.map(|v| v as f32);
+        if kind == 17 {
+            let selector = r.u16(o + 8)?;
+            let value = r.floats::<1>(o + 10, false)?[0];
+            if !(1..=6).contains(&selector) || !value.is_finite() || value < 0. {
+                return Err("Invalid scalar elastic-link parameters".into());
+            }
+        }
+        let p = if matches!(kind, 14 | 17) {
+            [0.; 6]
+        } else {
+            r.floats::<6>(o + 8, false)?.map(|v| v as f32)
+        };
         if matches!(kind, 0 | 36)
             && (!(0. ..1000.).contains(&p[0])
                 || !(0. ..1e12).contains(&p[1])
@@ -98,6 +117,13 @@ fn table(bytes: &[u8], start: usize) -> Result<(Vec<Definition>, usize)> {
         }
         let color = r.span(end, 3)?.try_into().unwrap();
         r.span(end, tail)?;
+        // Compare the entire uninterpreted record between copies, excluding
+        // only the service flag. Never treat numerical stiffness as E/b/h.
+        opaque.push(if matches!(kind, 14 | 17) {
+            r.span(o + 8, end + tail - o - 8)?.to_vec()
+        } else {
+            vec![]
+        });
         out.push(Definition {
             id,
             kind,
@@ -108,10 +134,16 @@ fn table(bytes: &[u8], start: usize) -> Result<(Vec<Definition>, usize)> {
         });
         o = end + tail;
     }
-    Ok((out, o))
+    Ok((out, o, opaque))
 }
-fn same_physics(a: &[Definition], b: &[Definition]) -> bool {
+fn same_physics(
+    a: &[Definition],
+    b: &[Definition],
+    opaque_a: &[Vec<u8>],
+    opaque_b: &[Vec<u8>],
+) -> bool {
     a.len() == b.len()
+        && opaque_a == opaque_b
         && a.iter().zip(b).all(|(a, b)| {
             a.id == b.id
                 && a.kind == b.kind
@@ -128,27 +160,27 @@ pub fn read(
     let r = Reader(bytes);
     let mut tables = vec![];
     for o in start.max(2)..bytes.len().saturating_sub(64) {
-        if !matches!(bytes[o], 0 | 36 | 55)
+        if !matches!(bytes[o], 0 | 14 | 17 | 36 | 55)
             || bytes[o + 1] != 0
             || bytes[o + 2] != 1
             || bytes[o + 3] != 0
         {
             continue;
         }
-        if let Ok((rows, end)) = table(bytes, o) {
-            tables.push((o, end, rows));
+        if let Ok((rows, end, opaque)) = table(bytes, o) {
+            tables.push((o, end, rows, opaque));
         }
     }
     let mut found = None;
     let mut notes = vec![];
     let mut conflicting = false;
-    for (start, end, rows) in &tables {
+    for (start, end, rows, opaque) in &tables {
         // A following decoded table is another copy, never the assignment array.
-        if tables.iter().any(|(s, _, _)| *s == *end + 2) {
+        if tables.iter().any(|(s, _, _, _)| *s == *end + 2) {
             continue;
         }
-        let previous = tables.iter().find(|(_, p, _)| *p + 2 == *start);
-        if previous.is_some_and(|(_, _, a)| !same_physics(a, rows)) {
+        let previous = tables.iter().find(|(_, p, _, _)| *p + 2 == *start);
+        if previous.is_some_and(|(_, _, a, raw)| !same_physics(a, rows, raw, opaque)) {
             conflicting = true;
             continue;
         }
@@ -162,7 +194,9 @@ pub fn read(
                 .collect::<Vec<_>>();
             let valid = values.iter().enumerate().all(|(i, &v)| {
                 if v == u16::MAX {
-                    return !active[i];
+                    // Explicitly unassigned, including active FE in real files.
+                    // Isolate this missing assignment instead of losing all FE.
+                    return true;
                 }
                 let Some(section) = rows.get(v as usize) else {
                     return false;
@@ -171,15 +205,20 @@ pub fn read(
                     return true;
                 }
                 match element_kinds.get(&(i as u32 + 1)) {
-                    Some(10) => section.kind == 0,
+                    Some(10) => matches!(section.kind, 0 | 14),
                     Some(41 | 42 | 44) => section.kind == 36,
-                    Some(56) => section.kind == 55,
+                    Some(56) => matches!(section.kind, 55 | 17),
                     _ => true,
                 }
             });
             if !valid {
                 continue;
             }
+            let missing = values
+                .iter()
+                .zip(active)
+                .filter(|(v, live)| **v == u16::MAX && **live)
+                .count();
             let assignments = values
                 .into_iter()
                 .map(|v| if v == u16::MAX { 0 } else { v + 1 })
@@ -195,7 +234,16 @@ pub fn read(
             {
                 return(Default::default(),vec![],vec!["Найдены неоднозначные таблицы или смещения назначений; автоматическое назначение отключено".into()]);
             }
-            if previous.is_some_and(|(_, _, a)| a != rows) {
+            if missing > 0 {
+                notes.push(format!("У {missing} активных КЭ в LIR отсутствует ссылка на таблицу жёсткостей. Назначения остальных КЭ сохранены; пропущенные назначения физических элементов требуют проверки."));
+            }
+            if rows.iter().any(|r| r.kind == 14) {
+                notes.push("Таблица содержит численные жёсткости типа 14. Их записи и назначения распознаны, но восстановление физических сечений из этих параметров не поддержано; проверьте соответствующие стержни.".into());
+            }
+            if rows.iter().any(|r| r.kind == 17) {
+                notes.push("Таблица содержит упругие связи типа 17: записи сохранены без преобразования в физические сечения. Они не препятствуют чтению сечений и назначений плит, стен и стержней.".into());
+            }
+            if previous.is_some_and(|(_, _, a, _)| a != rows) {
                 notes.push("Служебные данные копий жёсткостей различаются; физические параметры, имена и цвета поддержанных сечений совпали. Служебные флаги не интерпретируются, тип 55 не импортируется.".into());
             }
             if previous.is_none() {
@@ -232,7 +280,11 @@ mod tests {
         ] {
             b.extend(v.to_le_bytes());
         }
-        let (offset, tail) = if kind == 0 { (40, 22) } else { (34, 28) };
+        let (offset, tail) = match kind {
+            0 => (40, 22),
+            14 => (84, 12),
+            _ => (34, 28),
+        };
         b.resize(offset, 0);
         b[32..34].copy_from_slice(&[255, 255]);
         if wide {
@@ -247,6 +299,51 @@ mod tests {
         b.extend([10, 20, 30]);
         b.resize(b.len() + tail - 3, 0);
         b
+    }
+    #[test]
+    fn elastic_links_do_not_discard_bar_and_shell_sections_and_are_copy_checked() {
+        let mut link = vec![];
+        link.extend(17u16.to_le_bytes());
+        link.extend(2u16.to_le_bytes());
+        link.extend(1u32.to_le_bytes());
+        link.extend(4u16.to_le_bytes());
+        link.extend(1f32.to_le_bytes());
+        link.extend([255, 254, 255, 2]);
+        for c in "Rx".encode_utf16() {
+            link.extend(c.to_le_bytes());
+        }
+        link.extend([192, 192, 192, 0]);
+        let rows = [record(0, 1, false), link.clone(), record(36, 3, true)].concat();
+        let mut bytes = 3u16.to_le_bytes().to_vec();
+        bytes.extend(&rows);
+        bytes.extend(3u16.to_le_bytes());
+        let second = bytes.len();
+        bytes.extend(&rows);
+        bytes.extend([0, 0, 11, 0]);
+        for value in [0u16, 2, 0, 1] {
+            bytes.extend(value.to_le_bytes());
+        }
+        let kinds = BTreeMap::from([(1, 10), (2, 44), (3, 10), (4, 56)]);
+        let (sections, assignments, notes) = read(&bytes, 0, &[true; 4], &kinds);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(assignments, [1, 3, 1, 2]);
+        assert_eq!(sections[&1].parameters[2..4], [30., 120.]);
+        assert_eq!(sections[&2].parameters, [0.; 6]);
+        assert_eq!(sections[&2].name, "Rx");
+        assert!(notes.iter().any(|n| n.contains("типа 17")));
+        let link_start = second + record(0, 1, false).len();
+        bytes[link_start + 10..link_start + 14].copy_from_slice(&2f32.to_le_bytes());
+        let (sections, assignments, _) = read(&bytes, 0, &[true; 4], &kinds);
+        assert!(sections.is_empty() && assignments.is_empty());
+        // A framed elastic link must never be mistaken for a bar section.
+        let mut bytes = 1u16.to_le_bytes().to_vec();
+        link[2..4].copy_from_slice(&1u16.to_le_bytes());
+        bytes.extend(&link);
+        bytes.extend([0, 0, 0, 0]);
+        let (sections, assignments, _) = read(&bytes, 0, &[true], &BTreeMap::from([(1, 10)]));
+        assert!(sections.is_empty() && assignments.is_empty());
+        bytes[2 + 10..2 + 14].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(table(&bytes, 2).is_err());
     }
     #[test]
     fn single_table_four_byte_prefix_and_inactive_sentinel_are_verified() {
@@ -267,13 +364,44 @@ mod tests {
         );
         assert_eq!(d[&1].parameters[1], 0.);
         assert_eq!(a, vec![1, 0, 1]);
-        let (d, _, _) = read(
+        let (d, a, notes) = read(
             &bytes,
             0,
             &[true, true, true],
             &BTreeMap::from([(1, 10), (2, 10), (3, 10)]),
         );
-        assert!(d.is_empty());
+        assert_eq!(d.len(), 1);
+        assert_eq!(a, [1, 0, 1]);
+        assert!(notes.iter().any(|n| n.contains("1 активных")));
+    }
+    #[test]
+    fn numerical_section_does_not_discard_physical_sections_and_copies_are_checked() {
+        let shell = record(36, 1, false);
+        let mut numeric = record(14, 2, true);
+        // The record helper below uses the measured kind14 framing.
+        numeric[8..12].copy_from_slice(&123f32.to_le_bytes());
+        let rows = [shell, numeric].concat();
+        let mut bytes = 2u16.to_le_bytes().to_vec();
+        bytes.extend(&rows);
+        bytes.extend(2u16.to_le_bytes());
+        let second = bytes.len();
+        bytes.extend(&rows);
+        bytes.extend(2u16.to_le_bytes());
+        for v in [0u16, 1, u16::MAX, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let kinds = BTreeMap::from([(1, 44), (2, 10), (3, 44), (4, 42)]);
+        let (d, a, notes) = read(&bytes, 0, &[true; 4], &kinds);
+        assert_eq!(d.len(), 2);
+        assert_eq!(a, [1, 2, 0, 1]);
+        assert_eq!(d[&1].parameters[3], 70.);
+        assert_eq!(d[&2].kind, 14);
+        assert_eq!(d[&2].parameters, [0.; 6]);
+        assert!(notes.iter().any(|n| n.contains("типа 14")));
+        let numeric_start = second + record(36, 1, false).len();
+        bytes[numeric_start + 40] ^= 1;
+        let (d, a, _) = read(&bytes, 0, &[true; 4], &kinds);
+        assert!(d.is_empty() && a.is_empty());
     }
     #[test]
     fn non_boolean_service_metadata_preserves_the_table_and_assignments() {

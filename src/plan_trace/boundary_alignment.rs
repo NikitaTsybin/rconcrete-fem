@@ -1,9 +1,11 @@
-//! Explicit source-geometry repair. It never changes levels or merges FE nodes.
+//! Alignment of straight boundaries in the project editor and the meshing input.
 use super::*;
+use crate::plan_trace::building_mesh;
 use rstar::{RTree, RTreeObject, AABB};
 use std::collections::BTreeSet;
 
 const NUM: f64 = 1e-7;
+pub(in crate::plan_trace) const MESH_TOLERANCE_MM: f64 = 5.;
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -127,6 +129,10 @@ impl Constraint {
 }
 
 fn repair(boundaries: &mut [Boundary], options: &Options) -> Result<(), String> {
+    align(boundaries, options, false)
+}
+
+fn align(boundaries: &mut [Boundary], options: &Options, fixed_only: bool) -> Result<(), String> {
     if !options.valid() {
         return Err("Некорректные допуски согласования границ".into());
     }
@@ -166,6 +172,7 @@ fn repair(boundaries: &mut [Boundary], options: &Options) -> Result<(), String> 
             } else {
                 b.points.len().saturating_sub(1)
             };
+            let mut aligned = vec![false; count];
             for i in 0..count {
                 let j = (i + 1) % b.points.len();
                 let [a, c] = [b.points[i], b.points[j]];
@@ -191,7 +198,18 @@ fn repair(boundaries: &mut [Boundary], options: &Options) -> Result<(), String> 
                     })
                     .collect::<Vec<_>>();
                 candidates.sort_by(|(a, da), (b, db)| da.total_cmp(db).then(a.order.cmp(&b.order)));
-                if let Some((e, _)) = candidates.first() {
+                if let Some((e, deviation)) = candidates.first() {
+                    if fixed_only
+                        && *deviation > NUM
+                        && candidates.iter().any(|(other, _)| {
+                            [a, c].iter().any(|&p| {
+                                distance(projection(p, e).0, projection(p, other).0) > NUM
+                            })
+                        })
+                    {
+                        continue;
+                    }
+                    aligned[i] = true;
                     for k in [i, j] {
                         constraints[k].push(Constraint {
                             edge: (*e).clone(),
@@ -203,6 +221,26 @@ fn repair(boundaries: &mut [Boundary], options: &Options) -> Result<(), String> 
             let original_points = b.points.clone();
             for (i, p) in b.points.iter_mut().enumerate() {
                 let original = *p;
+                if fixed_only && i > 0 && i < count && aligned[i - 1] != aligned[i] {
+                    let adjacent = if aligned[i - 1] { i + 1 } else { i - 1 };
+                    let next = original_points[adjacent];
+                    if distance(original, next) > NUM {
+                        // Move the shared vertex along the other segment's axis
+                        // so alignment introduces no new angular discrepancy.
+                        constraints[i].insert(
+                            0,
+                            Constraint {
+                                edge: Edge {
+                                    a: original,
+                                    b: next,
+                                    z: b.z,
+                                    order: usize::MAX,
+                                },
+                                extend: true,
+                            },
+                        );
+                    }
+                }
                 let mut incident = Vec::with_capacity(2);
                 if i < count {
                     incident.push(sub(
@@ -294,6 +332,9 @@ fn repair(boundaries: &mut [Boundary], options: &Options) -> Result<(), String> 
                         continue;
                     }
                     let score = cs.iter().filter(|c| c.accepts(q)).count();
+                    if fixed_only && score < cs.len() {
+                        continue;
+                    }
                     let vertex = cs
                         .iter()
                         .any(|c| distance(q, c.edge.a).min(distance(q, c.edge.b)) <= NUM);
@@ -308,6 +349,9 @@ fn repair(boundaries: &mut [Boundary], options: &Options) -> Result<(), String> 
                     *p = best.0;
                 }
             }
+        }
+        if fixed_only && b.movable {
+            continue;
         }
         let count = if b.closed {
             b.points.len()
@@ -359,6 +403,338 @@ fn set_points(c: &mut Contour, points: &[Point]) -> Result<(), String> {
     }
     c.points = points.to_vec();
     c.rebuild()
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(in crate::plan_trace) struct MeshAlignment {
+    points: BTreeMap<u64, Vec<Point>>,
+    max_shift_mm: f64,
+}
+
+impl MeshAlignment {
+    pub(in crate::plan_trace) fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub(super) fn summary(&self) -> String {
+        format!(
+            " · Согласовано балок: {}, смещение до {:.4} мм",
+            self.points.len(),
+            self.max_shift_mm
+        )
+    }
+
+    pub(in crate::plan_trace) fn sources<'a>(
+        &self,
+        all: &'a [Contour],
+    ) -> Result<std::borrow::Cow<'a, [Contour]>, String> {
+        if self.is_empty()
+            || !all
+                .iter()
+                .any(|c| self.points.get(&c.id).is_some_and(|p| *p != c.points))
+        {
+            return Ok(std::borrow::Cow::Borrowed(all));
+        }
+        let mut prepared = all.to_vec();
+        for c in &mut prepared {
+            if let Some(points) = self.points.get(&c.id) {
+                set_points(c, points)?;
+            }
+        }
+        Ok(std::borrow::Cow::Owned(prepared))
+    }
+}
+
+pub(super) fn prepare_for_mesh(
+    all: &[Contour],
+    layout: &building_mesh::Layout,
+    mesh_size: f64,
+) -> Result<MeshAlignment, String> {
+    use rstar::primitives::GeomWithData;
+
+    layout.validate()?;
+    let options = Options {
+        tolerance_mm: MESH_TOLERANCE_MM,
+        ..Options::default()
+    };
+    let mut boundaries = Vec::new();
+    let mut junctions = Vec::new();
+    for c in all {
+        let relevant = matches!(
+            c.kind,
+            Kind::Slab
+                | Kind::Support
+                | Kind::Beam
+                | Kind::Hole
+                | Kind::Column
+                | Kind::LoadPoint
+                | Kind::LoadLine
+                | Kind::Restraint
+                | Kind::PointRestraint
+                | Kind::RigidLink
+                | Kind::Triangulation
+        );
+        if !relevant || layout.owner(c.id) == 0 || c.points.is_empty() {
+            continue;
+        }
+        let z = if c.kind == Kind::Hole {
+            let z = layout.source_z(c, all);
+            [z, z]
+        } else {
+            layout.extent(c)
+        };
+        if !matches!(c.kind, Kind::Slab | Kind::Support) {
+            let point = (c.points.len() == 1).then(|| [c.points[0]; 2]);
+            let closing = c.closed().then(|| [*c.points.last().unwrap(), c.points[0]]);
+            for [a, b] in c
+                .points
+                .windows(2)
+                .map(|p| [p[0], p[1]])
+                .chain(point)
+                .chain(closing)
+            {
+                junctions.push(GeomWithData::new(
+                    Edge { a, b, z, order: 0 },
+                    (c.id, c.kind),
+                ));
+            }
+        }
+        if c.grid.is_some()
+            || c.curves
+                .iter()
+                .any(|curve| !matches!(curve, Curve::Line(..)))
+        {
+            continue;
+        }
+        let movable = c.kind == Kind::Beam
+            && !c.is_free_beam()
+            && !c.placement.movement_locked
+            && c.placement.rigid_yz_mm == [0.; 2];
+        if movable || matches!(c.kind, Kind::Slab | Kind::Support) {
+            boundaries.push(Boundary {
+                id: c.id,
+                points: c.points.clone(),
+                z,
+                closed: c.closed(),
+                movable,
+                rank: u8::from(c.kind != Kind::Slab),
+            });
+        }
+    }
+    // Moving beams may only use fixed shell boundaries as references.
+    align(&mut boundaries, &options, true)?;
+    let junctions = RTree::bulk_load(junctions);
+    let sources = all.iter().map(|c| (c.id, c)).collect::<BTreeMap<_, _>>();
+    let plates = plate_domains(all, layout, mesh_size)?;
+    let mut result = MeshAlignment::default();
+    let mut aligned_edges = RTree::<Edge>::new();
+    boundaries.sort_by_key(|b| b.id);
+    for boundary in boundaries.into_iter().filter(|b| b.movable) {
+        let source = sources[&boundary.id];
+        if source.points == boundary.points {
+            continue;
+        }
+        let safe = source
+            .points
+            .windows(2)
+            .zip(boundary.points.windows(2))
+            .all(|(old, new)| {
+                old == new
+                    || (distance(new[0], new[1]) > options.tolerance_mm
+                        && junctions
+                            .locate_in_envelope_intersecting(&query_box(
+                                old[0],
+                                old[1],
+                                boundary.z,
+                                options.tolerance_mm * 2.,
+                            ))
+                            .filter(|j| {
+                                j.data.0 != boundary.id && compatible(boundary.z, j.geom().z)
+                            })
+                            .all(|j| {
+                                preserves_junction(old, new, j.geom(), j.data.1)
+                                    // An unconstrained load can keep its original path
+                                    // when slab material supports that whole interval.
+                                    || (j.data.1 == Kind::LoadLine
+                                        && sources[&j.data.0].load.as_ref().is_some_and(|load| {
+                                            !load.mesh_constraint && !load.moment
+                                        })
+                                        && load_interval(old, j.geom()).is_some_and(|interval| {
+                                            plate_carries(interval, boundary.z, &plates)
+                                        }))
+                            })
+                        && aligned_edges
+                            .locate_in_envelope_intersecting(&query_box(
+                                new[0],
+                                new[1],
+                                boundary.z,
+                                options.tolerance_mm,
+                            ))
+                            .filter(|e| compatible(boundary.z, e.z))
+                            .all(|e| preserves_junction(old, new, e, Kind::Beam)))
+            });
+        if !safe {
+            continue;
+        }
+        let mut candidate = source.clone();
+        if set_points(&mut candidate, &boundary.points).is_err() {
+            continue;
+        }
+        let shift = source
+            .points
+            .iter()
+            .zip(&candidate.points)
+            .map(|(&a, &b)| distance(a, b))
+            .fold(0_f64, f64::max);
+        for p in candidate.points.windows(2) {
+            aligned_edges.insert(Edge {
+                a: p[0],
+                b: p[1],
+                z: boundary.z,
+                order: 0,
+            });
+        }
+        result.max_shift_mm = result.max_shift_mm.max(shift);
+        result.points.insert(candidate.id, candidate.points);
+    }
+    Ok(result)
+}
+
+struct PlateDomain {
+    bounds: AABB<[f64; 3]>,
+    polygon: mini_fem::geo::Polygon<f64>,
+}
+
+impl RTreeObject for PlateDomain {
+    type Envelope = AABB<[f64; 3]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.bounds
+    }
+}
+
+fn plate_domains(
+    all: &[Contour],
+    layout: &building_mesh::Layout,
+    mesh_size: f64,
+) -> Result<RTree<PlateDomain>, String> {
+    use mini_fem::geo::{BoundingRect, LineString, Polygon};
+    let ring = |points: Vec<Point>| {
+        LineString::from(points.into_iter().map(|[x, y]| (x, y)).collect::<Vec<_>>())
+    };
+    let mut holes = BTreeMap::<u64, Vec<LineString<f64>>>::new();
+    for c in all.iter().filter(|c| c.active_hole()) {
+        if let Some(id) = c.parent {
+            holes
+                .entry(id)
+                .or_default()
+                .push(ring(c.mesh_boundary(mesh_size)?));
+        }
+    }
+    let mut entries = Vec::new();
+    for slab in all
+        .iter()
+        .filter(|c| c.kind == Kind::Slab && layout.owner(c.id) != 0)
+    {
+        let polygon = Polygon::new(
+            ring(slab.mesh_boundary(slab.mesh_step(mesh_size))?),
+            holes.remove(&slab.id).unwrap_or_default(),
+        );
+        if let Some(bounds) = polygon.bounding_rect() {
+            let z = layout.extent(slab)[0];
+            entries.push(PlateDomain {
+                bounds: AABB::from_corners(
+                    [bounds.min().x, bounds.min().y, z],
+                    [bounds.max().x, bounds.max().y, z],
+                ),
+                polygon,
+            });
+        }
+    }
+    Ok(RTree::bulk_load(entries))
+}
+
+fn plate_carries(interval: [Point; 2], z: [f64; 2], plates: &RTree<PlateDomain>) -> bool {
+    const EPS: f64 = building_mesh::WELD_TOLERANCE_MM;
+    let [a, b] = interval;
+    plates
+        .locate_in_envelope_intersecting(&query_box(a, b, z, EPS))
+        .any(|plate| {
+            let covered: f64 =
+                crate::plan_trace::intersections::clip_segment(&plate.polygon, interval)
+                    .into_iter()
+                    .map(|[u, v]| distance(u, v))
+                    .sum();
+            covered + EPS >= distance(a, b)
+        })
+}
+
+fn load_interval(beam: &[Point], load: &Edge) -> Option<[Point; 2]> {
+    const EPS: f64 = building_mesh::WELD_TOLERANCE_MM;
+    if distance(beam[0], beam[1]) <= EPS || distance(load.a, load.b) <= EPS {
+        return None;
+    }
+    let axis = Edge {
+        a: beam[0],
+        b: beam[1],
+        ..load.clone()
+    };
+    if [load.a, load.b]
+        .iter()
+        .any(|&p| distance(projection(p, &axis).0, p) > EPS)
+    {
+        return None;
+    }
+    let [t, u] = [beam[0], beam[1]].map(|p| projection(p, load).1);
+    let [lo, hi] = [t.min(u).max(0.), t.max(u).min(1.)];
+    let length = distance(load.a, load.b);
+    ((hi - lo) * length > EPS).then(|| {
+        [lo, hi].map(|p| std::array::from_fn(|i| (load.b[i] - load.a[i]).mul_add(p, load.a[i])))
+    })
+}
+
+fn preserves_junction(old: &[Point], new: &[Point], other: &Edge, kind: Kind) -> bool {
+    use mini_fem::geo::{
+        line_intersection::{line_intersection, LineIntersection},
+        Line,
+    };
+    const EPS: f64 = building_mesh::WELD_TOLERANCE_MM;
+    let as_line = |p: &[Point]| Line::new((p[0][0], p[0][1]), (p[1][0], p[1][1]));
+    let other_points = [other.a, other.b];
+    let connected = |p, line: &[Point]| {
+        let d = sub(line[1], line[0]);
+        let t = (dot(sub(p, line[0]), d) / dot(d, d)).clamp(0., 1.);
+        distance(p, [line[0][0] + t * d[0], line[0][1] + t * d[1]]) <= EPS
+    };
+    if other.a == other.b {
+        return !connected(other.a, old) || connected(other.a, new);
+    }
+    if kind == Kind::LoadLine {
+        // A transverse line load has its own application path. For a load
+        // carried by this beam, retain the full interval already on the beam.
+        return load_interval(old, other)
+            .is_none_or(|interval| interval.into_iter().all(|p| connected(p, new)));
+    }
+    if other_points
+        .iter()
+        .any(|&p| connected(p, old) && !connected(p, new))
+        || old
+            .iter()
+            .zip(new)
+            .any(|(&a, &b)| connected(a, &other_points) && !connected(b, &other_points))
+    {
+        return false;
+    }
+    let original = line_intersection(as_line(old), as_line(&other_points));
+    let proposed = line_intersection(as_line(new), as_line(&other_points));
+    if kind == Kind::Beam
+        && matches!(proposed, Some(LineIntersection::Collinear { .. }))
+        && !matches!(original, Some(LineIntersection::Collinear { .. }))
+    {
+        return false;
+    }
+    // Preserve a crossing even when the participating edges have no common endpoint.
+    original.is_none() || proposed.is_some()
 }
 
 impl App {
@@ -654,6 +1030,140 @@ mod tests {
         .unwrap();
         c.rebuild().unwrap();
         c
+    }
+    #[test]
+    fn meshing_aligns_a_skew_beam_to_the_slab_without_shortening_its_overhang() {
+        let slab = contour(
+            1,
+            Kind::Slab,
+            &[[0., 0.], [6000., 0.], [6000., 4000.], [0., 4000.]],
+        );
+        let beam = contour(2, Kind::Beam, &[[0., 0.], [6010., 2.5]]);
+        let mut offset = contour(3, Kind::Beam, &[[0., 4000.4], [6000., 4000.4]]);
+        offset.placement.rigid_yz_mm = [10., 0.];
+        let layout = building_mesh::Layout {
+            levels: vec![building_mesh::Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: [(1, 1), (2, 1), (3, 1)].into(),
+            legacy_wall_extent: None,
+        };
+        let source = [slab, beam, offset];
+        let alignment = prepare_for_mesh(&source, &layout, 500.).unwrap();
+        assert_eq!(alignment.points.len(), 1);
+        let adjusted = alignment.sources(&source).unwrap();
+        assert_eq!(adjusted[1].points, [[0., 0.], [6010., 0.]]);
+        assert_eq!(source[1].points[1], [6010., 2.5]);
+        assert_eq!(adjusted[2], source[2]);
+        let data = serde_json::to_value(&alignment).unwrap();
+        let restored: MeshAlignment = serde_json::from_value(data).unwrap();
+        assert_eq!(
+            restored.sources(&source).unwrap().as_ref(),
+            adjusted.as_ref()
+        );
+
+        let mut source = source.to_vec();
+        source.push(contour(4, Kind::LoadPoint, &[[3005., 1.25]]));
+        let mut layout = layout;
+        layout.owners.insert(4, 1);
+        assert!(prepare_for_mesh(&source, &layout, 500.).unwrap().is_empty());
+    }
+
+    #[test]
+    fn moving_a_beam_end_keeps_the_interval_of_a_coincident_line_load() {
+        let load = Edge {
+            a: [0., 0.],
+            b: [3000., 0.],
+            z: [0., 0.],
+            order: 0,
+        };
+        let original = [load.a, load.b];
+        assert!(preserves_junction(
+            &original,
+            &[[-0.2, 0.], load.b],
+            &load,
+            Kind::LoadLine
+        ));
+        assert!(!preserves_junction(
+            &original,
+            &[[0.2, 0.], load.b],
+            &load,
+            Kind::LoadLine
+        ));
+    }
+
+    #[test]
+    fn beam_alignment_keeps_the_original_line_load_if_the_slab_carries_it() {
+        use crate::plan_trace::loads::{Direction, ForceUnits, LoadData, Magnitude};
+
+        let slab = contour(
+            1,
+            Kind::Slab,
+            &[[0., 0.], [6000., 0.], [6000., 4000.], [0., 4000.]],
+        );
+        let layout = building_mesh::Layout {
+            levels: vec![building_mesh::Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: [(1, 1), (2, 1), (3, 1), (4, 1)].into(),
+            legacy_wall_extent: None,
+        };
+
+        for (end, mesh_constraint, opening, allowed) in [
+            ([6000., 2.5], false, false, true),
+            ([6000., 2.5], true, false, false),
+            ([6000., 2.5], false, true, false),
+            ([6000., -2.5], false, false, false),
+        ] {
+            let beam = contour(2, Kind::Beam, &[[0., 0.], end]);
+            let mut load = contour(3, Kind::LoadLine, &beam.points);
+            load.load = Some(LoadData {
+                direction: Direction::Z,
+                moment: false,
+                additive: false,
+                name: String::new(),
+                mesh_constraint,
+                case_id: 1,
+                magnitude: Magnitude {
+                    value: 10.,
+                    units: ForceUnits::KiloNewton,
+                },
+                closed: false,
+            });
+            let mut sources = vec![slab.clone(), beam, load];
+            if opening {
+                let mut hole = contour(
+                    4,
+                    Kind::Hole,
+                    &[[2000., 0.5], [4000., 0.5], [4000., 50.], [2000., 50.]],
+                );
+                hole.parent = Some(1);
+                sources.push(hole);
+            }
+            let alignment = prepare_for_mesh(&sources, &layout, 500.).unwrap();
+            let adjusted = alignment.sources(&sources).unwrap();
+            assert_eq!(
+                adjusted[1].points[1],
+                if allowed { [6000., 0.] } else { end }
+            );
+            assert_eq!(adjusted[2], sources[2]);
+        }
+    }
+
+    #[test]
+    fn alignment_keeps_the_axis_of_an_adjacent_straight_beam_segment() {
+        let mut boundaries = [
+            line(1, &[[10., 9000.], [0., 0.]], false),
+            line(2, &[[10., 9000.], [0., -90.], [3000., -90.]], true),
+        ];
+        align(&mut boundaries, &Options::default(), true).unwrap();
+        let joint = boundaries[1].points[1];
+        assert_eq!(joint[1], -90.);
+        assert!((joint[0] + 0.1).abs() < NUM);
     }
     fn slabs() -> App {
         let mut app = App::default();

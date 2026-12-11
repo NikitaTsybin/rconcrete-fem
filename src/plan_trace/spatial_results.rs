@@ -1,6 +1,33 @@
 //! Presentation of existing result values in the spatial scene; no solver changes.
 use super::*;
-use crate::plan_trace::fem::shell;
+use crate::plan_trace::fem::{self, shell, CaseResult};
+
+#[derive(Clone, Copy)]
+pub(super) struct StaticDeformation<'a> {
+    pub case: &'a CaseResult,
+    pub scale: f64,
+}
+
+impl StaticDeformation<'_> {
+    pub fn translation(self, scene: &shell::Scene, node: usize) -> Option<[f64; 3]> {
+        let translation = if let Some(shell) = &self.case.shell {
+            *shell.translations_mm.get(node)?
+        } else {
+            [0., 0., -*self.case.w_mm.get(*scene.plan.get(node)?)?]
+        };
+        translation
+            .into_iter()
+            .all(f64::is_finite)
+            .then_some(translation)
+    }
+
+    pub fn position(self, scene: &shell::Scene, node: usize) -> Option<[f64; 3]> {
+        let original = scene.xyz.get(node)?;
+        let delta = self.translation(scene, node)?;
+        let point = std::array::from_fn(|i| original[i] + delta[i] * self.scale);
+        point.into_iter().all(f64::is_finite).then_some(point)
+    }
+}
 
 pub(super) struct SpatialHit {
     pub depth: f64,
@@ -128,6 +155,34 @@ impl Occlusion {
     }
 }
 impl App {
+    pub(super) fn spatial_displacement_value(
+        &self,
+        case: &CaseResult,
+        scene: &shell::Scene,
+        node: usize,
+    ) -> Option<f64> {
+        let field = self.result_field;
+        let value = if field == fem::DISPLACEMENT_NORM_FIELD {
+            let delta = StaticDeformation { case, scale: 1. }.translation(scene, node)?;
+            fem::displacement_norm(delta, self.displacement_axes)
+        } else if let Some(shell) = &case.shell {
+            match field {
+                0 => -shell.translations_mm.get(node)?[2],
+                10 | 11 => shell.translations_mm.get(node)?[field - 10],
+                23..=25 => shell.rotations_rad.get(node)?[field - 23],
+                _ => return None,
+            }
+        } else {
+            let plan = *scene.plan.get(node)?;
+            match field {
+                0 => *case.w_mm.get(plan)?,
+                23..=24 => case.rotations_rad.get(plan)?[field - 23],
+                _ => return None,
+            }
+        };
+        value.is_finite().then_some(value)
+    }
+
     fn membrane_surface_factor(&self, thickness_mm: f64) -> f64 {
         if self.membrane_area && matches!(self.result_field, 12..=14) {
             if thickness_mm.is_finite() && thickness_mm > 0. {
@@ -201,6 +256,12 @@ impl App {
         let &display = surface.display.first()?;
         let mesh = self.fe_mesh.as_ref()?;
         mesh.elements.get(display)?;
+        if field == 7 {
+            return Some(vec![
+                self.area_mosaic_value(case, display)?;
+                surface.nodes.len()
+            ]);
+        }
         if let Some(recovered) = self.smoothed_efforts() {
             // Average contributions of both display triangles for a physical Q4 corner.
             return surface
@@ -281,20 +342,8 @@ impl App {
         if self.point_displacements() {
             return (0..scene.xyz.len())
                 .filter_map(|node| {
-                    let value =
-                        if self.result_field == crate::plan_trace::fem::DISPLACEMENT_NORM_FIELD {
-                            self.result_node_value(case, node)
-                        } else if matches!(self.result_field, 0 | 10 | 11) {
-                            let xyz = case.shell.as_ref()?.translations_mm.get(node)?;
-                            match self.result_field {
-                                0 => -xyz[2],
-                                10 => xyz[0],
-                                _ => xyz[1],
-                            }
-                        } else {
-                            case.shell.as_ref()?.rotations_rad.get(node)?[self.result_field - 23]
-                        };
-                    value.is_finite().then_some((node, value))
+                    self.spatial_displacement_value(case, scene, node)
+                        .map(|v| (node, v))
                 })
                 .collect();
         }
@@ -449,6 +498,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deformation_scale_moves_xyz_but_does_not_scale_displayed_node_values() {
+        let scene = shell::Scene {
+            xyz: vec![[1000., 2000., 3000.], [0.; 3]],
+            plan: vec![1, 0],
+            ..Default::default()
+        };
+        let mut case: CaseResult = serde_json::from_value(serde_json::json!({
+            "id": 1, "punching": {}, "shell": null, "w_mm": [0., 4.],
+            "rotations_rad": [], "moments": [], "shears": [], "reaction_kn": [],
+            "loads_kn_m2": [], "applied_kn": 0., "balance_kn": 0.,
+            "balance_m_knm": [0., 0.], "relative_residual": 0.
+        }))
+        .unwrap();
+        let mut app = App::default();
+        app.result_field = 0;
+        let deformation = StaticDeformation {
+            case: &case,
+            scale: 50.,
+        };
+        assert_eq!(deformation.position(&scene, 0), Some([1000., 2000., 2800.]));
+        assert_eq!(app.spatial_displacement_value(&case, &scene, 0), Some(4.));
+        case.shell = Some(
+            serde_json::from_value(serde_json::json!({
+                "translations_mm": [[3., -4., -12.], [0., 0., 0.]], "rotations_rad": [],
+                "surface_forces": [], "membrane": [], "support_reactions_kn": {}, "beam_forces": []
+            }))
+            .unwrap(),
+        );
+        app.result_field = fem::DISPLACEMENT_NORM_FIELD;
+        app.displacement_axes = 0b011;
+        let deformation = StaticDeformation {
+            case: &case,
+            scale: 2.,
+        };
+        assert_eq!(deformation.position(&scene, 0), Some([1006., 1992., 2976.]));
+        assert_eq!(app.spatial_displacement_value(&case, &scene, 0), Some(5.));
+        app.result_field = 0;
+        assert_eq!(app.spatial_displacement_value(&case, &scene, 0), Some(12.));
+        app.result_field = 11;
+        assert_eq!(app.spatial_displacement_value(&case, &scene, 0), Some(-4.));
+        assert!(deformation.position(&scene, 2).is_none());
+    }
+
     #[test]
     fn projected_triangle_interpolates_values_and_front_depth() {
         let triangle = [
@@ -806,7 +899,7 @@ impl App {
         if matches!(self.result_field, 7..=9 | 17..=22) {
             return self.result_extrema_cached();
         }
-        self.selected_result()?;
+        let case = self.selected_result()?;
         let scene = self.spatial_mesh_scene()?;
         let key = self.view_key();
         if let Some((cached, extrema)) = &*self.spatial.range_cache.borrow() {
@@ -829,6 +922,18 @@ impl App {
                 }
             }
         } else {
+            if fem::displacement_field(self.result_field) {
+                for &index in &draw.beams {
+                    for node in scene.beams[index].nodes {
+                        if self.sections.contains(scene.xyz[node]) {
+                            if let Some(value) = self.spatial_displacement_value(case, scene, node)
+                            {
+                                include(value);
+                            }
+                        }
+                    }
+                }
+            }
             let clipped = self.sections.active();
             for &index in &draw.surfaces {
                 let surface = &scene.surfaces[index];

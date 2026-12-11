@@ -92,6 +92,7 @@ pub struct Export {
     pub elements: usize,
     pub rigid_bodies: usize,
     materials: Vec<(Material, Option<f64>)>,
+    section_ids: Vec<Option<u64>>,
 }
 fn safe_name(s: &str) -> String {
     s.chars()
@@ -237,11 +238,27 @@ pub(super) fn encode_with_rigid_and_springs(
     rigid: &[super::columns::Rigid],
     horizontal: &BTreeMap<usize, f64>,
 ) -> Result<Export, String> {
+    encode_with_section_ids(scene, loads, cases, g, title, rigid, horizontal, None)
+}
+
+pub(super) fn encode_with_section_ids(
+    scene: &Scene,
+    loads: &[CaseLoads],
+    cases: &[LoadCase],
+    g: f64,
+    title: &str,
+    rigid: &[super::columns::Rigid],
+    horizontal: &BTreeMap<usize, f64>,
+    section_ids: Option<&[Option<u64>]>,
+) -> Result<Export, String> {
     if scene.xyz.is_empty() || (scene.surfaces.is_empty() && scene.beams.is_empty()) {
         return Err("Нет КЭ для экспорта".into());
     }
     if !g.is_finite() || g <= 0. || loads.len() != cases.len() {
         return Err("Некорректные данные экспорта".into());
+    }
+    if section_ids.is_some_and(|ids| ids.len() != scene.surfaces.len() + scene.beams.len()) {
+        return Err("Жёсткости относятся к другой сетке".into());
     }
     let mut rigid_records = Vec::new();
     let mut used = std::collections::BTreeSet::new();
@@ -294,15 +311,22 @@ pub(super) fn encode_with_rigid_and_springs(
     }
     t.push_str(")\n(1/\n");
     let mut materials: Vec<(Material, Option<f64>)> = vec![];
-    let mut material_id = |m: Material, b: Option<f64>| -> Result<usize, String> {
+    let mut exported_ids = Vec::new();
+    let mut material_id = |element: usize, m: Material, b: Option<f64>| -> Result<usize, String> {
         m.validate()?;
         if b.is_some_and(|v| !v.is_finite() || v <= 0.) {
             return Err("Некорректное сечение балки".into());
         }
-        if let Some(i) = materials.iter().position(|x| *x == (m, b)) {
+        let section = section_ids.and_then(|ids| ids[element]);
+        if let Some(i) = materials
+            .iter()
+            .zip(&exported_ids)
+            .position(|(x, id)| *x == (m, b) && *id == section)
+        {
             Ok(i + 1)
         } else {
             materials.push((m, b));
+            exported_ids.push(section);
             Ok(materials.len())
         }
     };
@@ -311,7 +335,7 @@ pub(super) fn encode_with_rigid_and_springs(
         if index % 4096 == 0 {
             super::fem::progress::check_cancel()?;
         }
-        let id = material_id(surface.material, None)?;
+        let id = material_id(index, surface.material, None)?;
         let (perimeter, angle) =
             surface_axes(scene, surface).map_err(|e| format!("КЭ {}: {e}", index + 1))?;
         agreed_axes.push(angle);
@@ -329,8 +353,12 @@ pub(super) fn encode_with_rigid_and_springs(
         }
         t.push_str("/\n");
     }
-    for beam in &scene.beams {
-        let id = material_id(beam.section.material, Some(beam.section.width_mm))?;
+    for (index, beam) in scene.beams.iter().enumerate() {
+        let id = material_id(
+            scene.surfaces.len() + index,
+            beam.section.material,
+            Some(beam.section.width_mm),
+        )?;
         if beam.nodes.iter().any(|n| *n >= scene.xyz.len()) {
             return Err("Нет узла балки".into());
         }
@@ -356,7 +384,28 @@ pub(super) fn encode_with_rigid_and_springs(
         // LIRA type 56, one node and independent global translational/rotational stiffnesses.
         writeln!(t, "56 {id} {}/", node + 1).unwrap();
     }
-    t.push_str(")\n(9/\n");
+    t.push_str(")\n");
+    if scene.beams.iter().any(|b| b.end_releases != [0; 2]) {
+        t.push_str("(2/\n");
+        for (i, beam) in scene.beams.iter().enumerate() {
+            for (end, mask) in beam.end_releases.into_iter().enumerate() {
+                for axis in 0..6 {
+                    if mask & (1 << axis) != 0 {
+                        writeln!(
+                            t,
+                            "{} {} {} 0/",
+                            scene.surfaces.len() + i + 1,
+                            end + 1,
+                            axis + 1
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        t.push_str(")\n");
+    }
+    t.push_str("(9/\n");
     for (index, angle) in agreed_axes.iter().enumerate() {
         writeln!(t, "{} {:.12}/", index + 1, angle).unwrap();
     }
@@ -562,7 +611,32 @@ pub(super) fn encode_with_rigid_and_springs(
         elements: scene.surfaces.len() + scene.beams.len() + horizontal.len(),
         rigid_bodies: rigid_records.len(),
         materials,
+        section_ids: exported_ids,
     })
+}
+
+impl Export {
+    pub(super) fn section_styles(
+        &self,
+        library: &super::stiffness::Library,
+    ) -> Vec<Option<lir_binary_writer::SectionStyle>> {
+        self.section_ids
+            .iter()
+            .map(|&id| {
+                let id = id?;
+                let entry = library.entries.get(&id)?;
+                let color = library
+                    .colors
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| entry.family.default_color());
+                Some(lir_binary_writer::SectionStyle {
+                    color,
+                    name: entry.name.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// Native LIRA sidecar: TXT itself does not preserve stiffness comments.
@@ -624,14 +698,12 @@ pub fn material_metadata(
     output
 }
 
-/// Group actual exported FE IDs by source object; a Q4 contributes one record.
-pub fn append_object_blocks(
-    metadata: &mut String,
+fn surface_owners(
     scene: &Scene,
     mesh: &super::meshing::Mesh,
     contours: &[super::model::Contour],
     step: f64,
-) -> Result<usize, String> {
+) -> Result<Vec<Option<u64>>, String> {
     use super::model::Kind;
     let boundaries = if mesh.building.is_none() {
         contours
@@ -646,7 +718,7 @@ pub fn append_object_blocks(
     } else {
         vec![]
     };
-    let mut groups = BTreeMap::<u64, Vec<usize>>::new();
+    let mut owners = Vec::with_capacity(scene.surfaces.len());
     for (i, surface) in scene.surfaces.iter().enumerate() {
         let owner = if let Some(id) = surface.support {
             Some(id)
@@ -693,39 +765,105 @@ pub fn append_object_blocks(
                     area(a).total_cmp(&area(b)).then_with(|| b.id.cmp(&a.id))
                 })
                 .map(|c| c.id)
-        }
-        .ok_or_else(|| format!("Не найдена исходная плита для блока КЭ {}", i + 1))?;
-        groups.entry(owner).or_default().push(i + 1);
+        };
+        owners.push(owner);
     }
-    for (i, beam) in scene.beams.iter().enumerate() {
-        groups
-            .entry(beam.id)
-            .or_default()
-            .push(scene.surfaces.len() + i + 1);
+    Ok(owners)
+}
+
+/// The actual exported order, with one owner for each Q4 or beam segment.
+pub(super) fn element_owners(
+    scene: &Scene,
+    mesh: &super::meshing::Mesh,
+    contours: &[super::model::Contour],
+    step: f64,
+) -> Result<Vec<u64>, String> {
+    surface_owners(scene, mesh, contours, step)?
+        .into_iter()
+        .chain(scene.beams.iter().map(|beam| Some(beam.id)))
+        .enumerate()
+        .map(|(i, owner)| {
+            owner.ok_or_else(|| format!("Не найдена исходная плита для блока КЭ {}", i + 1))
+        })
+        .collect()
+}
+
+pub(super) fn element_section_ids(
+    owners: &[u64],
+    library: &super::stiffness::Library,
+) -> Vec<Option<u64>> {
+    owners
+        .iter()
+        .map(|id| library.assignments.get(id).copied())
+        .collect()
+}
+
+pub(super) fn object_block_ids(owners: &[u64]) -> Vec<u32> {
+    let mut groups: BTreeMap<_, _> = owners.iter().map(|&id| (id, 0)).collect();
+    for (i, id) in groups.values_mut().enumerate() {
+        *id = i as u32 + 1;
     }
+    owners.iter().map(|id| groups[id]).collect()
+}
+
+pub(super) fn append_object_blocks(metadata: &mut String, blocks: &[u32]) -> Result<usize, String> {
     let closing = metadata
         .rfind("</LIRA_Project>")
         .ok_or("Некорректные метаданные ALD")?;
     let mut records = String::from("  <ElemBlockArray>\n");
-    for (block, elements) in groups.values().enumerate() {
-        for id in elements {
-            writeln!(
-                records,
-                "    <ElemBlock NumFE=\"{}\" NumBlk=\"{}\" />",
-                id,
-                block + 1
-            )
-            .unwrap();
-        }
+    for (i, &block) in blocks.iter().enumerate() {
+        writeln!(
+            records,
+            "    <ElemBlock NumFE=\"{}\" NumBlk=\"{}\" />",
+            i + 1,
+            block
+        )
+        .unwrap();
     }
     records.push_str("  </ElemBlockArray>\n");
     metadata.insert_str(closing, &records);
-    Ok(groups.len())
+    Ok(blocks.iter().copied().max().unwrap_or(0) as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_export_keeps_colors_of_equal_stiffness_sections() {
+        let mut scene = Scene {
+            xyz: vec![[0., 0., 0.], [1000., 0., 0.], [0., 1000., 0.]],
+            surfaces: vec![super::super::fem::shell::Surface {
+                rigid_z_mm: 0.,
+                nodes: vec![0, 1, 2],
+                material: Material::default(),
+                display: vec![],
+                support: None,
+            }],
+            ..Scene::default()
+        };
+        scene.surfaces.push(scene.surfaces[0].clone());
+        let mut library = super::super::stiffness::Library::default();
+        library
+            .colors
+            .extend([(1, [17, 34, 51]), (2, [68, 85, 102])]);
+        let export = encode_with_section_ids(
+            &scene,
+            &[],
+            &[],
+            10.,
+            "LIR colors",
+            &[],
+            &BTreeMap::new(),
+            Some(&[Some(1), Some(2)]),
+        )
+        .unwrap();
+        assert!(export.text.contains("(1/\n42 1 1 2 3/\n42 2 1 2 3/\n)"));
+        let styles = export.section_styles(&library);
+        assert_eq!(styles[0].as_ref().unwrap().color, [17, 34, 51]);
+        assert_eq!(styles[1].as_ref().unwrap().color, [68, 85, 102]);
+    }
+
     #[test]
     fn agreed_plate_axes_match_global_xy_for_rotated_and_reversed_elements() {
         for degrees in [0_f64, 37., 137., -83.] {
@@ -926,7 +1064,11 @@ mod tests {
         library.assignments.insert(3, beam_id);
         let mut metadata = material_metadata(&export, &library, &all, "Test", 10.);
         assert_eq!(
-            append_object_blocks(&mut metadata, &scene, &mesh, &all, 500.).unwrap(),
+            append_object_blocks(
+                &mut metadata,
+                &object_block_ids(&element_owners(&scene, &mesh, &all, 500.).unwrap())
+            )
+            .unwrap(),
             3
         );
         assert_eq!(
@@ -1048,6 +1190,7 @@ mod rigid_export_tests {
         scene.xyz[0] = [0., 0., 0.];
         scene.xyz[1] = [3000., 0., 0.];
         scene.beams.push(super::super::fem::shell::BeamGeometry {
+            end_releases: [0; 2],
             id: 99,
             nodes: [0, 1],
             section: super::super::fem::beam::Section {
@@ -1092,6 +1235,7 @@ mod rigid_export_tests {
         scene.surfaces.push(scene.surfaces[0].clone());
         scene.surfaces[2].rigid_z_mm = 30.;
         scene.beams.push(super::super::fem::shell::BeamGeometry {
+            end_releases: [0; 2],
             id: 100,
             nodes: [0, 1],
             section: super::super::fem::beam::Section {
@@ -1230,6 +1374,7 @@ mod column_export_regression {
             support_nodes: Default::default(),
             fixed_rotations: Default::default(),
             beams: vec![super::super::fem::shell::BeamGeometry {
+                end_releases: [0; 2],
                 id: 1,
                 nodes: [0, 1],
                 section,

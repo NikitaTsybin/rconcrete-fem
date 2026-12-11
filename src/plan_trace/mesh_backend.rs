@@ -37,13 +37,28 @@ pub enum Backend {
     #[default]
     Spade,
     Gmsh,
+    SpadeRegular,
+    #[serde(alias = "SpadeAdaptive")]
+    SpadeFront,
+    SpadeSupports,
 }
 impl Backend {
     pub fn label(self) -> &'static str {
         match self {
             Self::Spade => "Spade",
             Self::Gmsh => "Gmsh",
+            Self::SpadeRegular => "Регулярная (тест)",
+            Self::SpadeFront => "От границ (тест)",
+            Self::SpadeSupports => "От опор",
         }
+    }
+
+    pub fn experimental_quads(self) -> bool {
+        self == Self::SpadeRegular || self.advancing_front()
+    }
+
+    pub fn advancing_front(self) -> bool {
+        matches!(self, Self::SpadeFront | Self::SpadeSupports)
     }
 }
 #[cfg(test)]
@@ -523,6 +538,7 @@ mod tests {
                     backend: Backend::Gmsh,
                     merge: true,
                     optimise: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -641,6 +657,7 @@ mod tests {
                 backend: Backend::Gmsh,
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
         )
         .unwrap();

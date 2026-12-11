@@ -79,6 +79,10 @@ impl App {
         if !self.show_results || !(17..=22).contains(&self.result_field) {
             return;
         }
+        if self.beam_diagrams.enabled() {
+            self.paint_beam_diagrams(painter, rect);
+            return;
+        }
         let Some(shell) = self.selected_result().and_then(|r| r.shell.as_ref()) else {
             return;
         };
@@ -149,11 +153,30 @@ impl App {
                     let p = std::array::from_fn(|i| {
                         beam.points[0][i] + t * (beam.points[1][i] - beam.points[0][i])
                     });
-                    let at = self.camera.screen(p, rect);
-                    if !rect.contains(at) || occupied.iter().any(|r: &Rect| r.contains(at)) {
+                    let mut at = self.camera.screen(p, rect);
+                    let value = section[component] * self.force_result_factor();
+                    if self.beam_diagrams.enabled() {
+                        if let Some(direction) =
+                            beam_diagrams::plan_direction(beam.points, component)
+                        {
+                            let offset = value * self.beam_diagrams.gain(range);
+                            at = self.camera.screen(
+                                [p[0] + direction[0] * offset, p[1] + direction[1] * offset],
+                                rect,
+                            );
+                        }
+                    }
+                    if !rect.contains(at)
+                        || occupied.iter().any(|r: &Rect| {
+                            if self.beam_diagrams.enabled() {
+                                r.expand(22.).contains(at)
+                            } else {
+                                r.contains(at)
+                            }
+                        })
+                    {
                         continue;
                     }
-                    let value = section[component] * self.force_result_factor();
                     if scale.color(value, range).is_none() {
                         continue;
                     }

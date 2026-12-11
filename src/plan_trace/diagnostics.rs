@@ -2,6 +2,7 @@
 use super::*;
 #[path = "scene_diagnostics.rs"]
 mod scan;
+const REPORT_LIMIT: usize = 1000;
 pub(super) struct State {
     open: bool,
     issues: Vec<scan::Issue>,
@@ -24,6 +25,13 @@ impl Default for State {
         }
     }
 }
+
+impl State {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 fn number_after(text: &str, marker: &str) -> Option<u64> {
     text.match_indices(marker).find_map(|(i, _)| {
         text[i + marker.len()..]
@@ -125,6 +133,12 @@ impl App {
             .collect();
         let step = self.mesh_size;
         let gap = self.diagnostics.gap_mm;
+        let rigid_conflicts = self
+            .fe_mesh
+            .as_ref()
+            .and_then(|m| m.building.as_ref())
+            .map(|d| d.rigid_alignment.conflicts.clone())
+            .unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.diagnostics.input = input.clone();
@@ -133,10 +147,16 @@ impl App {
         self.diagnostics.message = "Проверка всей схемы…".into();
         crate::plan_trace::platform::spawn(move || {
             let result = std::panic::catch_unwind(|| {
-                let mut issues = scan::find(&input, &heights, step)?;
-                issues.extend(scan::nearby(&input, &heights, step, gap)?);
-                issues.truncate(1000);
-                Ok(issues)
+                let mut issues = rigid_conflicts.into_iter().map(|(column, point)| scan::Issue {
+                    ids: vec![column],
+                    points: vec![point],
+                    message: format!("АЖТ колонны {column}: несколько вариантов привязки у X={:.3}, Y={:.3}, Z={:.3} мм", point[0], point[1], point[2]),
+                }).collect::<Vec<_>>();
+                issues.extend(scan::find(&input, &heights, step)?);
+                issues.truncate(REPORT_LIMIT);
+                let mut gaps = scan::nearby(&input, &heights, step, gap)?;
+                gaps.extend(issues);
+                Ok(gaps)
             })
             .unwrap_or_else(|_| Err("Ошибка проверки геометрии объектов".into()));
             let _ = tx.send(result);
@@ -190,7 +210,7 @@ impl App {
                     });ui.separator();
                 }
             });
-            if self.diagnostics.issues.len()>=1000{ui.label("Показаны первые 1000 проблем.");}
+            if self.diagnostics.issues.len()>=REPORT_LIMIT{ui.label("Лимит — 1000 зазоров и 1000 прочих замечаний.");}
         });
         self.diagnostics.open = open;
         if refresh {

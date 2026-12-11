@@ -809,6 +809,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -831,6 +832,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: false,
+                ..Default::default()
             },
         )
         .unwrap();

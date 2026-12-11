@@ -5,7 +5,7 @@ use crate::plan_trace::{
     loads::{Direction, ForceUnits, LoadCase, LoadType},
 };
 
-fn plate_app() -> App {
+pub(super) fn plate_app() -> App {
     let mut app = App::default();
     app.building.enabled = true;
     app.load_units = ForceUnits::KiloNewton;
@@ -24,7 +24,7 @@ fn plate_app() -> App {
     app
 }
 
-fn load(
+pub(super) fn load(
     app: &mut App,
     kind: Kind,
     direction: Direction,
@@ -546,7 +546,7 @@ fn lira_nodal_moments_keep_xyz_sign_units_cases_and_do_not_become_forces() {
     assert!(error.contains("нет узла КЭ"));
 }
 
-fn solve(app: &mut App) -> fem::shell::Scene {
+pub(super) fn solve(app: &mut App) -> fem::shell::Scene {
     app.sync_building_objects();
     app.sync_stiffness_sources();
     let mesh = crate::plan_trace::building_mesh::generate(
@@ -583,6 +583,135 @@ fn solve(app: &mut App) -> fem::shell::Scene {
     app.result_generation += 1;
     app.show_results = true;
     scene
+}
+
+#[test]
+fn released_truss_diagonals_match_axial_equilibrium_and_roundtrip_lir() {
+    use crate::plan_trace::stiffness::Family;
+    let mut app = plate_app();
+    app.mesh_size = 6000.;
+    let coordinates = [[0., 0., 0.], [4000., 0., 0.], [2000., 0., 2000.]];
+    let template = app.contours[0].clone();
+    app.contours.clear();
+    app.stiffnesses.contour_materials.clear();
+    let section = app.stiffnesses.add(
+        Family::Beam,
+        fem::element::Material {
+            e_mpa: 200000.,
+            nu: 0.3,
+            thickness_mm: 100.,
+            ..Default::default()
+        },
+    );
+    app.stiffnesses.entries.get_mut(&section).unwrap().width_mm = 100.;
+    for (i, [a, b]) in [[0, 1], [0, 2], [2, 1]].into_iter().enumerate() {
+        let [p, q] = [coordinates[a], coordinates[b]];
+        let id = i as u64 + 1;
+        let mut beam = Contour {
+            id,
+            kind: Kind::Beam,
+            support_open: true,
+            points: vec![[p[0], p[1]], [q[0], q[1]]],
+            ..template.clone()
+        };
+        beam.placement.beam_z_mm = Some(vec![p[2], q[2]]);
+        beam.placement.beam_releases = if i == 0 { [0; 2] } else { [48; 2] };
+        app.stiffnesses.assignments.insert(id, section);
+        app.contours.push(beam);
+    }
+    for (i, ([x, y, z], restraint_mask)) in coordinates.into_iter().zip([63, 62, 58]).enumerate() {
+        let mut restraint = Contour {
+            id: i as u64 + 4,
+            kind: Kind::PointRestraint,
+            restraint_mask,
+            points: vec![[x, y]],
+            ..template.clone()
+        };
+        restraint.placement.slab.offset_mm = z;
+        app.contours.push(restraint);
+    }
+    app.next_id = 7;
+    load(
+        &mut app,
+        Kind::LoadPoint,
+        Direction::Z,
+        false,
+        100.,
+        vec![[2000., 0.]],
+    );
+    let force = app.contours.last_mut().unwrap();
+    force.placement = template.placement;
+    force.placement.slab.offset_mm = 2000.;
+    let scene = solve(&mut app);
+    assert_eq!(scene.beams.len(), 3);
+    assert!(scene
+        .beams
+        .iter()
+        .all(|beam| beam.section.material.e_mpa == 200000.));
+    let apex = scene.xyz.iter().position(|&p| p == coordinates[2]).unwrap();
+    let case = &app.analysis.as_ref().unwrap().cases[0];
+    let shell = case.shell.as_ref().unwrap();
+    let expected = -(2. * 2f64.sqrt() + 1.) * 0.05;
+    let dz = shell.translations_mm[apex][2];
+    assert!(
+        (dz - expected).abs() < 1e-8,
+        "apex UZ={dz}, expected {expected}"
+    );
+    for forces in &shell.beam_forces {
+        let expected = if forces.id == 1 {
+            50.
+        } else {
+            -100. / 2f64.sqrt()
+        };
+        for [n, _, my, mz, _, _] in forces.ends {
+            assert!((n - expected).abs() < 1e-6 && my.abs() < 1e-6 && mz.abs() < 1e-6);
+        }
+    }
+    let mut nodal = vec![0.; scene.xyz.len()];
+    nodal[apex] = 100.;
+    let load = crate::plan_trace::lira_export::CaseLoads {
+        nodal,
+        nodal_moments: vec![],
+        components: vec![],
+        surface: vec![],
+        beam: vec![0.; 3],
+    };
+    let exported = crate::plan_trace::lira_export::encode(
+        &scene,
+        &[load],
+        &app.load_cases,
+        app.gravity,
+        "FEM truss",
+    )
+    .unwrap();
+    let binary =
+        lir_binary_writer::write_mesh_with_progress(&exported.text, "FEM truss", || Ok(()))
+            .unwrap();
+    let imported = lir_asp_parser::read_model(&binary).unwrap();
+    assert_eq!(imported.bar_end_releases.len(), 2);
+    assert!(imported.bar_end_releases.values().all(|&m| m == [48; 2]));
+    if let Some(dir) = std::env::var_os("MINI_FEM_TRUSS_REPORT") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project_snapshot()
+            .write(&dir.join("TrussFEM.slab.zip"))
+            .unwrap();
+        std::fs::write(dir.join("TrussFEM.txt"), exported.text).unwrap();
+        std::fs::write(dir.join("TrussFEM.lir"), binary).unwrap();
+        let f = shell
+            .beam_forces
+            .iter()
+            .map(|f| (f.id, f.ends))
+            .collect::<Vec<_>>();
+        std::fs::write(
+            dir.join("fem-results.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "apex_dz_mm": dz, "beam_ends": f, "vertical_balance_kn": case.balance_kn,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -704,6 +833,27 @@ fn area_load_components_match_solve_source_projection_and_fast_combinations() {
         let result = app.selected_result().unwrap();
         assert!((app.result_element_value(result, 0) - q).abs() < 1e-10);
     }
+}
+
+#[test]
+fn an_empty_load_component_has_no_mosaic_range_or_labels() {
+    let mut app = plate_app();
+    let points = app.contours[0].points.clone();
+    load(&mut app, Kind::LoadArea, Direction::X, false, 3., points);
+    solve(&mut app);
+    app.analysis = None;
+    app.analysis_input = None;
+    app.show_results = true;
+    app.result_field = 7;
+    app.load_result_direction = Direction::X;
+    app.sync_source_view();
+    assert!(app.result_range_cached().is_some());
+    assert!(!app.result_label_positions().is_empty());
+    app.load_result_direction = Direction::Z;
+    app.sync_source_view();
+    assert!(app.result_range_cached().is_none());
+    assert!(app.result_range_cached().is_none());
+    assert!(app.result_label_positions().is_empty());
 }
 
 #[test]

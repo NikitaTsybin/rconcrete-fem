@@ -4,6 +4,7 @@ use super::*;
 use eframe::egui_wgpu::{self, wgpu};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
+const LINE_DEPTH_BIAS: f32 = 0.00001;
 #[cfg(test)]
 thread_local! { static TEST_AUXILIARY: std::cell::RefCell<Option<Arc<Vec<Vertex>>>> = const { std::cell::RefCell::new(None) }; }
 #[cfg(test)]
@@ -49,9 +50,10 @@ pub(super) enum Layer {
     SelectedElements,
     Measurements,
     Auxiliary,
+    Hinges,
 }
 impl Layer {
-    const OVERLAYS: [Self; 17] = [
+    const OVERLAYS: [Self; 18] = [
         Self::Underlay,
         Self::Construction,
         Self::Editing,
@@ -69,6 +71,7 @@ impl Layer {
         Self::SelectedElements,
         Self::Measurements,
         Self::Auxiliary,
+        Self::Hinges,
     ];
 }
 struct Draw {
@@ -78,14 +81,14 @@ struct Draw {
     vertices: Arc<Vec<Vertex>>,
 }
 const SHADER: &str = r#"
-struct ScreenCamera { transform:vec4<f32>, planes:array<vec4<f32>,12> };
+struct ScreenCamera { transform:vec4<f32>, planes:array<vec4<f32>,14> };
 @group(0) @binding(0) var<uniform> camera:ScreenCamera;
 struct Output { @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32>, @location(1) clip_position:vec4<f32> };
 @vertex fn vs_main(@location(0) p:vec3<f32>,@location(1) c:vec4<f32>,@location(2) offset:vec3<f32>)->Output {
     var o:Output;o.position=vec4<f32>(p.xy*camera.transform.xy+camera.transform.zw+offset.xy,p.z+offset.z/camera.transform.x,1.0);o.color=c;o.clip_position=o.position;return o;
 }
 fn clipped(p:vec4<f32>)->bool {
-    for(var i=0u;i<12u;i++) {
+    for(var i=0u;i<14u;i++) {
         let plane=camera.planes[i];
         if all(plane.xyz==vec3<f32>(0.0)) {break;}
         if dot(plane,p)<-0.000001 {return true;}
@@ -119,6 +122,43 @@ pub(super) fn clips() -> ClipPlanes {
     CLIPS.with(|c| c.get())
 }
 thread_local! {static CLIP_DEPTH:std::cell::Cell<Option<(Rect,f64,f64)>>=const{std::cell::Cell::new(None)};}
+
+#[derive(Clone, Copy)]
+pub(super) struct Bounds {
+    far: f64,
+    near: f64,
+}
+
+impl Bounds {
+    pub(super) const EMPTY: Self = Self {
+        far: f64::INFINITY,
+        near: f64::NEG_INFINITY,
+    };
+
+    pub(super) fn include(&mut self, depth: f64) {
+        self.far = self.far.min(depth);
+        self.near = self.near.max(depth);
+    }
+
+    pub(super) fn extend(&mut self, depths: impl IntoIterator<Item = f64>) {
+        for depth in depths {
+            self.include(depth);
+        }
+    }
+
+    pub(super) fn pad(&mut self, margin: f64) {
+        if margin > 0. && margin.is_finite() && self.far.is_finite() && self.near.is_finite() {
+            self.far -= margin;
+            self.near += margin;
+        }
+    }
+
+    // Existing overlay builders accept projected samples. Two extrema are enough.
+    pub(super) fn samples(self) -> [(Pos2, f64); 2] {
+        [(Pos2::ZERO, self.far), (Pos2::ZERO, self.near)]
+    }
+}
+
 pub(super) fn set_clip_depth(rect: Rect, p: &[(Pos2, f64)]) {
     let near = p.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
     let far = p.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
@@ -210,6 +250,14 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     let Some(state) = &cc.wgpu_render_state else {
         return;
     };
+    state
+        .renderer
+        .write()
+        .callback_resources
+        .insert(CadWorldGpu {
+            format: state.target_format,
+            items: BTreeMap::new(),
+        });
     #[cfg(not(target_arch = "wasm32"))]
     {
         let adapter = format!("{:?}", state.adapter.get_info());
@@ -262,8 +310,11 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
         )));
 }
 fn new_world_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> WorldGpu {
+    new_world_gpu_kind(device, format, false)
+}
+fn new_world_gpu_kind(device: &wgpu::Device, format: wgpu::TextureFormat, cad: bool) -> WorldGpu {
     let shader=SHADER
-        .replace("@group(0) @binding(0) var<uniform> camera:ScreenCamera;", "struct WorldCamera { matrix:mat4x4<f32>, edge:vec4<f32>,planes:array<vec4<f32>,12> }; @group(0) @binding(0) var<uniform> camera:WorldCamera;")
+        .replace("@group(0) @binding(0) var<uniform> camera:ScreenCamera;", "struct WorldCamera { matrix:mat4x4<f32>, edge:vec4<f32>,planes:array<vec4<f32>,14> }; @group(0) @binding(0) var<uniform> camera:WorldCamera;")
         .replace("vec4<f32>(p.xy*camera.transform.xy+camera.transform.zw+offset.xy,p.z+offset.z/camera.transform.x,1.0)","world_position(p,offset)");
     let shader = format!(
         r#"
@@ -284,13 +335,17 @@ fn world_position(p:vec3<f32>, offset:vec3<f32>)->vec4<f32> {{
             clip.x+=-tangent.y/length_px*camera.edge.y*thickness;
             clip.y+=tangent.x/length_px*camera.edge.z*thickness;
         }}
-        clip.z-=select(0.00002,0.00001,source);
+        if camera.edge.w >= -0.5 {{ clip.z-=select(0.00002,0.00001,source); }}
     }}
+    if camera.edge.w < -0.5 {{ clip.z-=0.00001; }}
     return clip;
 }}
 {shader}
 "#,
-        shader = shader
+        shader = shader.replace(
+            "o.clip_position=o.position;",
+            "o.clip_position=o.position;if camera.edge.w < -0.5 {o.clip_position.z+=0.00001;}"
+        )
     );
     let filtered = |condition: &str| {
         shader
@@ -308,7 +363,7 @@ fn world_position(p:vec3<f32>, offset:vec3<f32>)->vec4<f32> {{
         format,
         &filtered("v.color.a < 0.999"),
         &[0.; (5 + MAX_PLANES) * 4],
-        false,
+        cad,
     );
     let transparent = make_gpu(
         device,
@@ -521,7 +576,11 @@ pub(super) fn paint_layer(
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             Draw {
-                clips: clips(),
+                clips: if matches!(lane, Layer::Underlay | Layer::Measurements) {
+                    super::sections::depth_biased_clips(clips(), LINE_DEPTH_BIAS)
+                } else {
+                    clips()
+                },
                 lane,
                 vertices,
                 transform: [1., 1., 0., 0.],
@@ -581,8 +640,13 @@ impl EdgeBuffers {
 }
 
 struct DeformationGpu(WorldGpu);
+struct CadWorldGpu {
+    format: wgpu::TextureFormat,
+    items: BTreeMap<u64, WorldGpu>,
+}
 struct ExtraGpu(BTreeMap<Layer, Gpu>);
 struct WorldDraw {
+    cad: Option<u64>,
     clips: ClipPlanes,
     deformation: bool,
     edge_scale: f32,
@@ -600,7 +664,13 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         _: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        let gpu = if self.deformation {
+        let gpu = if let Some(id) = self.cad {
+            resources.get_mut::<CadWorldGpu>().map(|r| {
+                r.items
+                    .entry(id)
+                    .or_insert_with(|| new_world_gpu_kind(device, r.format, true))
+            })
+        } else if self.deformation {
             resources.get_mut::<DeformationGpu>().map(|r| &mut r.0)
         } else {
             resources.get_mut::<WorldGpu>()
@@ -619,7 +689,11 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         camera[4][0] = self.edge_scale;
         camera[4][1] = self.pixel[0];
         camera[4][2] = self.pixel[1];
-        camera[4][3] = self.deformation as u8 as f32;
+        camera[4][3] = if self.cad.is_some() {
+            -1.
+        } else {
+            self.deformation as u8 as f32
+        };
         camera[5..].copy_from_slice(&self.clips);
         queue.write_buffer(&gpu.uniform, 0, bytemuck::cast_slice(&camera));
         queue.write_buffer(&transparent.uniform, 0, bytemuck::cast_slice(&camera));
@@ -655,7 +729,11 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         if self.vertices.is_empty() && self.edges.as_ref().is_none_or(|e| e.is_empty()) {
             return;
         }
-        let gpu = if self.deformation {
+        let gpu = if let Some(id) = self.cad {
+            resources
+                .get::<CadWorldGpu>()
+                .and_then(|r| r.items.get(&id))
+        } else if self.deformation {
             resources.get::<DeformationGpu>().map(|r| &r.0)
         } else {
             resources.get::<WorldGpu>()
@@ -681,6 +759,13 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         for (buffer, count) in &gpu.chunks {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
+        }
+        if let Some(indices) = edges.indices.as_ref().filter(|_| self.edges.is_some()) {
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+            for (buffer, count) in &edges.vertices {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw_indexed(0..*count, 0, 0..1);
+            }
         }
     }
 }
@@ -716,6 +801,7 @@ pub(super) fn paint_world(
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             WorldDraw {
+                cad: None,
                 clips: clips(),
                 deformation: false,
                 vertices: geometry.faces.clone(),
@@ -741,6 +827,7 @@ pub(super) fn paint_deformation(
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             WorldDraw {
+                cad: None,
                 clips: clips(),
                 deformation: true,
                 vertices,
@@ -748,6 +835,59 @@ pub(super) fn paint_deformation(
                 matrix,
                 edge_scale: amplitude,
                 pixel: [0.; 2],
+            },
+        ));
+    }
+}
+struct CadCleanup(Vec<u64>);
+impl egui_wgpu::CallbackTrait for CadCleanup {
+    fn prepare(
+        &self,
+        _: &wgpu::Device,
+        _: &wgpu::Queue,
+        _: &egui_wgpu::ScreenDescriptor,
+        _: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(gpu) = resources.get_mut::<CadWorldGpu>() {
+            gpu.items.retain(|id, _| self.0.contains(id));
+        }
+        vec![]
+    }
+    fn paint(
+        &self,
+        _: egui::PaintCallbackInfo,
+        _: &mut wgpu::RenderPass<'static>,
+        _: &egui_wgpu::CallbackResources,
+    ) {
+    }
+}
+pub(super) fn cad_cleanup(painter: &egui::Painter, rect: Rect, ids: Vec<u64>) {
+    painter.add(egui_wgpu::Callback::new_paint_callback(
+        rect,
+        CadCleanup(ids),
+    ));
+}
+pub(super) fn paint_cad(
+    painter: &egui::Painter,
+    rect: Rect,
+    id: u64,
+    geometry: Arc<spatial_world::Geometry>,
+    matrix: [[f32; 4]; 4],
+) {
+    if (!geometry.faces.is_empty() || !geometry.edges.is_empty()) && rect.is_positive() {
+        let ppp = painter.ctx().pixels_per_point();
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            WorldDraw {
+                cad: Some(id),
+                clips: clips(),
+                deformation: false,
+                edge_scale: ppp,
+                pixel: [1. / (rect.width() * ppp), 1. / (rect.height() * ppp)],
+                vertices: geometry.faces.clone(),
+                edges: Some(geometry.edges.clone()),
+                matrix,
             },
         ));
     }
@@ -865,9 +1005,9 @@ impl Builder {
             (b.0 - n, b.1),
             (a.0 - n, a.1),
         ];
-        self.triangle([quad[0], quad[1], quad[2]], ink, 0.00001);
-        self.triangle([quad[0], quad[2], quad[3]], ink, 0.00001);
-        self.anchor_recent(6, &[a, b, b, a, b, a], 0.00001);
+        self.triangle([quad[0], quad[1], quad[2]], ink, LINE_DEPTH_BIAS);
+        self.triangle([quad[0], quad[2], quad[3]], ink, LINE_DEPTH_BIAS);
+        self.anchor_recent(6, &[a, b, b, a, b, a], LINE_DEPTH_BIAS);
     }
     pub fn line_on_face(
         &mut self,
@@ -898,9 +1038,9 @@ impl Builder {
             (at, p.1 + a * (q.1 - p.1) + b * (r.1 - p.1))
         };
         let quad = [z(a.0 + n), z(b.0 + n), z(b.0 - n), z(a.0 - n)];
-        self.triangle([quad[0], quad[1], quad[2]], ink, 0.00001);
-        self.triangle([quad[0], quad[2], quad[3]], ink, 0.00001);
-        self.anchor_recent(6, &[a, b, b, a, b, a], 0.00001);
+        self.triangle([quad[0], quad[1], quad[2]], ink, LINE_DEPTH_BIAS);
+        self.triangle([quad[0], quad[2], quad[3]], ink, LINE_DEPTH_BIAS);
+        self.anchor_recent(6, &[a, b, b, a, b, a], LINE_DEPTH_BIAS);
     }
     pub fn marker(&mut self, point: (Pos2, f64), xy: bool) {
         let ink = if xy {
@@ -1135,6 +1275,7 @@ mod gpu_tests {
                 [0., 0., 0., 1.],
             ];
             let world = WorldDraw {
+                cad: None,
                 edges: None,
                 clips: test_clips,
                 deformation: false,
@@ -1161,6 +1302,7 @@ mod gpu_tests {
             auxiliary.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             world.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             let rotated = WorldDraw {
+                cad: None,
                 edges: None,
                 clips: test_clips,
                 deformation: false,
@@ -1176,6 +1318,33 @@ mod gpu_tests {
             };
             rotated.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             assert_eq!(resources.get::<WorldGpu>().unwrap().0.uploads, 1);
+            resources.insert(CadWorldGpu {
+                format,
+                items: BTreeMap::new(),
+            });
+            let cad = WorldDraw {
+                cad: Some(17),
+                edges: None,
+                clips: test_clips,
+                deformation: false,
+                edge_scale: 1.,
+                pixel: [1. / 64.; 2],
+                vertices: world.vertices.clone(),
+                matrix: identity,
+            };
+            cad.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            let moved_cad = WorldDraw {
+                matrix: rotated.matrix,
+                ..cad
+            };
+            moved_cad.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            assert_eq!(
+                resources.get::<CadWorldGpu>().unwrap().items[&17].0.uploads,
+                1,
+                "CAD camera/placement change must reuse its vector buffer"
+            );
+            CadCleanup(vec![]).prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            assert!(resources.get::<CadWorldGpu>().unwrap().items.is_empty());
             world.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             draw.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             let moved = Draw {

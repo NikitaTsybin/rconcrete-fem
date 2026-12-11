@@ -9,7 +9,18 @@ pub(super) fn encode(
     materials: Option<&BTreeMap<u64, stiffness::Entry>>,
     loads: Option<&LoadExport>,
 ) -> Result<Export, String> {
-    let original = super::encode(all, heights, materials, loads)?;
+    encode_with_rigid(all, heights, materials, loads, &RigidExport::default())
+}
+pub(super) fn encode_with_rigid(
+    all: &[Contour],
+    heights: &BTreeMap<u64, Vec<f64>>,
+    materials: Option<&BTreeMap<u64, stiffness::Entry>>,
+    loads: Option<&LoadExport>,
+    rigid: &RigidExport,
+) -> Result<Export, String> {
+    let original = super::encode_with_rigid(all, heights, materials, loads, rigid)?;
+    let mut catalog = MaterialCatalog::build(all, materials, loads)?;
+    rigid.extend_catalog(&mut catalog)?;
     let mut text = String::from(include_str!("plaxis_python_runtime.py"));
     text.push_str("\n# Generated model commands\n");
     let mut skipping = false;
@@ -42,28 +53,14 @@ pub(super) fn encode(
                             .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>();
-                if let Some(lib) = materials {
-                    let entry = &lib[&id];
-                    let gamma = loads.map_or(0., |l| {
-                        entry
-                            .material
-                            .weight
-                            .in_units(loads::ForceUnits::KiloNewton, l.gravity)
-                            * l.weight_factor
-                    });
-                    let mut commands = String::new();
-                    material_commands(&mut commands, entry, id, gamma)?;
-                    for cmd in commands.lines().filter(|l| !l.starts_with('#')) {
-                        writeln!(text, "_exec({})", serde_json::to_string(cmd).unwrap()).unwrap();
-                    }
-                }
                 writeln!(
                     text,
-                    "_slab({}, {}, {}, {})",
+                    "_slab({}, {}, {}, {}, {})",
                     id,
                     serde_json::to_string(&outer).unwrap(),
                     serde_json::to_string(&holes).unwrap(),
-                    if materials.is_some() { "True" } else { "False" }
+                    if materials.is_some() { "True" } else { "False" },
+                    catalog.indices.get(&id).copied().unwrap_or(-1)
                 )
                 .unwrap();
                 skipping = true;
@@ -76,7 +73,7 @@ pub(super) fn encode(
             writeln!(text, "_exec({})", serde_json::to_string(line).unwrap()).unwrap();
         }
     }
-    text.push_str("\nprint('Rconcrete FEM import finished. Verify geometry, beam axes and phase activation before calculation.')\n");
+    text.push_str("\nprint('Rconcrete FEM import finished. Verify geometry, material shear/torsion properties and phase activation before calculation.')\n");
     text.push_str("\n_pause()\n");
     Ok(Export { text, ..original })
 }

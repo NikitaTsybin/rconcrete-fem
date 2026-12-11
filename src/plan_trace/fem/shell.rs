@@ -133,6 +133,7 @@ pub struct Scene {
 }
 #[derive(Clone)]
 pub struct BeamGeometry {
+    pub end_releases: [u8; 2],
     pub rigid_offset_mm: [f64; 2],
     pub roll_angle_rad: f64,
     pub id: u64,
@@ -140,6 +141,23 @@ pub struct BeamGeometry {
     pub section: super::beam::Section,
 }
 impl BeamGeometry {
+    fn kernel(
+        &self,
+        xyz: &[V3],
+        theory: super::beam::Theory,
+    ) -> Result<super::beam::Element, String> {
+        let [a, b] = self.nodes.map(|n| xyz[n]);
+        let mut kernel =
+            super::beam::Element::spatial_with_theory(a, b, self.section.clone(), theory)?;
+        let (sin, cos) = self.roll_angle_rad.sin_cos();
+        let [x, y, z] = kernel.basis;
+        kernel.basis = [
+            x,
+            std::array::from_fn(|i| cos * y[i] + sin * z[i]),
+            std::array::from_fn(|i| -sin * y[i] + cos * z[i]),
+        ];
+        Ok(kernel)
+    }
     /// Global rigid arm, from the mesh node to the elastic axis, in mm.
     pub fn rigid_arm(&self, xyz: &[[f64; 3]]) -> Result<[f64; 3], String> {
         if self
@@ -242,12 +260,49 @@ impl Scene {
         let offsets = all
             .iter()
             .filter(|c| matches!(c.kind, Kind::Beam | Kind::Column))
-            .map(|c| (c.id, &c.placement))
+            .map(|c| (c.id, c))
             .collect::<BTreeMap<_, _>>();
-        for beam in &mut self.beams {
-            if let Some(p) = offsets.get(&beam.id) {
-                p.validate()?;
-                beam.rigid_offset_mm = p.rigid_yz_mm;
+        let mut ends = BTreeMap::<u64, [Option<(f64, usize, usize)>; 2]>::new();
+        for (i, beam) in self.beams.iter_mut().enumerate() {
+            if let Some(c) = offsets.get(&beam.id) {
+                c.placement.validate()?;
+                beam.rigid_offset_mm = c.placement.rigid_yz_mm;
+                beam.end_releases = [0; 2];
+                for (end, mask) in c.placement.beam_releases.into_iter().enumerate() {
+                    if mask == 0 || c.points.is_empty() {
+                        continue;
+                    }
+                    let index = if end == 0 { 0 } else { c.points.len() - 1 };
+                    let [x, y] = c.points[index];
+                    let current = &mut ends.entry(c.id).or_default()[end];
+                    for (local, node) in beam.nodes.into_iter().enumerate() {
+                        let q = self.xyz[node];
+                        let distance = if c.kind == Kind::Column {
+                            if end == 0 {
+                                q[2]
+                            } else {
+                                -q[2]
+                            }
+                        } else {
+                            (x - q[0]).powi(2)
+                                + (y - q[1]).powi(2)
+                                + c.placement
+                                    .beam_z_mm
+                                    .as_ref()
+                                    .map_or(0., |z| (z[index] - q[2]).powi(2))
+                        };
+                        if current.is_none_or(|(old, _, _)| distance < old) {
+                            *current = Some((distance, i, local));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, ends) in ends {
+            for (end, result) in ends.into_iter().enumerate() {
+                if let Some((_, i, local)) = result {
+                    self.beams[i].end_releases[local] |= offsets[&id].placement.beam_releases[end];
+                }
             }
         }
         Ok(())
@@ -533,6 +588,7 @@ pub fn scene(
                     [edge[1], edge[0]]
                 };
                 s.beams.push(BeamGeometry {
+                    end_releases: [0; 2],
                     rigid_offset_mm: [0.; 2],
                     roll_angle_rad: beam.column_angle,
                     id: beam.id,
@@ -620,6 +676,7 @@ pub fn scene(
                                 }
                             } else {
                                 s.beams.push(BeamGeometry {
+                                    end_releases: [0; 2],
                                     rigid_offset_mm: [0.; 2],
                                     roll_angle_rad: beam.column_angle,
                                     id: beam.id,
@@ -870,23 +927,31 @@ fn scatter(r: &Row, v: f64, f: &mut [f64]) {
         super::cut_forces::load(i, a * v);
     }
 }
-fn rotation_rows(normals: &[V3], next: &mut usize) -> [Row; 3] {
-    if normals.is_empty() {
-        return std::array::from_fn(|_| vec![]);
-    }
-    let n = normals[0];
-    let nonparallel = normals.iter().any(|v| dot(n, *v).abs() < 1. - 1e-8);
-    let axes = if nonparallel {
-        vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
-    } else {
-        let axis = if n[0].abs() < 0.8 {
-            [1., 0., 0.]
+fn rotation_rows(normals: &[V3], attached: &[V3], next: &mut usize) -> [Row; 3] {
+    const CARTESIAN: [V3; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let mut axes = Vec::new();
+    if let Some(&n) = normals.first() {
+        if normals.iter().any(|v| dot(n, *v).abs() < 1. - 1e-8) {
+            axes.extend(CARTESIAN);
         } else {
-            [0., 1., 0.]
-        };
-        let t = unit(cross(n, axis));
-        vec![t, cross(n, t)]
-    };
+            let t = unit(cross(n, CARTESIAN[usize::from(n[0].abs() >= 0.8)]));
+            axes.extend([t, cross(n, t)]);
+        }
+    }
+    for &axis in attached {
+        if axes.len() == 3 {
+            break;
+        }
+        let residual = axes
+            .iter()
+            .fold(axis, |v, &u| sub(v, u.map(|x| x * dot(u, v))));
+        if dot(residual, residual) > 1e-16 {
+            axes.push(unit(residual));
+        }
+    }
+    if axes.len() == 3 {
+        axes.copy_from_slice(&CARTESIAN);
+    }
     let mut rows: [Row; 3] = std::array::from_fn(|_| vec![]);
     for axis in axes {
         let id = *next;
@@ -1017,6 +1082,7 @@ fn build_with_rigid(
     let plate_normals = normals.clone();
     let mut has_beam = vec![false; scene.xyz.len()];
     let mut has_nonvertical_beam = vec![false; scene.xyz.len()];
+    let mut attached_rotations = vec![vec![]; scene.xyz.len()];
     for beam in &scene.beams {
         let axis = sub(scene.xyz[beam.nodes[1]], scene.xyz[beam.nodes[0]]);
         let tangent = unit(axis);
@@ -1025,9 +1091,32 @@ fn build_with_rigid(
         } else {
             [0., 1., 0.]
         };
-        for &node in &beam.nodes {
+        let release_basis = if beam.end_releases.iter().any(|mask| mask & 56 != 0) {
+            Some((
+                beam.kernel(&scene.xyz, beam_theory)?.basis,
+                beam.rigid_arm(&scene.xyz)?,
+            ))
+        } else {
+            None
+        };
+        for (end, &node) in beam.nodes.iter().enumerate() {
             has_beam[node] = true;
             has_nonvertical_beam[node] |= axis[0].hypot(axis[1]) >= 1e-6;
+            let mask = beam.end_releases[end];
+            if let Some((basis, arm)) = release_basis.filter(|_| mask & 56 != 0) {
+                for (i, axis) in basis.into_iter().enumerate() {
+                    if mask & (8 << i) == 0 {
+                        attached_rotations[node].push(axis);
+                    }
+                    if mask & (1 << i) == 0 && arm != [0.; 3] {
+                        let rotation = cross(arm, axis);
+                        if dot(rotation, rotation) > 1e-18 {
+                            attached_rotations[node].push(unit(rotation));
+                        }
+                    }
+                }
+                continue;
+            }
             normals[node].push(tangent);
             // A standalone frame node needs all three rotations, including
             // torsion. It is not a plate node with a redundant drilling DOF.
@@ -1079,7 +1168,7 @@ fn build_with_rigid(
         .enumerate()
         .map(|(node, ns)| {
             let Some(neighbours) = drilling_neighbours.remove(&node) else {
-                return rotation_rows(ns, &mut next);
+                return rotation_rows(ns, &attached_rotations[node], &mut next);
             };
             let plate = &plate_normals[node];
             let normal = plate[0];
@@ -1103,9 +1192,9 @@ fn build_with_rigid(
             }
             let det = j[0] * j[2] - j[1] * j[1];
             if det <= 1e-20 {
-                return rotation_rows(ns, &mut next);
+                return rotation_rows(ns, &attached_rotations[node], &mut next);
             }
-            let mut rows = rotation_rows(plate, &mut next);
+            let mut rows = rotation_rows(plate, &[], &mut next);
             let mut spin = BTreeMap::<usize, f64>::new();
             for n in neighbours {
                 let delta = sub(scene.xyz[n], scene.xyz[node]);
@@ -1222,30 +1311,22 @@ fn build_with_rigid(
     }
     let mut beams = vec![];
     for geometry in &scene.beams {
-        let points = geometry.nodes.map(|n| scene.xyz[n]);
-        let mut kernel = super::beam::Element::spatial_with_theory(
-            points[0],
-            points[1],
-            geometry.section.clone(),
-            beam_theory,
-        )?;
-        let (sin, cos) = geometry.roll_angle_rad.sin_cos();
-        let [x, y, z] = kernel.basis;
-        kernel.basis = [
-            x,
-            std::array::from_fn(|i| cos * y[i] + sin * z[i]),
-            std::array::from_fn(|i| -sin * y[i] + cos * z[i]),
-        ];
+        let kernel = geometry.kernel(&scene.xyz, beam_theory)?;
         let mut rows = vec![];
         let arm = geometry.rigid_arm(&scene.xyz)?.map(|v| v / 1000.);
-        for &node in &geometry.nodes {
-            for axis in kernel.basis {
-                let mut row = translation(node, axis);
-                row.extend(project(&rotations[node], cross(arm, axis)));
-                rows.push(row);
-            }
-            for axis in kernel.basis {
-                rows.push(project(&rotations[node], axis));
+        for (end, &node) in geometry.nodes.iter().enumerate() {
+            for direction in 0..6 {
+                let axis = kernel.basis[direction % 3];
+                if geometry.end_releases[end] & (1 << direction) != 0 {
+                    rows.push(vec![(next, 1.)]);
+                    next += 1;
+                } else if direction < 3 {
+                    let mut row = translation(node, axis);
+                    row.extend(project(&rotations[node], cross(arm, axis)));
+                    rows.push(row);
+                } else {
+                    rows.push(project(&rotations[node], axis));
+                }
             }
         }
         let dofs = rows
@@ -1460,11 +1541,13 @@ fn prepare_load(
     let mut f = vec![0.; ndof];
     let mut pressure = vec![0.; mesh.elements.len()];
     let mut pressure_xy = vec![[0.; 2]; mesh.elements.len()];
+    let (sources, member_lines) =
+        super::beam_line_loads::extract(mesh, scene, index, all, case, g)?;
     use element_actions::LoadEvent;
     element_actions::visit_loads(
         mesh,
         scene,
-        all,
+        &sources,
         case,
         index,
         owner,
@@ -1543,7 +1626,9 @@ fn prepare_load(
     super::cut_forces::active(usize::MAX);
     let beam_loads = beams
         .iter()
-        .map(|beam| {
+        .enumerate()
+        .map(|(i, beam)| {
+            let mut world = member_lines[i];
             if case.kind == LoadType::SelfWeight {
                 let value = beam
                     .kernel
@@ -1552,10 +1637,9 @@ fn prepare_load(
                     .weight
                     .in_units(ForceUnits::KiloNewton, g)
                     * beam.kernel.section.area();
-                beam.kernel.uniform_load([0., 0., -value])
-            } else {
-                [0.; 12]
+                world[2] -= value;
             }
+            beam.kernel.uniform_load(world)
         })
         .collect::<Vec<_>>();
     for (beam, load) in beams.iter().zip(&beam_loads) {
@@ -2729,6 +2813,7 @@ mod tests {
             fixed_rotations: Default::default(),
             support_nodes: Default::default(),
             beams: vec![BeamGeometry {
+                end_releases: [0; 2],
                 id: 1,
                 nodes: [0, 1],
                 section,

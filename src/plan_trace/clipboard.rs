@@ -1,9 +1,93 @@
 use super::*;
+#[cfg(test)]
+#[path = "editing_view_copy_tests.rs"]
+mod editing_view_copy_tests;
 use crate::plan_trace::fem::element::Material;
 use crate::plan_trace::stiffness::{Design, Entry, NamedMaterial};
 use rstar::{primitives::GeomWithData, RTree, AABB};
 use std::collections::{BTreeMap, BTreeSet};
 const PREFIX: &str = "mini-fem-slab-objects-v1\n";
+
+#[cfg(test)]
+mod space_type_copy_tests {
+    use super::*;
+    #[test]
+    fn space_copy_imports_shared_types_maps_cases_and_undo_does_not_leave_copies() {
+        let mut source = App::new_project();
+        source.building.enabled = true;
+        source.load_cases[0].name = "Нагрузка помещений".into();
+        let type_id = source.spaces.data.add("Офис".into());
+        source
+            .spaces
+            .data
+            .types
+            .get_mut(&type_id)
+            .unwrap()
+            .loads
+            .push(spaces::AreaLoad {
+                id: 1,
+                case: Some(source.load_cases[0].id),
+                magnitude: crate::plan_trace::loads::Magnitude {
+                    value: 0.24,
+                    units: crate::plan_trace::loads::ForceUnits::TonForce,
+                },
+            });
+        source.begin(Kind::Space);
+        source.choose_tool(Tool::Rectangle);
+        source.sketch_click([0., 0.], false);
+        source.sketch_click([4000., 3000.], false);
+        source.cancel();
+        source.contours[0].placement.space_type_id = Some(type_id);
+        source.select_only(Some(source.contours[0].id));
+        let bundle = source.copy_bundle().unwrap();
+        let mut target = App::new_project();
+        target.building.enabled = true;
+        target.spaces.data.add("Другой тип".into());
+        target.load_cases[0].name = "Другое загружение".into();
+        let mut case = crate::plan_trace::loads::LoadCase::new(7);
+        case.name = "Нагрузка помещений".into();
+        target.load_cases.push(case);
+        target.start_paste(bundle.clone(), None).unwrap();
+        target.commit_paste([10000., 0.]).unwrap();
+        target.sync_space_loads().unwrap();
+        let assigned = target
+            .contours
+            .iter()
+            .find(|c| c.kind == Kind::Space)
+            .unwrap()
+            .placement
+            .space_type_id
+            .unwrap();
+        assert_ne!(assigned, type_id);
+        assert_eq!(target.spaces.data.types[&assigned].loads[0].case, Some(7));
+        target.start_paste(bundle, None).unwrap();
+        target.commit_paste([20000., 0.]).unwrap();
+        target.sync_space_loads().unwrap();
+        assert_eq!(target.spaces.data.types.len(), 2);
+        assert_eq!(
+            target
+                .contours
+                .iter()
+                .filter(|c| c.kind == Kind::Space)
+                .count(),
+            2
+        );
+        target.undo();
+        target.sync_space_loads().unwrap();
+        assert_eq!(
+            target
+                .contours
+                .iter()
+                .filter(|c| c.kind == Kind::Space)
+                .count(),
+            1
+        );
+        target.undo();
+        target.sync_space_loads().unwrap();
+        assert!(target.contours.is_empty());
+        assert_eq!(target.spaces.data.types.len(), 1);
+    }
+}
 
 #[cfg(test)]
 mod common_axis_copy_tests {
@@ -145,6 +229,16 @@ struct CopiedMaterial {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Bundle {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    world_heights: BTreeMap<u64, Vec<f64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    world_floors: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_base: Option<[f64; 3]>,
+    #[serde(default)]
+    space_types: BTreeMap<u64, spaces::SpaceType>,
+    #[serde(default)]
+    space_cases: BTreeMap<u64, String>,
     #[serde(default)]
     source_floor: Option<u64>,
     #[serde(default)]
@@ -170,6 +264,8 @@ pub(super) enum Operation {
     Place(Pending),
 }
 struct PastePlan {
+    owners: BTreeMap<u64, u64>,
+    space_types: Option<spaces::Data>,
     contours: Vec<Contour>,
     map: BTreeMap<u64, u64>,
     duplicates: BTreeMap<u64, u64>,
@@ -211,6 +307,18 @@ impl Bundle {
         }
         let mut data: Self =
             serde_json::from_str(json).map_err(|e| format!("Буфер объектов: {e}"))?;
+        if data
+            .view_base
+            .is_some_and(|p| p.iter().any(|v| !v.is_finite() || v.abs() > 1e12))
+            || data.world_heights.iter().any(|(id, z)| {
+                !data.contours.iter().any(|c| c.id == *id)
+                    || z.is_empty()
+                    || z.len() > 2
+                    || z.iter().any(|v| !v.is_finite() || v.abs() > 1e12)
+            })
+        {
+            return Err("Некорректные пространственные отметки буфера".into());
+        }
         if data.contours.is_empty()
             || data.contours.len() > 10000
             || data.base.iter().any(|v| !v.is_finite())
@@ -295,15 +403,19 @@ impl Bundle {
             }
         }
         if !data.named_designs.is_empty() {
-            let plates = data
+            let kinds = data
                 .contours
                 .iter()
-                .filter(|c| matches!(c.kind, Kind::Slab | Kind::Support))
-                .map(|c| c.id)
-                .collect::<BTreeSet<_>>();
+                .map(|c| (c.id, c.kind))
+                .collect::<BTreeMap<_, _>>();
             for (id, design) in &data.named_designs {
-                if design.bar || !plates.contains(id) || !data.properties.contains_key(id) {
-                    return Err("Некорректное конструирование пластины в буфере".into());
+                let compatible = kinds.get(id).is_some_and(|kind| match kind {
+                    Kind::Slab | Kind::Support => !design.bar,
+                    Kind::Beam | Kind::Column => design.bar,
+                    _ => false,
+                });
+                if !compatible || !data.properties.contains_key(id) {
+                    return Err("Некорректное конструирование в буфере".into());
                 }
                 design.settings.validate_source()?;
             }
@@ -599,15 +711,17 @@ impl App {
             .collect();
         let named_designs = contours
             .iter()
-            .filter(|c| {
-                matches!(c.kind, Kind::Slab | Kind::Support) && properties.contains_key(&c.id)
-            })
+            .filter(|c| properties.contains_key(&c.id))
             .filter_map(|c| {
                 let design = self.stiffnesses.design_id(c.id)?;
                 self.stiffnesses
                     .designs
                     .get(&design)
-                    .filter(|design| !design.bar)
+                    .filter(|design| match c.kind {
+                        Kind::Slab | Kind::Support => !design.bar,
+                        Kind::Beam | Kind::Column => design.bar,
+                        _ => false,
+                    })
                     .map(|design| (c.id, design.clone()))
             })
             .collect();
@@ -622,6 +736,39 @@ impl App {
             None
         };
         Some(Bundle {
+            world_floors: contours
+                .iter()
+                .map(|c| (c.id, self.building.owner(c.id)))
+                .collect(),
+            world_heights: contours
+                .iter()
+                .map(|c| {
+                    let mut heights = self.source_heights(c);
+                    if c.kind == Kind::Space {
+                        heights.extend(
+                            c.placement
+                                .space_top
+                                .map(|top| top.z(self.space_floor_extent(c.id))),
+                        );
+                    }
+                    (c.id, heights)
+                })
+                .collect(),
+            view_base: Some([
+                bounds[0] + (bounds[2] - bounds[0]) * 0.5,
+                bounds[1] + (bounds[3] - bounds[1]) * 0.5,
+                self.source_heights(&contours[0])[0],
+            ]),
+            space_types: contours
+                .iter()
+                .filter_map(|c| c.placement.space_type_id)
+                .filter_map(|id| self.spaces.data.types.get(&id).cloned().map(|t| (id, t)))
+                .collect(),
+            space_cases: self
+                .load_cases
+                .iter()
+                .map(|c| (c.id, c.name.clone()))
+                .collect(),
             preserve_load_cases: self.result_by_combinations,
             source_floor,
             properties,
@@ -680,6 +827,7 @@ impl App {
     }
     pub(super) fn copy_base_command(&mut self) {
         let Some(bundle) = self.copy_bundle() else {
+            self.status = "Выберите объекты исходной модели для копирования".into();
             return;
         };
         let parent = self.clipboard_target_parent();
@@ -694,9 +842,90 @@ impl App {
             repeat: true,
         }));
         self.status = "Укажите базовую точку копирования. Esc — отменить".into();
+        self.note_command(command_line::Command::Copy);
+    }
+
+    pub(super) fn command_copy_base(&self) -> Option<Option<Point>> {
+        match self.clipboard_op.as_ref()? {
+            Operation::Base(_) => Some(None),
+            Operation::Place(p) if p.repeat => Some(Some(
+                self.editing_view_frame()
+                    .zip(p.bundle.view_base)
+                    .map_or(p.bundle.base, |(view, point)| view.coords(point)),
+            )),
+            Operation::Place(_) => None,
+        }
+    }
+
+    pub(super) fn accept_typed_copy_point(&mut self, ctx: &egui::Context, point: Point) {
+        let view_point = self.editing_view_frame().map(|view| {
+            if let Some(Operation::Place(p)) = &self.clipboard_op {
+                if let Some(base) = p.bundle.view_base {
+                    let uv = view.coords(base);
+                    let shift = view.vector([point[0] - uv[0], point[1] - uv[1]]);
+                    self.editing_views.copy_delta = Some(shift);
+                    return std::array::from_fn(|i| base[i] + shift[i]);
+                }
+            }
+            view.point(point)
+        });
+        let target = view_point.map_or(point, |p| [p[0], p[1]]);
+        self.accept_copy_point(ctx, target, view_point);
+    }
+
+    fn accept_copy_point(
+        &mut self,
+        ctx: &egui::Context,
+        target: Point,
+        view_point: Option<[f64; 3]>,
+    ) {
+        let position = self
+            .editing_view_frame()
+            .zip(view_point)
+            .map_or(target, |(view, point)| view.coords(point));
+        if matches!(self.clipboard_op, Some(Operation::Base(_))) {
+            let Some(Operation::Base(mut pending)) = self.clipboard_op.take() else {
+                return;
+            };
+            pending.bundle.base = target;
+            if view_point.is_some() {
+                pending.bundle.view_base = view_point;
+            }
+            if let Ok(text) = pending.bundle.text() {
+                ctx.copy_text(text);
+            }
+            match self.start_paste(pending.bundle, pending.parent) {
+                Ok(()) => {
+                    if let Some(Operation::Place(p)) = &mut self.clipboard_op {
+                        p.repeat = true;
+                    }
+                    self.command_point_log("Базовая точка", position);
+                }
+                Err(error) => {
+                    self.command_log(&error);
+                    self.status = error;
+                }
+            }
+            return;
+        }
+        let log = self.command_copy_base().is_some();
+        match self.commit_paste(target) {
+            Ok(()) if log => {
+                self.command_point_log("Точка вставки", position);
+                self.command_log(self.status.clone());
+            }
+            Err(error) => {
+                if log {
+                    self.command_log(&error);
+                }
+                self.status = error;
+            }
+            _ => {}
+        }
     }
     fn paste_bundle(&mut self, data: Bundle, parent: Option<u64>) -> Result<(), String> {
-        let same_xy = self.building.enabled
+        let same_xy = self.editing_views.active.is_none()
+            && self.building.enabled
             && data
                 .source_floor
                 .is_some_and(|id| id != self.building.active);
@@ -719,6 +948,7 @@ impl App {
             .or_else(|| self.selected_slab())
     }
     fn start_paste(&mut self, bundle: Bundle, parent: Option<u64>) -> Result<(), String> {
+        self.editing_views.copy_delta = None;
         if bundle.contours.iter().any(|c| self.is_kind_locked(c.kind)) {
             return Err("Вставка заблокирована. Снимите блокировку соответствующих типов объектов или исходных данных".into());
         }
@@ -761,6 +991,45 @@ impl App {
             .map(|(i, c)| (c.id, start + i as u64))
             .collect::<BTreeMap<_, _>>();
         let mut candidates = bundle.moved(target)?;
+        let mut space_catalog = self.spaces.data.clone();
+        let mut space_map = BTreeMap::new();
+        for (&id, source) in &bundle.space_types {
+            let mut definition = source.clone();
+            for load in &mut definition.loads {
+                load.case = load
+                    .case
+                    .and_then(|key| {
+                        bundle.space_cases.get(&key).and_then(|name| {
+                            self.load_cases
+                                .iter()
+                                .find(|c| c.id == key && &c.name == name)
+                                .or_else(|| self.load_cases.iter().find(|c| &c.name == name))
+                        })
+                    })
+                    .map(|c| c.id);
+            }
+            let mapped = space_catalog
+                .types
+                .iter()
+                .find(|(_, t)| **t == definition)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| {
+                    let id = space_catalog.add(definition.name.clone());
+                    space_catalog.types.insert(id, definition);
+                    id
+                });
+            space_map.insert(id, mapped);
+        }
+        for c in &mut candidates {
+            if let Some(id) = c.placement.space_type_id {
+                c.placement.space_type_id = Some(
+                    *space_map
+                        .get(&id)
+                        .ok_or("В буфере отсутствует тип пространства")?,
+                );
+            }
+        }
+        space_catalog.validate(&self.load_cases)?;
         let preserve_load_cases = bundle.preserve_load_cases;
         if preserve_load_cases {
             if candidates
@@ -853,6 +1122,81 @@ impl App {
                 }
             }
         }
+        let mut owners = BTreeMap::new();
+        if let Some(delta) = self
+            .editing_views
+            .copy_delta
+            .filter(|_| self.editing_views.active.is_some())
+        {
+            for source in &bundle.contours {
+                let owner = bundle
+                    .world_floors
+                    .get(&source.id)
+                    .copied()
+                    .filter(|id| self.building.floors.iter().any(|f| f.id == *id))
+                    .unwrap_or(floor);
+                let extent = self.building.extent(owner);
+                owners.insert(map[&source.id], owner);
+                let candidate = candidates
+                    .iter_mut()
+                    .find(|c| c.id == map[&source.id])
+                    .unwrap();
+                let z = bundle
+                    .world_heights
+                    .get(&source.id)
+                    .filter(|z| !z.is_empty())
+                    .ok_or("Для вставки в вид скопируйте элементы заново")?;
+                let level = |old: model::LevelRef, value: f64| model::LevelRef {
+                    anchor: old.anchor,
+                    offset_mm: value
+                        - extent[if old.anchor == model::LevelAnchor::Bottom {
+                            0
+                        } else {
+                            1
+                        }],
+                };
+                if let Some(parent) = candidate.parent {
+                    if map.values().any(|id| *id == parent) {
+                        continue;
+                    }
+                    let host = self
+                        .contours
+                        .iter()
+                        .find(|c| c.id == parent)
+                        .ok_or("Не найден родитель вставляемого элемента")?;
+                    let host_z = self.source_heights(host)[0];
+                    if candidate.kind == Kind::WallOpening {
+                        candidate.placement.wall_opening_bottom_mm = z[0] + delta[2] - host_z;
+                    } else if (host_z - z[0] - delta[2]).abs() > 1e-6 {
+                        return Err("Высота вложенного элемента определяется родителем".into());
+                    }
+                    continue;
+                }
+                if candidate.kind == Kind::Axis {
+                    if delta[2].abs() > 1e-9 {
+                        return Err("Высота общих осей определяется текущим этажом".into());
+                    }
+                } else if matches!(
+                    candidate.kind,
+                    Kind::Column | Kind::Support | Kind::RigidLink
+                ) {
+                    candidate.placement.bottom = level(candidate.placement.bottom, z[0] + delta[2]);
+                    candidate.placement.top =
+                        level(candidate.placement.top, *z.last().unwrap() + delta[2]);
+                } else if let Some(zs) = &mut candidate.placement.beam_z_mm {
+                    for z in zs {
+                        *z += delta[2];
+                    }
+                } else {
+                    candidate.placement.slab = level(candidate.placement.slab, z[0] + delta[2]);
+                    if let (Some(top), Some(&world_top)) =
+                        (&mut candidate.placement.space_top, z.get(1))
+                    {
+                        *top = level(*top, world_top + delta[2]);
+                    }
+                }
+            }
+        }
         let existing_count = self.contours.len();
         let mut index = RTree::bulk_load(
             self.contours
@@ -861,7 +1205,8 @@ impl App {
                 .filter(|(_, c)| {
                     (c.kind == Kind::Axis
                         || !self.building.enabled
-                        || self.building.owner(c.id) == floor)
+                        || self.building.owner(c.id) == floor
+                        || owners.values().any(|f| *f == self.building.owner(c.id)))
                         && !c.points.is_empty()
                 })
                 .map(|(i, c)| GeomWithData::new(paste_index_point(c), i))
@@ -892,11 +1237,18 @@ impl App {
                 .filter(|&j| {
                     if j < existing_count {
                         let existing = &self.contours[j];
-                        same_paste_contour(c, existing)
+                        (c.kind == Kind::Axis
+                            || !self.building.enabled
+                            || self.building.owner(existing.id)
+                                == owners.get(&c.id).copied().unwrap_or(floor))
+                            && same_paste_contour(c, existing)
                             && bundle.matches_existing_properties(source, self, existing.id)
                     } else {
                         let j = j - existing_count;
-                        same_paste_contour(c, &candidates[j])
+                        (c.kind == Kind::Axis
+                            || owners.get(&c.id).copied().unwrap_or(floor)
+                                == owners.get(&candidates[j].id).copied().unwrap_or(floor))
+                            && same_paste_contour(c, &candidates[j])
                             && bundle.matches_staged_properties(source, bundle.contours[j].id)
                     }
                 })
@@ -926,12 +1278,22 @@ impl App {
                     crate::plan_trace::wall_openings::resolve(
                         c,
                         parent,
-                        parent.placement.wall(self.building.extent(floor)),
+                        parent.placement.wall(self.building.extent(
+                            owners.get(&parent.id).copied().unwrap_or_else(|| {
+                                if self.editing_views.active.is_some() {
+                                    self.building.owner(parent.id)
+                                } else {
+                                    floor
+                                }
+                            }),
+                        )),
                     )?;
                 }
             }
         }
         Ok(PastePlan {
+            owners,
+            space_types: (!bundle.space_types.is_empty()).then_some(space_catalog),
             contours: candidates,
             map,
             duplicates,
@@ -942,12 +1304,17 @@ impl App {
 
     fn apply_paste_plan(&mut self, plan: PastePlan, bundle: &Bundle) {
         let PastePlan {
+            owners,
+            space_types,
             contours,
             map,
             duplicates,
             floor,
             next_id,
         } = plan;
+        if let Some(data) = space_types {
+            self.spaces.data = data;
+        }
         let materials = bundle
             .materials
             .iter()
@@ -960,7 +1327,9 @@ impl App {
             .map(|c| c.id)
             .collect::<Vec<_>>();
         for &id in &ids {
-            self.building.contour_floors.insert(id, floor);
+            self.building
+                .contour_floors
+                .insert(id, owners.get(&id).copied().unwrap_or(floor));
         }
         self.contours.extend(contours);
         self.materials.extend(materials);
@@ -1068,7 +1437,8 @@ impl App {
         let Some(Operation::Place(pending)) = self.clipboard_op.take() else {
             return Ok(());
         };
-        if pending.bundle.named_designs.is_empty()
+        if pending.bundle.space_types.is_empty()
+            && pending.bundle.named_designs.is_empty()
             && !plan
                 .contours
                 .iter()
@@ -1315,22 +1685,116 @@ impl App {
             );
         }
         if response.clicked_by(egui::PointerButton::Primary) {
+            self.accept_copy_point(ui.ctx(), target, None);
+        }
+    }
+    pub(super) fn editing_view_clipboard(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        projected: &[(Pos2, f64)],
+    ) {
+        let (Some(frame), Some(op), Some(pointer)) = (
+            self.editing_view_frame(),
+            self.clipboard_op.as_ref(),
+            response.hover_pos(),
+        ) else {
+            return;
+        };
+        let (pending, picking) = match op {
+            Operation::Base(p) => (p, true),
+            Operation::Place(p) => (p, false),
+        };
+        let Some(base) = pending.bundle.view_base else {
+            self.status = "Для вставки в вид скопируйте элементы заново".into();
+            return;
+        };
+        let snap = self
+            .spatial_vertex_snap(pointer, project, projected, rect, None)
+            .map(|s| s.1);
+        let target = if picking {
+            snap.or_else(|| frame.at(project, base, pointer, rect))
+        } else {
+            snap.map(|p| frame.constrain(base, p))
+                .or_else(|| frame.at(project, base, pointer, rect))
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let delta: [f64; 3] = std::array::from_fn(|i| target[i] - base[i]);
+        self.editing_views.copy_delta = Some(delta);
+        let painter = ui.painter().with_clip_rect(rect);
+        let ink = Color32::from_rgb(90, 210, 255);
+        painter.circle_stroke(project(target).0, 5., Stroke::new(1.5_f32, ink));
+        painter.text(
+            pointer + egui::vec2(14., 14.),
+            egui::Align2::LEFT_TOP,
             if picking {
-                let Some(Operation::Base(mut pending)) = self.clipboard_op.take() else {
-                    return;
+                "Базовая точка копирования"
+            } else {
+                "Точка вставки · плоскость вида"
+            },
+            egui::FontId::proportional(13.),
+            ink,
+        );
+        if !picking {
+            for c in &pending.bundle.contours {
+                let Some(z) = pending
+                    .bundle
+                    .world_heights
+                    .get(&c.id)
+                    .filter(|z| !z.is_empty())
+                else {
+                    continue;
                 };
-                pending.bundle.base = target;
-                if let Ok(text) = pending.bundle.text() {
-                    ui.ctx().copy_text(text);
+                let q =
+                    |p: Point, z: f64| project([p[0] + delta[0], p[1] + delta[1], z + delta[2]]).0;
+                if c.is_free_beam() {
+                    for e in c.beam_path([z[0], *z.last().unwrap()]).windows(2) {
+                        painter.line_segment(
+                            [
+                                q([e[0][0], e[0][1]], e[0][2]),
+                                q([e[1][0], e[1][1]], e[1][2]),
+                            ],
+                            Stroke::new(2_f32, ink),
+                        );
+                    }
+                } else {
+                    let outline = pending.bundle.column_outline(c);
+                    let points = outline
+                        .as_ref()
+                        .map_or(c.points.as_slice(), |p| p.as_slice());
+                    let n = if outline.is_some() || c.closed() {
+                        points.len()
+                    } else {
+                        points.len().saturating_sub(1)
+                    };
+                    for &height in z {
+                        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(n) {
+                            painter.line_segment(
+                                [q(*a, height), q(*b, height)],
+                                Stroke::new(2_f32, ink),
+                            );
+                        }
+                    }
+                    if z.len() > 1 {
+                        for p in points {
+                            painter.line_segment(
+                                [q(*p, z[0]), q(*p, *z.last().unwrap())],
+                                Stroke::new(2_f32, ink),
+                            );
+                        }
+                    }
+                    if points.len() == 1 && z.len() == 1 {
+                        painter.circle_stroke(q(points[0], z[0]), 5., Stroke::new(2_f32, ink));
+                    }
                 }
-                if let Err(e) = self.start_paste(pending.bundle, pending.parent) {
-                    self.status = e;
-                } else if let Some(Operation::Place(placement)) = &mut self.clipboard_op {
-                    placement.repeat = true;
-                }
-            } else if let Err(e) = self.commit_paste(target) {
-                self.status = e;
             }
+        }
+        if response.clicked_by(egui::PointerButton::Primary) {
+            self.accept_copy_point(ui.ctx(), [target[0], target[1]], Some(target));
         }
     }
     pub(super) fn spatial_clipboard(
@@ -1464,22 +1928,7 @@ impl App {
         );
         ui.ctx().request_repaint_after(Duration::from_millis(150));
         if response.clicked_by(egui::PointerButton::Primary) {
-            if base {
-                let Some(Operation::Base(mut pending)) = self.clipboard_op.take() else {
-                    return;
-                };
-                pending.bundle.base = target;
-                if let Ok(text) = pending.bundle.text() {
-                    ui.ctx().copy_text(text);
-                }
-                if let Err(e) = self.start_paste(pending.bundle, pending.parent) {
-                    self.status = e;
-                } else if let Some(Operation::Place(p)) = &mut self.clipboard_op {
-                    p.repeat = true;
-                }
-            } else if let Err(e) = self.commit_paste(target) {
-                self.status = e;
-            }
+            self.accept_copy_point(ui.ctx(), target, None);
         }
     }
 

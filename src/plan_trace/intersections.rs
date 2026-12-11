@@ -799,6 +799,25 @@ pub fn build_sampled(
     legacy: [f64; 2],
     size: f64,
 ) -> Result<Graph, String> {
+    Ok(build_for_step(all, layout, legacy, size, false)?.0)
+}
+
+pub(super) fn build_for_meshing(
+    all: &[Contour],
+    layout: &Layout,
+    size: f64,
+    share_beam_edges: bool,
+) -> Result<(Graph, Option<Graph>), String> {
+    build_for_step(all, Some(layout), [0.; 2], size, share_beam_edges)
+}
+
+fn build_for_step(
+    all: &[Contour],
+    layout: Option<&Layout>,
+    legacy: [f64; 2],
+    size: f64,
+    share_beam_edges: bool,
+) -> Result<(Graph, Option<Graph>), String> {
     let mut sampled = all.to_vec();
     for c in &mut sampled {
         if c.is_free_beam() {
@@ -823,8 +842,13 @@ pub fn build_sampled(
         .filter(|c| c.kind == Kind::Slab)
         .map(|c| (c.id, layout.map_or(0, |l| l.owner(c.id))))
         .collect::<BTreeMap<_, _>>();
+    let kinds = all
+        .iter()
+        .map(|c| (c.id, c.kind))
+        .collect::<BTreeMap<_, _>>();
     let loads = load_boundaries(all, layout, size)?;
     let mut lines = Vec::new();
+    let mut plate_lines = share_beam_edges.then(Vec::new);
     for line in graph.lines {
         let step = line
             .owners
@@ -841,6 +865,16 @@ pub fn build_sampled(
             .map(|(a, b)| (a - b).powi(2))
             .sum::<f64>()
             .sqrt();
+        let shared_beam = share_beam_edges
+            && (line.ends[0][2] - line.ends[1][2]).abs() < CONTACT_TOL
+            && line
+                .owners
+                .iter()
+                .any(|id| kinds.get(id) == Some(&Kind::Beam))
+            && !line
+                .owners
+                .iter()
+                .any(|id| kinds.get(id) == Some(&Kind::Support));
         let at = |t: f64| {
             if t == 0. {
                 line.ends[0]
@@ -862,23 +896,37 @@ pub fn build_sampled(
                 return Err("Превышен лимит узлов пересечений".into());
             }
             let mut from = at(lo);
+            if let Some(plate) = plate_lines.as_mut().filter(|_| shared_beam) {
+                plate.push(Segment {
+                    ends: [from, at(hi)],
+                    owners: line.owners.clone(),
+                });
+            }
             for i in 1..=count {
                 let to = if i == count {
                     at(hi)
                 } else {
                     at(lo + (hi - lo) * i as f64 / count as f64)
                 };
-                lines.push(Segment {
+                let segment = Segment {
                     ends: [from, to],
                     owners: line.owners.clone(),
-                });
+                };
+                if let Some(plate) = plate_lines.as_mut().filter(|_| !shared_beam) {
+                    plate.push(segment.clone());
+                }
+                lines.push(segment);
                 from = to;
             }
             lo = hi;
         }
     }
     graph.lines = lines;
-    Ok(graph)
+    let plate_graph = plate_lines.map(|lines| Graph {
+        lines,
+        points: graph.points.clone(),
+    });
+    Ok((graph, plate_graph))
 }
 
 #[cfg(test)]
@@ -1012,6 +1060,9 @@ mod contact_arrangement_regression {
         contours[2].placement.slab.offset_mm = -3000.;
         let shared = build_sampled(&contours, Some(&layout), [0.; 2], 500.).unwrap();
         let xs = station_x(&shared);
+        let (physical, plate) = build_for_meshing(&contours, &layout, 500., true).unwrap();
+        assert_eq!(station_x(&physical), xs);
+        assert_eq!(station_x(&plate.unwrap()), xs);
         for x in [500.05, 700., 800.] {
             assert!(
                 xs.iter().any(|p| (*p - x).abs() < 1e-8),

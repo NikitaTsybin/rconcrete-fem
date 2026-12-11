@@ -1,0 +1,38 @@
+PATH=reference-beam-no-preview-resaved.lir
+TABLE=2
+rows=3 columns=4
+1	0	0	0
+2	3	0	0
+3	6	0	0
+
+TABLE=3
+rows=2 columns=3
+1	10	1, 2
+2	10	2, 3
+
+TABLE=4
+rows=3 columns=8
+1	1	1	1	1		1	
+2							
+3		1	1				
+
+TABLE=9
+rows=1 columns=9
+1	0	#822d3d		Ro:2.75 E:900000 B:100 H:20 NGrndPar:-1 GF:0 nFlags:0 Length:0 B_:0 H_:0 NEL:0 UseRbNel:0 BAR_END Mu:0.2 EF:-1 EIy:-1 EIz:-1 GIk:-1 GFz:-1 GFy:-1 IsRigParamChanges:0 IsSavedAsKoef:0 IsNormSect:1 IsIter:0 Uli:0 STD_END				
+
+TABLE=10
+rows=2 columns=2
+1	1
+2	1
+
+TABLE=25
+rows=1 columns=5
+1	Vertical	1. Основная задача: C1. Основная задача; D1. Основная задача		
+
+TABLE=37
+rows=3 columns=8
+B163	1	(0,0,0) (3,0,0) 	(0,0,1)		P:1.000000 OnlyForFlexPart:0 dY1:0.000000 dZ1:0.000000 		
+B163	2	(3,0,0) (6,0,0) 	(0,0,1)		P:1.000000 OnlyForFlexPart:0 dY1:0.000000 dZ1:0.000000 		
+N3	2	(3,0,0) 	(0,0,1)		P:10.000000 		
+
+

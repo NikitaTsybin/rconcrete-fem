@@ -590,6 +590,7 @@ mod tests {
                 let indices = (6 * i..6 * i + 12).collect::<Vec<_>>();
                 BeamCell {
                     geometry: BeamGeometry {
+                        end_releases: [0; 2],
                         id: i as u64,
                         nodes: [i, i + 1],
                         section: e.section.clone(),

@@ -9,6 +9,8 @@ use mini_fem::geo::{BooleanOps, Contains, Intersects, LineString, MultiPolygon, 
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
 };
+#[path = "wall_regular.rs"]
+mod regular;
 
 type P = [f64; 2];
 const GRID_EPS: f64 = crate::plan_trace::building_mesh::WELD_TOLERANCE_MM;
@@ -794,14 +796,23 @@ pub(super) fn triangulate(
                 .iter()
                 .copied()
                 .filter(|&p| boundary.iter().any(|&e| meshing::on_segment(p, e)));
-            if let Some(chains) = rectangular_axes(
-                &domain,
-                &fragments,
-                boundary_pins.chain(isolated_pins.iter().copied()),
-            ) {
+            let grid_pins = boundary_pins
+                .chain(isolated_pins.iter().copied())
+                .collect::<Vec<_>>();
+            if let Some(chains) = rectangular_axes(&domain, &fragments, grid_pins.iter().copied()) {
                 if rectangular_grid(&g, &chains, &mut output) {
                     continue;
                 }
+            }
+            if regular::rectangular_contact_grid(
+                &g,
+                &domain,
+                &fragments,
+                &grid_pins,
+                step,
+                &mut output,
+            ) {
+                continue;
             }
         }
         let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();

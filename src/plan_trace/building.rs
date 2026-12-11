@@ -5,6 +5,56 @@ use super::*;
 mod common_axis_floor_tests {
     use super::*;
     #[test]
+    fn deleting_display_floor_keeps_global_underlay_at_world_height() {
+        use crate::plan_trace::underlay::{Data, Underlay};
+        let mut app = App::new_project();
+        app.building.floors.push(Floor {
+            id: 2,
+            name: "Второй".into(),
+            elevation_mm: 3000.,
+            height_mm: 3000.,
+        });
+        app.underlays.push(Underlay {
+            id: 17,
+            name: "План.pdf".into(),
+            visible: true,
+            transparency: 0.,
+            scale: 1.,
+            scale_y: None,
+            angle_rad: 0.,
+            origin: [0., 0.],
+            data: Data::Pdf {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+                size_mm: [210., 297.],
+                page: 1,
+                source: None,
+            },
+        });
+        app.building.underlay_floors.insert(17, 1);
+        app.building.underlay_offsets.insert(17, 250.);
+        app.sync_building_objects();
+        app.delete_floor_confirmed(1);
+        assert_eq!(app.underlays.len(), 1);
+        assert_eq!(app.building.underlay_floors[&17], 2);
+        assert_eq!(app.building.underlay_offsets[&17], -2750.);
+        assert_eq!(app.underlay_z(17), 250.);
+        let bytes = serde_json::to_vec(&app.project_snapshot()).unwrap();
+        let mut restored = App::default();
+        restored
+            .apply_project(
+                serde_json::from_slice(&bytes).unwrap(),
+                "underlay.slab.zip".into(),
+            )
+            .unwrap();
+        assert_eq!(restored.underlay_z(17), 250.);
+        app.remove_underlays(&BTreeSet::from([17]), false);
+        assert!(app.underlays.is_empty());
+        assert!(app.undo_underlay());
+        assert_eq!(app.underlay_z(17), 250.);
+    }
+    #[test]
     fn deleting_the_first_floor_keeps_common_axes() {
         let mut app = App::default();
         app.building.enabled = true;
@@ -45,6 +95,9 @@ pub(super) struct Building {
     pub hidden_floors: BTreeSet<u64>,
     pub contour_floors: BTreeMap<u64, u64>,
     pub underlay_floors: BTreeMap<u64, u64>,
+    /// Display placement only: underlays belong to the project, not to a floor.
+    pub underlay_offsets: BTreeMap<u64, f64>,
+    pub underlay_views: BTreeMap<u64, u64>,
 }
 impl Default for Building {
     fn default() -> Self {
@@ -60,6 +113,8 @@ impl Default for Building {
             hidden_floors: Default::default(),
             contour_floors: BTreeMap::new(),
             underlay_floors: BTreeMap::new(),
+            underlay_offsets: BTreeMap::new(),
+            underlay_views: BTreeMap::new(),
         }
     }
 }
@@ -121,6 +176,13 @@ impl Building {
         {
             return Err("Объект ссылается на отсутствующий этаж".into());
         }
+        if self
+            .underlay_offsets
+            .values()
+            .any(|z| !z.is_finite() || z.abs() > 1e8)
+        {
+            return Err("Некорректное смещение подложки".into());
+        }
         Ok(())
     }
     pub fn floor(&self, id: u64) -> &Floor {
@@ -162,6 +224,9 @@ impl Building {
         out.contour_floors.retain(|id, _| contour_ids.contains(id));
         out.underlay_floors
             .retain(|id, _| underlay_ids.contains(id));
+        out.underlay_offsets
+            .retain(|id, _| underlay_ids.contains(id));
+        out.underlay_views.retain(|id, _| underlay_ids.contains(id));
         out
     }
 }
@@ -203,6 +268,7 @@ fn contour_ownership(contour: &Contour) -> (u64, Option<u64>, Option<[u64; 2]>) 
 
 impl App {
     pub(super) fn sync_building_objects(&mut self) {
+        self.migrate_space_types();
         self.sync_floor_instances();
         #[cfg(test)]
         self.building_sync.last_bound_updates.clear();
@@ -304,6 +370,12 @@ impl App {
         });
         self.building
             .underlay_floors
+            .retain(|id, _| underlays.contains(id));
+        self.building
+            .underlay_offsets
+            .retain(|id, _| underlays.contains(id));
+        self.building
+            .underlay_views
             .retain(|id, _| underlays.contains(id));
         for floor in self
             .building
@@ -489,6 +561,9 @@ impl App {
         } else {
             [0., building.floors[0].height_mm]
         };
+        if c.kind == Kind::Space {
+            return vec![c.placement.slab.z(extent)];
+        }
         if c.kind == Kind::Support {
             if !building.enabled && c.placement.levels_default() {
                 return self.support_height.extent().to_vec();
@@ -522,7 +597,29 @@ impl App {
                 && self.source_heights_in(c, before) != self.source_heights_in(c, after)
         })
     }
+    pub(super) fn underlay_z(&self, id: u64) -> f64 {
+        let base = if self.building.enabled {
+            let floor = self
+                .building
+                .underlay_floors
+                .get(&id)
+                .copied()
+                .unwrap_or(self.building.floors[0].id);
+            self.building.floor(floor).elevation_mm
+        } else {
+            0.
+        };
+        base + self
+            .building
+            .underlay_offsets
+            .get(&id)
+            .copied()
+            .unwrap_or(0.)
+    }
     pub(super) fn floor_underlay_visible(&self, id: u64) -> bool {
+        if self.building.underlay_views.contains_key(&id) {
+            return !self.underlay_hidden(id);
+        }
         !self.underlay_hidden(id)
             && (!self.building.enabled
                 || self
@@ -628,8 +725,10 @@ impl App {
             return;
         }
         let operation = self.clipboard_op.take();
+        let property_copy = self.property_copy.take();
         self.cancel();
         self.clipboard_op = operation;
+        self.property_copy = property_copy;
         self.building.active = id;
         if self.active_floor_only() {
             self.view_visibility_changed();
@@ -669,10 +768,18 @@ impl App {
             return;
         }
         let name = self.building.floor(id).name.clone();
+        if self
+            .contours
+            .iter()
+            .any(|c| self.building.owner(c.id) == id && self.generator_readonly(c.id))
+        {
+            self.status = "На этаже есть элементы генератора. Сначала измените или отключите их исходный узел.".into();
+            return;
+        }
         if rfd::MessageDialog::new()
             .set_title("Удаление этажа")
             .set_description(format!(
-                "Удалить «{name}» и все его объекты? Сетка и результаты будут сброшены."
+                "Удалить «{name}» и его элементы? Подложки сохранятся в проекте. Сетка и результаты будут сброшены."
             ))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
@@ -684,6 +791,14 @@ impl App {
         self.delete_floor_confirmed(id);
     }
     fn delete_floor_confirmed(&mut self, id: u64) {
+        if self
+            .contours
+            .iter()
+            .any(|c| self.building.owner(c.id) == id && self.generator_readonly(c.id))
+        {
+            self.status = "На этаже есть элементы генератора. Измените исходный узел.".into();
+            return;
+        }
         if self.input_locked
             || self.building.floors.len() <= 1
             || !self.building.floors.iter().any(|f| f.id == id)
@@ -732,9 +847,25 @@ impl App {
             .map(|u| u.id)
             .collect::<Vec<_>>();
         for uid in underlays {
-            self.underlays.retain(|u| u.id != uid);
-            self.pdf_textures.remove(&uid);
-            self.building.underlay_floors.remove(&uid);
+            let z = self.underlay_z(uid);
+            let target = remaining
+                .floors
+                .iter()
+                .min_by(|a, b| {
+                    (a.elevation_mm - z)
+                        .abs()
+                        .total_cmp(&(b.elevation_mm - z).abs())
+                })
+                .unwrap();
+            self.building.underlay_floors.insert(uid, target.id);
+            self.building.underlay_offsets.insert(
+                uid,
+                z - if self.building.enabled {
+                    target.elevation_mm
+                } else {
+                    0.
+                },
+            );
         }
         self.contours.retain(|c| !ids.contains(&c.id));
         self.building
@@ -1055,9 +1186,10 @@ impl App {
         projected: &[(Pos2, f64)],
     ) -> Vec<spatial_depth::Vertex> {
         let mut builder = spatial_depth::Builder::new(rect, projected);
-        if self.building.enabled {
+        {
             for c in self.contours.iter().filter(|c| {
-                self.contour_visible(c)
+                (self.building.enabled || matches!(c.kind, Kind::Space | Kind::Axis))
+                    && self.contour_visible(c)
                     && !punching::is_punching(c)
                     && !c.kind.is_load()
                     && c.kind != Kind::Triangulation
@@ -1075,7 +1207,7 @@ impl App {
             }) {
                 let z = self.source_heights(c)[0];
                 let ink = self.source_ink(c);
-                let mut path = c.points.clone();
+                let mut path = axes::display_path(c);
                 if c.closed() && !path.is_empty() {
                     path.push(path[0]);
                 }
@@ -1129,6 +1261,9 @@ impl App {
         occlusion: Option<&spatial_results::Occlusion>,
     ) {
         self.spatial.hover_surface = Some((rect, ui.layer_id()));
+        if self.editing_view_origin_pick(ui, response, rect, project, projected) {
+            return;
+        }
         let at = response.hover_pos();
         let active_z = if self.building.enabled {
             self.building.floor(self.building.active).elevation_mm
@@ -1150,13 +1285,47 @@ impl App {
             ])
         });
         if self.scaling_op.is_some() {
-            if let Some(camera) = spatial_edit::plane_camera(project, active_z) {
+            let source =
+                at.and_then(|p| self.spatial_vertex_snap(p, project, projected, rect, None));
+            let z = self
+                .transform_plane_z()
+                .or_else(|| {
+                    self.transform_snap_anchor()
+                        .is_none()
+                        .then(|| source.map(|s| s.1[2]))
+                        .flatten()
+                })
+                .unwrap_or(active_z);
+            let view = self.editing_view_frame();
+            let reference = source.map(|s| s.1).or_else(|| {
+                self.contours.iter().find_map(|c| {
+                    c.points
+                        .first()
+                        .map(|p| [p[0], p[1], self.source_heights(c)[0]])
+                })
+            });
+            if let Some(camera) = view
+                .and_then(|v| v.camera_at(project, reference.unwrap_or(v.origin)))
+                .or_else(|| spatial_edit::plane_camera(project, z))
+            {
                 let saved = self.camera;
-                let source =
-                    at.and_then(|p| self.spatial_vertex_snap(p, project, projected, rect, None));
-                self.transform_snap = source.map(|s| s.0);
+                self.transform_snap = source.map(|(mut s, world)| {
+                    if let Some(v) = view {
+                        s.point = v.coords(world);
+                    }
+                    s
+                });
                 self.camera = camera;
+                self.track_polar_node(
+                    ui,
+                    rect,
+                    camera,
+                    self.transform_snap
+                        .filter(|s| s.kind == snap::Kind::Node)
+                        .map(|s| s.point),
+                );
                 let preview = self.scaling_canvas(ui, response, rect, at);
+                self.remember_transform_plane(z);
                 self.transform_snap = None;
                 self.camera = saved;
                 if let Some(preview) = preview {
@@ -1168,7 +1337,12 @@ impl App {
                 }
                 if let Some((_, world)) = source {
                     ui.painter().circle_stroke(
-                        project(world).0,
+                        project(if view.is_some() {
+                            world
+                        } else {
+                            [world[0], world[1], z]
+                        })
+                        .0,
                         5.,
                         Stroke::new(1.7_f32, Color32::from_rgb(70, 235, 225)),
                     );
@@ -1183,6 +1357,10 @@ impl App {
             return;
         }
         if self.clipboard_op.is_some() {
+            if self.editing_views.active.is_some() {
+                self.editing_view_clipboard(ui, response, rect, project, projected);
+                return;
+            }
             let snapped =
                 at.and_then(|p| self.spatial_vertex_snap(p, project, projected, rect, None));
             if let Some(p) = snapped.map(|s| s.0.point).or(plane) {
@@ -1199,7 +1377,7 @@ impl App {
             return;
         }
         let mut rigid_outlines = BTreeMap::<u64, Vec<_>>::new();
-        if !self.drawing_visibility.columns && !self.drawing_visibility.support_extents {
+        if !self.drawing_visibility.columns {
             for (id, z, outline) in self.column_rigid_outlines() {
                 rigid_outlines.entry(id).or_default().push((z, outline));
             }
@@ -1207,22 +1385,20 @@ impl App {
         let mut polygons = vec![];
         for c in self.contours.iter().filter(|c| self.selectable(c)) {
             let z = self.source_heights(c)[0];
-            if matches!(c.kind, Kind::LoadArea | Kind::LoadLine) {
-                let mut path = c.points.clone();
+            if c.kind == Kind::LoadLine {
+                for &[a, b] in &self.line_load_display(c).edges {
+                    let delta = spatial_loads::line_offset(self, c, a, b);
+                    let upper = |p: [f64; 3]| std::array::from_fn(|i| p[i] + delta[i]);
+                    polygons.push((c.id, [a, b, upper(b), upper(a), a].map(project).to_vec()));
+                }
+                continue;
+            } else if c.kind == Kind::LoadArea {
+                let mut path = axes::display_path(c);
                 if c.closed() && !path.is_empty() {
                     path.push(path[0]);
                 }
                 for e in path.windows(2) {
-                    let [dx, dy, dz] = if c.kind == Kind::LoadLine {
-                        spatial_loads::line_offset(
-                            self,
-                            c,
-                            [e[0][0], e[0][1], z],
-                            [e[1][0], e[1][1], z],
-                        )
-                    } else {
-                        spatial_loads::offset(self, c)
-                    };
+                    let [dx, dy, dz] = spatial_loads::offset(self, c);
                     polygons.push((
                         c.id,
                         [
@@ -1252,12 +1428,12 @@ impl App {
                     }
                 }
             }
-            let mut path = c.points.clone();
+            let mut path = axes::display_path(c);
             if c.closed() && !path.is_empty() {
                 path.push(path[0]);
             }
             if c.kind == Kind::Column {
-                if !self.drawing_visibility.columns && !self.drawing_visibility.support_extents {
+                if !self.drawing_visibility.columns {
                     for (z, outline) in rigid_outlines.get(&c.id).into_iter().flatten() {
                         polygons.push((
                             c.id,
@@ -1306,6 +1482,26 @@ impl App {
                 let mut path = self.source_beam_path(c);
                 if c.closed() && !path.is_empty() {
                     path.push(path[0]);
+                }
+                if self.drawing_visibility.beam_extents {
+                    if let Some(section) = self.support_height.beams.get(&c.id) {
+                        for edge in path.windows(2) {
+                            if let Some(faces) = spatial_world::beam_box(
+                                [edge[0], edge[1]],
+                                section,
+                                c.column_angle,
+                                c.placement.rigid_yz_mm,
+                            ) {
+                                polygons.extend(faces.into_iter().map(|face| {
+                                    (
+                                        c.id,
+                                        face.into_iter().chain([face[0]]).map(project).collect(),
+                                    )
+                                }));
+                            }
+                        }
+                        continue;
+                    }
                 }
                 polygons.extend(
                     path.windows(2)
@@ -1368,9 +1564,11 @@ impl App {
         for (id, face) in &polygons {
             let points = face.iter().map(|p| p.0).collect::<Vec<_>>();
             if let Some(at) = at {
-                let include_interior = self
-                    .view_contour(*id)
-                    .is_none_or(|c| c.kind != Kind::Slab || self.drawing_visibility.fill);
+                let include_interior = self.view_contour(*id).is_none_or(|c| match c.kind {
+                    Kind::Slab => self.drawing_visibility.fill,
+                    Kind::Space => false,
+                    _ => true,
+                });
                 if face_hit(&points, at, include_interior)
                     && !self
                         .view_contour(*id)
@@ -1414,6 +1612,12 @@ impl App {
         );
         let mut restraint_hit = None::<(u64, f32, f64)>;
         if let Some(cursor) = at {
+            for (id, depth) in self.space_volume_hits(cursor, project, occlusion) {
+                candidates
+                    .entry(id)
+                    .and_modify(|d| *d = d.max(depth))
+                    .or_insert(depth);
+            }
             for (id, face) in &polygons {
                 if !self
                     .view_contour(*id)
@@ -1456,10 +1660,12 @@ impl App {
             candidates.insert(id, depth);
         }
         let mut candidates = candidates.into_iter().collect::<Vec<_>>();
+        let removing = ui.input(|i| i.modifiers.ctrl);
         candidates.sort_by(|a, b| {
             let restraint = restraint_hit.map(|h| h.0);
-            (restraint == Some(b.0))
-                .cmp(&(restraint == Some(a.0)))
+            self.selection_pick_priority(a.0, removing)
+                .cmp(&self.selection_pick_priority(b.0, removing))
+                .then_with(|| (restraint == Some(b.0)).cmp(&(restraint == Some(a.0))))
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
@@ -1490,26 +1696,7 @@ impl App {
             .underlays
             .iter()
             .filter(|u| self.underlay_selectable(u))
-            .filter_map(|u| {
-                let z = if self.building.enabled {
-                    self.building
-                        .floor(
-                            self.building
-                                .underlay_floors
-                                .get(&u.id)
-                                .copied()
-                                .unwrap_or(self.building.floors[0].id),
-                        )
-                        .elevation_mm
-                } else {
-                    0.
-                };
-                Some((
-                    u.id,
-                    self.underlay_corners(u.id)?
-                        .map(|p| project([p[0], p[1], z])),
-                ))
-            })
+            .filter_map(|u| Some((u.id, self.underlay_world_corners(u.id)?.map(project))))
             .collect::<Vec<_>>();
         let mut underlay_hit = None::<(u64, f64)>;
         if let Some(at) = at {
@@ -1617,6 +1804,10 @@ impl App {
                     }
                 }
             }
+        }
+        if self.property_copy.is_some() {
+            self.property_pick_canvas(response, hit.map(|(id, _)| id));
+            return;
         }
         if !self.spatial.edit_hit && response.drag_started_by(egui::PointerButton::Primary) {
             self.spatial.frame_start = ui.input(|i| i.pointer.press_origin());

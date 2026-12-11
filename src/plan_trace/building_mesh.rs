@@ -128,6 +128,16 @@ pub struct Data {
     pub wall_quads: Vec<(u64, [[f64; 3]; 4])>,
     #[serde(default)]
     pub wall_quad_options: quad_mesh::Options,
+    #[serde(
+        default,
+        skip_serializing_if = "super::app::boundary_alignment::MeshAlignment::is_empty"
+    )]
+    pub(super) joint_alignment: super::app::boundary_alignment::MeshAlignment,
+    #[serde(
+        default,
+        skip_serializing_if = "super::columns::rigid_mesh_snap::Alignment::is_empty"
+    )]
+    pub(super) rigid_alignment: super::columns::rigid_mesh_snap::Alignment,
     #[serde(default)]
     pub contacts: Vec<[[f64; 3]; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -540,14 +550,40 @@ pub fn generate(
     layout: Layout,
     options: quad_mesh::Options,
 ) -> Result<Mesh, String> {
-    let graph = super::intersections::build_sampled(all, Some(&layout), [0., 0.], size)?;
-    let contacts = graph
-        .lines
-        .iter()
-        .map(|s| s.ends)
-        .chain(graph.points.iter().map(|(p, _)| [*p, *p]))
-        .collect::<Vec<_>>();
-    generate_with_intersections(all, size, layout, options, &contacts)
+    generate_with_front_columns(all, size, layout, options, None, &[])
+}
+
+pub(super) fn generate_with_front_columns(
+    all: &[Contour],
+    size: f64,
+    layout: Layout,
+    options: quad_mesh::Options,
+    physical_contacts: Option<&[[[f64; 3]; 2]]>,
+    front_columns: &[meshing::FrontColumn],
+) -> Result<Mesh, String> {
+    fn segments(graph: &super::intersections::Graph) -> Vec<[[f64; 3]; 2]> {
+        graph
+            .lines
+            .iter()
+            .map(|s| s.ends)
+            .chain(graph.points.iter().map(|(p, _)| [*p, *p]))
+            .collect()
+    }
+    if let Some(contacts) = physical_contacts {
+        return generate_from_contacts(all, size, layout, options, contacts, None, front_columns);
+    }
+    let (physical, plate) =
+        super::intersections::build_for_meshing(all, &layout, size, options.align_joints)?;
+    let plate_contacts = plate.as_ref().map(segments);
+    generate_from_contacts(
+        all,
+        size,
+        layout,
+        options,
+        &segments(&physical),
+        plate_contacts.as_deref(),
+        front_columns,
+    )
 }
 pub fn generate_with_intersections(
     all: &[Contour],
@@ -555,6 +591,17 @@ pub fn generate_with_intersections(
     layout: Layout,
     options: quad_mesh::Options,
     physical_contacts: &[[[f64; 3]; 2]],
+) -> Result<Mesh, String> {
+    generate_from_contacts(all, size, layout, options, physical_contacts, None, &[])
+}
+fn generate_from_contacts(
+    all: &[Contour],
+    size: f64,
+    layout: Layout,
+    options: quad_mesh::Options,
+    physical_contacts: &[[[f64; 3]; 2]],
+    plate_contacts: Option<&[[[f64; 3]; 2]]>,
+    front_columns: &[meshing::FrontColumn],
 ) -> Result<Mesh, String> {
     use super::fem::progress;
     use mini_fem::geo::{BooleanOps, Contains};
@@ -578,6 +625,14 @@ pub fn generate_with_intersections(
             .entry(opening.parent.unwrap())
             .or_default()
             .push(opening.clone());
+    }
+    let mut walls_with_openings = BTreeMap::new();
+    if options.backend == meshing::Backend::SpadeSupports {
+        for (&id, openings) in &wall_openings {
+            let wall = wall_sources[&id];
+            let patches = super::wall_openings::patches(wall, openings, layout.extent(wall), size)?;
+            walls_with_openings.insert(id, patches);
+        }
     }
     for beam in all.iter().filter(|c| c.is_free_beam()) {
         model::validate_candidate(all, beam).map_err(|e| format!("Балка {}: {e}", beam.id))?;
@@ -806,6 +861,8 @@ pub fn generate_with_intersections(
     }
     let mut data = Data {
         wall_quad_options: options,
+        joint_alignment: Default::default(),
+        rigid_alignment: Default::default(),
         wall_mesh_step: 0.,
         wall_mesh: None,
         wall_quads: vec![],
@@ -864,7 +921,8 @@ pub fn generate_with_intersections(
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let canonical = physical_contacts
+            let canonical = plate_contacts
+                .unwrap_or(physical_contacts)
                 .iter()
                 .filter(|e| {
                     (e[0][2] - z).abs() < WELD_TOLERANCE_MM
@@ -876,9 +934,11 @@ pub fn generate_with_intersections(
             let mut fixed = contacts
                 .iter()
                 .filter(|(_, spans)| {
-                    spans
-                        .iter()
-                        .any(|e| z >= e[0] - WELD_TOLERANCE_MM && z <= e[1] + WELD_TOLERANCE_MM)
+                    spans.iter().any(|e| {
+                        (plate_contacts.is_none() || e[1] - e[0] > WELD_TOLERANCE_MM)
+                            && z >= e[0] - WELD_TOLERANCE_MM
+                            && z <= e[1] + WELD_TOLERANCE_MM
+                    })
                 })
                 .flat_map(|(e, _)| outside_contacts(*e, &canonical))
                 .collect::<Vec<_>>();
@@ -906,6 +966,22 @@ pub fn generate_with_intersections(
                 &fixed,
                 &slab_pins,
                 options.backend,
+                plate_contacts.is_some(),
+                meshing::FrontSources {
+                    columns: front_columns,
+                    wall_slices: walls_with_openings
+                        .iter()
+                        .map(|(&id, patches)| {
+                            let ends = patches
+                                .iter()
+                                .filter(|p| overlaps(p.z, [z; 2]))
+                                .map(|p| p.ends)
+                                .collect();
+                            (id, ends)
+                        })
+                        .collect(),
+                    z,
+                },
             )?;
             let mut remap = BTreeMap::new();
             let mut face_remap = BTreeMap::new();
@@ -1023,6 +1099,23 @@ pub fn generate_with_intersections(
         .enumerate()
         .map(|(i, n)| (n.xy, data.z[i]))
         .collect::<Vec<_>>();
+    // The planar CDT is authoritative on a line shared with a plate.
+    // Keep independent spacing only outside the plate's constrained edges.
+    use rstar::{primitives::Line, RTree};
+    let plate_chains = plate_contacts.is_some().then(|| {
+        RTree::bulk_load(
+            mesh.constrained_edges
+                .iter()
+                .map(|e| {
+                    let [a, b] = e.map(|n| {
+                        let [x, y] = mesh.nodes[n].xy;
+                        [x, y, data.z[n]]
+                    });
+                    Line::new(a, b)
+                })
+                .collect(),
+        )
+    });
     for (c, path) in paths {
         progress::check_cancel()?;
         let extent = data.layout.extent(c);
@@ -1030,6 +1123,15 @@ pub fn generate_with_intersections(
             .iter()
             .filter(|(_, spans)| spans.iter().any(|h| overlaps(*h, extent)))
             .flat_map(|(e, _)| e.iter().copied())
+            .filter(|&[x, y]| {
+                c.kind != Kind::Beam
+                    || plate_chains.as_ref().is_none_or(|chains| {
+                        chains
+                            .locate_within_distance([x, y, extent[0]], WELD_TOLERANCE_MM.powi(2))
+                            .next()
+                            .is_none()
+                    })
+            })
             .chain(
                 plate_pins
                     .iter()
@@ -1170,7 +1272,7 @@ pub fn generate_with_intersections(
             all.iter().any(|c| c.id == id && c.kind == Kind::Column)
         })?;
     }
-    if options.merge || options.backend == meshing::Backend::Gmsh {
+    if options.merge_quads() || options.backend == meshing::Backend::Gmsh {
         super::fem::precompute_wall_mesh(&mut mesh, size)?;
     }
     Ok(mesh)
@@ -1221,6 +1323,55 @@ mod tests {
             beam_breakpoints([0., 0.], joint, &[[2999.999995, 0.]]),
             vec![0., 1.]
         );
+    }
+    #[test]
+    fn common_plate_and_beam_edge_is_spaced_after_all_intersections() {
+        let slab = contour(
+            1,
+            Kind::Slab,
+            vec![[0., 0.], [1600., 0.], [1600., 1500.], [0., 1500.]],
+        );
+        let mut beam = contour(2, Kind::Beam, vec![[0., 0.], [1600., 0.]]);
+        beam.support_open = true;
+        let mut cut = contour(3, Kind::Triangulation, vec![[800.05, 0.], [800.05, 1500.]]);
+        cut.support_open = true;
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: [(1, 1), (2, 1), (3, 1)].into(),
+            legacy_wall_extent: None,
+        };
+        let contours = [slab, beam, cut];
+        for backend in [
+            meshing::Backend::Spade,
+            meshing::Backend::SpadeRegular,
+            meshing::Backend::SpadeFront,
+        ] {
+            let options = quad_mesh::Options {
+                backend,
+                ..quad_mesh::Options::default()
+            };
+            let mesh = generate(&contours, 800., layout.clone(), options).unwrap();
+            assert!(mesh.nodes.iter().any(|n| n.xy == [800.05, 0.]));
+            assert!(mesh.nodes.iter().all(|n| n.xy != [800., 0.]));
+            let plate_edges = mesh
+                .elements
+                .iter()
+                .flat_map(
+                    |&Element {
+                         nodes: [a, b, c], ..
+                     }| [edge(a, b), edge(b, c), edge(c, a)],
+                )
+                .collect::<BTreeSet<_>>();
+            let beams = &mesh.building.as_ref().unwrap().beams;
+            assert!(beams.len() > 1);
+            assert!(beams
+                .iter()
+                .all(|b| plate_edges.contains(&edge(b.nodes[0], b.nodes[1]))));
+        }
     }
     #[test]
     fn free_beam_shares_exact_xyz_with_slab_and_column_without_projecting_axis() {
@@ -1940,6 +2091,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2175,6 +2327,7 @@ mod tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2210,6 +2363,144 @@ mod tests {
             }
         }
         crate::plan_trace::lira_export::encode(&scene, &loads, &cases, 10., "two storeys").unwrap();
+    }
+    #[test]
+    fn folded_wall_with_rigid_link_stations_keeps_regular_quads() {
+        use crate::plan_trace::columns;
+        let path = vec![
+            [0.5, 1.296875],
+            [794.2504093907619, 662.5150331991397],
+            [3067.7015557881628, 662.5150331991397],
+            [3067.7015557881628, 2254.484419244707],
+        ];
+        let mut all = vec![
+            contour(1, Kind::Support, path.clone()),
+            contour(
+                2,
+                Kind::Column,
+                vec![[2305.388468052605, 1520.4051495734293]],
+            ),
+            contour(
+                4,
+                Kind::RigidLink,
+                vec![
+                    [2305.388468052605, 1520.4051495734293],
+                    [3067.7015557881628, 1520.4051495734293],
+                ],
+            ),
+            contour(
+                5,
+                Kind::Column,
+                vec![[1285.1014305378017, 906.5368298555961]],
+            ),
+            contour(
+                6,
+                Kind::RigidLink,
+                vec![
+                    [1285.1014305378017, 906.5368298555961],
+                    [1285.1014305378017, 662.5150331991397],
+                ],
+            ),
+        ];
+        all[2].placement.rigid_link_targets = Some([2, 1]);
+        all[4].placement.rigid_link_targets = Some([5, 1]);
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: all.iter().map(|c| (c.id, 1)).collect(),
+            legacy_wall_extent: None,
+        };
+        let options = quad_mesh::Options {
+            merge: true,
+            optimise: true,
+            ..Default::default()
+        };
+        let mesh = generate(&all, 500., layout, options).unwrap();
+        let data = mesh.building.as_ref().unwrap();
+        assert!(data.wall_mesh.as_ref().unwrap().is_empty());
+        assert_eq!(data.wall_quads.len(), 72);
+        let mut area = 0.;
+        for (_, q) in &data.wall_quads {
+            let v = |a: usize, b: usize| std::array::from_fn::<_, 3, _>(|i| q[b][i] - q[a][i]);
+            let length = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let [u, v] = [v(0, 1), v(0, 3)];
+            assert!(u.iter().zip(v).map(|(a, b)| a * b).sum::<f64>().abs() < 1e-5);
+            area += length(u) * length(v);
+            for i in 0..4 {
+                assert!(
+                    length(std::array::from_fn(|a| q[(i + 1) % 4][a] - q[i][a])) <= 500. + 1e-4
+                );
+            }
+        }
+        let expected = path
+            .windows(2)
+            .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]) * 3000.)
+            .sum::<f64>();
+        assert!((area - expected).abs() < 1e-4);
+        let mut settings = fem::shell::Settings::default();
+        for id in [2, 5] {
+            settings.columns.insert(
+                id,
+                fem::beam::Section {
+                    material: fem::element::Material::default(),
+                    width_mm: 250.,
+                },
+            );
+        }
+        let materials = BTreeMap::from([(1, fem::element::Material::wall_default())]);
+        let (scene, _) =
+            fem::lira_model(&mesh, &all, &materials, &[], 10., 500., &settings).unwrap();
+        let bodies = columns::append_contour_rigid_links(vec![], &mesh, &scene).unwrap();
+        assert_eq!(bodies.len(), 14);
+        for station in &data.rigid_links {
+            for attachment in station.slaves.iter().filter(|a| a.owner == 1) {
+                let nodes = scene
+                    .xyz
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.iter()
+                            .zip(attachment.xyz)
+                            .all(|(a, b)| (a - b).abs() < WELD_TOLERANCE_MM)
+                    })
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    nodes.len(),
+                    1,
+                    "one physical wall node per rigid-link station"
+                );
+                assert!(scene
+                    .surfaces
+                    .iter()
+                    .any(|s| s.support == Some(1) && s.nodes.contains(&nodes[0])));
+            }
+        }
+        // Both adjacent panels use the very same nodes along each folded corner.
+        for corner in &path[1..3] {
+            for z in [0., 500., 1000., 1500., 2000., 2500., 3000.] {
+                let n = scene
+                    .xyz
+                    .iter()
+                    .position(|p| {
+                        (p[0] - corner[0]).abs() < WELD_TOLERANCE_MM
+                            && (p[1] - corner[1]).abs() < WELD_TOLERANCE_MM
+                            && (p[2] - z).abs() < WELD_TOLERANCE_MM
+                    })
+                    .unwrap();
+                assert!(
+                    scene
+                        .surfaces
+                        .iter()
+                        .filter(|s| s.support == Some(1) && s.nodes.contains(&n))
+                        .count()
+                        >= 2
+                );
+            }
+        }
     }
 }
 
@@ -2271,6 +2562,7 @@ mod placement_tests {
                 backend: Default::default(),
                 merge: true,
                 optimise: false,
+                ..Default::default()
             },
         )
         .unwrap();

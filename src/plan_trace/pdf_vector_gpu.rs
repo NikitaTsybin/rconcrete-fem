@@ -69,14 +69,14 @@ struct Out {@builtin(position) p:vec4<f32>,@location(0) color:vec4<f32>,@locatio
 const COMPOSITE: &str = r#"
 @group(0) @binding(0) var image:texture_2d<f32>;
 @group(0) @binding(1) var filtering:sampler;
-struct Params {options:vec4<f32>,planes:array<vec4<f32>,12>};
+struct Params {options:vec4<f32>,planes:array<vec4<f32>,14>};
 @group(0) @binding(2) var<uniform> params:Params;
 struct Out {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) clip_position:vec4<f32>};
 @vertex fn vs_main(@location(0) p:vec3<f32>,@location(1) uv:vec2<f32>)->Out {
  var o:Out;o.p=vec4<f32>(p.xy,select(p.z,0.,params.options.z>0.5),1.);o.uv=uv;o.clip_position=o.p;return o;
 }
 @fragment fn fs_main(v:Out)->@location(0) vec4<f32> {
- for(var i=0u;i<12u;i++){let plane=params.planes[i];if all(plane.xyz==vec3<f32>(0.)){break;}if dot(plane,v.clip_position)<-0.000001 {discard;}}
+ for(var i=0u;i<14u;i++){let plane=params.planes[i];if all(plane.xyz==vec3<f32>(0.)){break;}if dot(plane,v.clip_position)<-0.000001 {discard;}}
  let c=textureSample(image,filtering,v.uv);let alpha=c.a*params.options.x;if alpha<0.001 {discard;}
  let rgb=c.rgb/max(c.a,0.000001);let low=rgb/12.92;let high=pow((rgb+vec3<f32>(0.055))/1.055,vec3<f32>(2.4));
  let linear=select(high,low,rgb<vec3<f32>(0.04045));return vec4<f32>(select(rgb,linear,params.options.y>0.5)*alpha,alpha);
@@ -359,7 +359,7 @@ impl egui_wgpu::CallbackTrait for Draw {
             });
             let params = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("PDF vector opacity and clips"),
-                size: 16 + 12 * 16,
+                size: (16 + super::sections::MAX_PLANES * 16) as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -444,14 +444,14 @@ impl egui_wgpu::CallbackTrait for Draw {
             }
             page.signature = camera;
         }
-        let mut params = [[0.; 4]; 13];
+        let mut params = [[0.; 4]; 1 + super::sections::MAX_PLANES];
         params[0] = [
             self.opacity,
             if gpu.srgb { 1. } else { 0. },
             if self.flat { 1. } else { 0. },
             0.,
         ];
-        params[1..].copy_from_slice(&self.clips);
+        params[1..].copy_from_slice(&super::sections::depth_biased_clips(self.clips, 0.000005));
         queue.write_buffer(&page.params, 0, bytemuck::cast_slice(&params));
         queue.write_buffer(&page.quad, 0, bytemuck::cast_slice(&self.quad()));
         gpu.pages.insert(self.id, page);

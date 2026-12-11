@@ -81,6 +81,17 @@ mod pdf_source {
         Ok(Some(Arc::new(bytes)))
     }
 }
+pub(super) mod original_bytes {
+    use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
+    pub fn serialize<S: Serializer>(bytes: &Arc<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        super::pdf_source::serialize(&Some(bytes.clone()), s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
+        super::pdf_source::deserialize(d)?
+            .ok_or_else(|| serde::de::Error::custom("Отсутствует исходный файл подложки"))
+    }
+}
 fn zero_angle(angle: &f64) -> bool {
     *angle == 0.
 }
@@ -144,6 +155,7 @@ pub(super) fn map_label(
     point: impl Fn(Point) -> Point,
     vector: impl Fn(Point) -> Point,
 ) {
+    let old_axes = label.axes();
     let (sin, cos) = label.angle.sin_cos();
     let [x, y] = vector([cos, sin]);
     let [u, v] = vector([-sin, cos]);
@@ -153,6 +165,7 @@ pub(super) fn map_label(
     label.angle = y.atan2(x);
     label.height *= height;
     label.width_factor *= width / height;
+    label.axes = Some(old_axes.map(vector));
 }
 
 impl Underlay {
@@ -247,6 +260,10 @@ impl Underlay {
                 *p = self.point(*p);
             }
         }
+        for line in &mut d.hatch_lines {
+            line.layer = layer(&line.layer);
+            line.points = line.points.map(|p| self.point(p));
+        }
         for l in &mut d.labels {
             l.layer = layer(&l.layer);
             self.transform().transform_label(l);
@@ -275,7 +292,7 @@ pub fn from_pdf_bytes(bytes: Vec<u8>, name: &str) -> Result<Vec<Underlay>, Strin
         .map(|(i, p)| {
             let origin = [offset, 0.];
             offset += p.size_mm[0] + 20.;
-            Underlay {
+            Ok(Underlay {
                 transparency: 0.,
                 id: 0,
                 name: format!("{name} · стр. {}", i + 1),
@@ -289,18 +306,21 @@ pub fn from_pdf_bytes(bytes: Vec<u8>, name: &str) -> Result<Vec<Underlay>, Strin
                     height: p.height,
                     rgba: p.rgba,
                     size_mm: p.size_mm,
-                    page: i as u32 + 1,
-                    source: Some(source.clone()),
+                    page: 1,
+                    source: Some(std::sync::Arc::new(super::pdf_page::extract(
+                        source.as_ref().clone(),
+                        i,
+                    )?)),
                 },
-            }
+            })
         })
-        .collect())
+        .collect::<Result<Vec<_>, String>>()?)
 }
 
-/// Import exactly the selected page and retain its original one-based number.
+/// Retain only the selected PDF page. The display name keeps its original number.
 pub fn from_pdf_page(bytes: Vec<u8>, name: &str, index: usize) -> Result<Underlay, String> {
-    let source = std::sync::Arc::new(bytes);
-    let p = super::pdf_import::decode_page(source.as_ref().clone(), index)?;
+    let source = std::sync::Arc::new(super::pdf_page::extract(bytes, index)?);
+    let p = super::pdf_import::decode_page(source.as_ref().clone(), 0)?;
     Ok(Underlay {
         transparency: 0.,
         id: 0,
@@ -315,7 +335,7 @@ pub fn from_pdf_page(bytes: Vec<u8>, name: &str, index: usize) -> Result<Underla
             height: p.height,
             rgba: p.rgba,
             size_mm: p.size_mm,
-            page: index as u32 + 1,
+            page: 1,
             source: Some(source),
         },
     })

@@ -1,3 +1,5 @@
+#[path = "aci_palette.rs"]
+mod aci_palette;
 use super::geometry::{self, Point};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,43 +22,21 @@ impl Color {
     pub fn rgb(self) -> [u8; 3] {
         match self {
             Self::Rgb(n) => [(n >> 16) as u8, (n >> 8) as u8, n as u8],
-            Self::Aci(n) => {
-                let basic = [
-                    [220, 220, 220],
-                    [255, 0, 0],
-                    [255, 255, 0],
-                    [0, 255, 0],
-                    [0, 255, 255],
-                    [0, 0, 255],
-                    [255, 0, 255],
-                    [235, 235, 235],
-                    [128, 128, 128],
-                    [192, 192, 192],
-                ];
-                if n < 10 {
-                    return basic[n as usize];
-                }
-                if n >= 250 {
-                    let g = [51, 80, 105, 130, 190, 255][(n.min(255) - 250) as usize];
-                    return [g, g, g];
-                }
-                let h = ((n - 10) / 10) as f64 * 15.;
-                let shade = ((n - 10) % 10) as usize;
-                let v = [1., 1., 0.65, 0.65, 0.5, 0.5, 0.3, 0.3, 0.15, 0.15][shade];
-                let s = if shade % 2 == 0 { 1. } else { 0.5 };
-                let c = v * s;
-                let x = c * (1. - ((h / 60.) % 2. - 1.).abs());
-                let m = v - c;
-                let q = match (h / 60.) as usize {
-                    0 => [c, x, 0.],
-                    1 => [x, c, 0.],
-                    2 => [0., c, x],
-                    3 => [0., x, c],
-                    4 => [x, 0., c],
-                    _ => [c, 0., x],
-                };
-                q.map(|v| ((v + m) * 255.).round() as u8)
+            Self::Aci(n) => aci_palette::rgb(n),
+        }
+    }
+    pub fn rgb_for_background(self, background: [u8; 3]) -> [u8; 3] {
+        if self == Self::Aci(7) {
+            let luminance = 299 * background[0] as u32
+                + 587 * background[1] as u32
+                + 114 * background[2] as u32;
+            if luminance > 128000 {
+                [0; 3]
+            } else {
+                [255; 3]
             }
+        } else {
+            self.rgb()
         }
     }
 }

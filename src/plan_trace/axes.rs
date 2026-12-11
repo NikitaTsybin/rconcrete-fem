@@ -1,6 +1,26 @@
 //! Project-wide setting-out axes. Their geometry never enters the FE model.
 use super::*;
 
+pub(super) fn extend(points: [Point; 2], distance: f64) -> [Point; 2] {
+    let [a, b] = points;
+    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if length <= 1e-9 || !length.is_finite() || !distance.is_finite() {
+        return points;
+    }
+    let d = [
+        (b[0] - a[0]) / length * distance,
+        (b[1] - a[1]) / length * distance,
+    ];
+    [[a[0] - d[0], a[1] - d[1]], [b[0] + d[0], b[1] + d[1]]]
+}
+pub(super) fn display_segment(c: &Contour) -> Option<[Point; 2]> {
+    (c.kind == Kind::Axis && c.points.len() == 2)
+        .then(|| extend([c.points[0], c.points[1]], c.placement.axis_extension_mm))
+}
+pub(super) fn display_path(c: &Contour) -> Vec<Point> {
+    display_segment(c).map_or_else(|| c.points.clone(), |p| p.to_vec())
+}
+
 pub(super) fn segments(a: (Pos2, f64), b: (Pos2, f64), rect: Rect) -> Vec<[(Pos2, f64); 2]> {
     let Some([start, end]) = clip_line(
         [a.0.x as f64, a.0.y as f64],
@@ -219,9 +239,10 @@ impl App {
         if c.points.len() != 2 {
             return;
         }
+        let points = display_segment(c).unwrap();
         let [a, b] = [
-            camera.screen(c.points[0], rect),
-            camera.screen(c.points[1], rect),
+            camera.screen(points[0], rect),
+            camera.screen(points[1], rect),
         ];
         for [a, b] in segments((a, 0.), (b, 0.), rect) {
             painter.line_segment([a.0, b.0], stroke);
@@ -245,7 +266,7 @@ impl App {
             .iter()
             .filter(|c| c.kind == Kind::Axis && self.contour_visible(c))
         {
-            for p in &c.points {
+            for p in display_segment(c).into_iter().flatten() {
                 let world = [p[0], p[1], self.source_heights(c)[0]];
                 let q = project(world);
                 if rect.contains(q.0)

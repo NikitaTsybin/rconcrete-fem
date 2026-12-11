@@ -212,6 +212,27 @@ impl App {
         rect: Rect,
         exclude: Option<u64>,
     ) -> Option<(snap::Snap, [f64; 3])> {
+        self.spatial_vertex_snap_impl(pointer, project, projected, rect, exclude, None)
+    }
+    pub(super) fn spatial_snap_without_underlay(
+        &self,
+        pointer: Pos2,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        projected: &[(Pos2, f64)],
+        rect: Rect,
+        exclude: Option<u64>,
+    ) -> Option<(snap::Snap, [f64; 3])> {
+        self.spatial_vertex_snap_impl(pointer, project, projected, rect, None, exclude)
+    }
+    fn spatial_vertex_snap_impl(
+        &self,
+        pointer: Pos2,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        projected: &[(Pos2, f64)],
+        rect: Rect,
+        exclude: Option<u64>,
+        exclude_underlay: Option<u64>,
+    ) -> Option<(snap::Snap, [f64; 3])> {
         if !self.snap_settings.geometry_nodes {
             return None;
         }
@@ -225,18 +246,27 @@ impl App {
                 }
             }
         };
+        let rigid_masters = self
+            .contours
+            .iter()
+            .filter(|c| c.kind == Kind::Column)
+            .filter_map(|c| c.points.first().map(|p| (c.id, *p)))
+            .collect::<BTreeMap<_, _>>();
         for (id, z, outline) in self.column_rigid_outlines() {
             if Some(id) != exclude {
+                if let Some(p) = rigid_masters.get(&id) {
+                    consider([p[0], p[1], z]);
+                }
                 for p in outline {
                     consider([p[0], p[1], z]);
                 }
             }
         }
-        for c in self
-            .contours
-            .iter()
-            .filter(|c| Some(c.id) != exclude && self.contour_visible(c))
-        {
+        for c in self.contours.iter().filter(|c| {
+            Some(c.id) != exclude
+                && self.contour_visible(c)
+                && (c.kind != Kind::Column || self.drawing_visibility.columns)
+        }) {
             if c.is_free_beam() {
                 self.source_beam_path(c).into_iter().for_each(&mut consider);
                 continue;
@@ -252,6 +282,13 @@ impl App {
                 }
                 for p in handles {
                     consider([p[0], p[1], z]);
+                }
+            }
+        }
+        for u in &self.underlays {
+            if Some(u.id) != exclude_underlay && !self.skip_underlay_transform_snap(u.id) {
+                for world in self.underlay_view_nodes(u) {
+                    consider(world);
                 }
             }
         }
@@ -473,12 +510,16 @@ impl App {
                     }
                 }
                 self.draw_dynamic_length(&painter, rect, Some(target));
-                let points =
-                    if self.mode == Some(Kind::Triangulation) && self.triangulation_grid.active {
-                        self.triangulation_grid.points(target).unwrap_or_default()
-                    } else {
-                        self.sketch_preview(Some(target))
-                    };
+                let points = if self.mode == Some(Kind::Axis) && self.axis_grid.active {
+                    self.paint_axis_grid_preview(&painter, rect, target, &|p| {
+                        project([p[0], p[1], z])
+                    });
+                    vec![]
+                } else if self.mode == Some(Kind::Triangulation) && self.triangulation_grid.active {
+                    self.triangulation_grid.points(target).unwrap_or_default()
+                } else {
+                    self.sketch_preview(Some(target))
+                };
                 let ink = self.mode.map_or(Color32::WHITE, |k| self.contour_color(k));
                 for edge in points.windows(2) {
                     builder.line(
