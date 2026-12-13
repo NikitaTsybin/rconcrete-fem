@@ -35,7 +35,7 @@ pub(super) fn result_label(
 }
 
 pub(super) fn static_deformation_settings(ctx: &egui::Context) -> (bool, f64) {
-    ctx.data(|data| data.get_temp(egui::Id::new("static_deformation")))
+    ctx.data(|data| data.get_temp(egui::Id::unique("static_deformation")))
         .unwrap_or((false, 100.))
 }
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -68,13 +68,17 @@ impl AnalysisLoadSource {
         combinations: &[Combination],
         variant: Variant,
     ) -> Result<(Vec<(u64, f64)>, String), String> {
-        let (weights, name) = match self {
+        let (weights, name, variant) = match self {
             Self::LoadCase(id) => {
                 let case = cases
                     .iter()
                     .find(|case| case.id == id)
                     .ok_or("выберите загружение")?;
-                (vec![(id, variant.weight(case, 1.)?)], case.display_name())
+                (
+                    vec![(id, variant.weight(case, 1.)?)],
+                    case.display_name(),
+                    variant,
+                )
             }
             Self::Combination(id) => {
                 let combination = combinations
@@ -84,6 +88,7 @@ impl AnalysisLoadSource {
                 (
                     combination.weights(cases, variant)?,
                     format!("Сочетание {}", combination.display_name()),
+                    combination.fixed_variant.unwrap_or(variant),
                 )
             }
         };
@@ -668,7 +673,7 @@ impl App {
         rect: Rect,
         pointer: Option<Pos2>,
     ) {
-        self.paint_thickness_values(painter, rect, |[x, y, _]| {
+        self.paint_schema_values(painter, rect, |[x, y, _]| {
             Some((self.camera.screen([x, y], rect), 0.))
         });
         self.schema_legend(painter, rect);
@@ -1110,7 +1115,7 @@ impl App {
         self.show_results = show;
         self.punching_view = None;
         self.length_view = 0;
-        ctx.data_mut(|d| d.remove::<ModalView>(egui::Id::new("modal_view")));
+        ctx.data_mut(|d| d.remove::<ModalView>(egui::Id::unique("modal_view")));
         self.result_field = field;
     }
     fn displacement_buttons(&mut self, ui: &mut egui::Ui, has_shell: bool) {
@@ -1190,7 +1195,7 @@ impl App {
                 });
                 if calculated && self.selected_result().is_some() && self.fe_mesh.is_some() {
                     ui.horizontal(|ui| {
-                        let id = egui::Id::new("static_deformation");
+                        let id = egui::Id::unique("static_deformation");
                         let (mut enabled, mut scale) = static_deformation_settings(ui.ctx());
                         if ui
                             .selectable_label(enabled, "Δ")
@@ -1201,9 +1206,9 @@ impl App {
                             if enabled {
                                 self.spatial.enabled = true;
                                 ui.ctx().data_mut(|d| {
-                                    d.remove::<ModalView>(egui::Id::new("modal_view"));
+                                    d.remove::<ModalView>(egui::Id::unique("modal_view"));
                                     if self.show_results && displacement_field(self.result_field) {
-                                        d.insert_temp(egui::Id::new("deformation_only"), true);
+                                        d.insert_temp(egui::Id::unique("deformation_only"), true);
                                     }
                                 });
                             }
@@ -1370,7 +1375,7 @@ impl App {
         }
     }
     fn deformation_display_mode(ui: &mut egui::Ui) {
-        let id = egui::Id::new("deformation_only");
+        let id = egui::Id::unique("deformation_only");
         let mut only = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
         egui::ComboBox::from_id_salt("deformation_display")
             .selected_text(if only {
@@ -1386,7 +1391,7 @@ impl App {
     }
 
     pub(super) fn displayed_shape(&self, ctx: &egui::Context, buckling: bool) -> Option<ModalView> {
-        ctx.data(|d| d.get_temp::<ModalView>(egui::Id::new("modal_view")))
+        ctx.data(|d| d.get_temp::<ModalView>(egui::Id::unique("modal_view")))
             .filter(|view| {
                 view.source.is_buckling() == buckling
                     && view.mesh_generation == self.mesh_generation
@@ -1399,7 +1404,7 @@ impl App {
         let Some(result) = self.analysis.as_ref().and_then(|r| r.buckling.as_ref()) else {
             return;
         };
-        let view_id = egui::Id::new("modal_view");
+        let view_id = egui::Id::unique("modal_view");
         let mut view = self.displayed_shape(ui.ctx(), true);
         let mut changed_view = false;
         ui.collapsing("Формы потери устойчивости", |ui| {
@@ -1475,7 +1480,7 @@ impl App {
         if let Some(view) = view {
             ui.ctx().data_mut(|d| {
                 if changed_view {
-                    let static_id = egui::Id::new("static_deformation");
+                    let static_id = egui::Id::unique("static_deformation");
                     if let Some((_, scale)) = d.get_temp::<(bool, f64)>(static_id) {
                         d.insert_temp(static_id, (false, scale));
                     }
@@ -1524,9 +1529,9 @@ impl App {
                         }
                         Ok((mass, modes)) => {
                             ui.label(format!("Масса: {mass:.3} т"));
-                            let view_id = egui::Id::new("modal_view");
-                            let amplitude_id = egui::Id::new("vibration_amplitude");
-                            let quantity_id = egui::Id::new("vibration_components");
+                            let view_id = egui::Id::unique("modal_view");
+                            let amplitude_id = egui::Id::unique("vibration_amplitude");
+                            let quantity_id = egui::Id::unique("vibration_components");
                             let (mut total, mut axes) = ui
                                 .ctx()
                                 .data(|d| d.get_temp::<(bool, u8)>(quantity_id))
@@ -1640,7 +1645,7 @@ impl App {
                                         show_sensitivity: false,
                                     });
                                 }
-                                let static_id = egui::Id::new("static_deformation");
+                                let static_id = egui::Id::unique("static_deformation");
                                 ui.ctx().data_mut(|d| {
                                     if let Some((_, scale)) = d.get_temp::<(bool, f64)>(static_id) {
                                         d.insert_temp(static_id, (false, scale));
@@ -1703,8 +1708,9 @@ impl App {
                                 self.invalidate_scene_buffers();
                                 self.spatial.cache_reset();
                             }
-                            ui.ctx()
-                                .data_mut(|d| d.remove::<ModalView>(egui::Id::new("modal_view")));
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<ModalView>(egui::Id::unique("modal_view"))
+                            });
                         }
                     }
                     egui::ComboBox::from_id_salt("length_axis")

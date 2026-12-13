@@ -41,6 +41,7 @@ impl ChoiceFilter {
 enum Criterion {
     Floor,
     Section,
+    Thickness,
     Material,
     Design,
     RigidOffset,
@@ -84,11 +85,12 @@ enum Criterion {
 }
 
 impl Criterion {
-    const ALL: [Self; 42] = [
+    const ALL: [Self; 43] = [
         Self::Floor,
         Self::MovementLock,
         Self::LinkedFloors,
         Self::Section,
+        Self::Thickness,
         Self::Material,
         Self::Design,
         Self::RigidOffset,
@@ -133,6 +135,7 @@ impl Criterion {
         match self {
             Self::Floor => "Этаж",
             Self::Section => "Сечение",
+            Self::Thickness => "Толщина, мм",
             Self::Material => "Материал",
             Self::Design => "Конструирование",
             Self::RigidOffset => "Жёсткие вставки",
@@ -181,7 +184,9 @@ impl Criterion {
             Self::SpaceType => kind == Kind::Space,
             Self::Floor | Self::LinkedFloors => kind != Kind::Axis,
             Self::MovementLock => true,
-            Self::Section | Self::Material | Self::Design => section_family(kind).is_some(),
+            Self::Thickness => matches!(kind, Kind::Slab | Kind::Support),
+            Self::Section => matches!(kind, Kind::Beam | Kind::Column),
+            Self::Material | Self::Design => section_family(kind).is_some(),
             Self::RigidOffset | Self::SlabCuts | Self::SlabFoundation | Self::ReceivesWind => {
                 kind == Kind::Slab
             }
@@ -243,6 +248,7 @@ impl Criterion {
             Self::Floor
                 | Self::SpaceType
                 | Self::Section
+                | Self::Thickness
                 | Self::Material
                 | Self::Design
                 | Self::RigidOffset
@@ -273,6 +279,10 @@ impl Criterion {
             Self::SpaceType => space_type_key(app.space_type_name(contour)),
             Self::Floor => app.building.owner(contour.id),
             Self::Section => section().unwrap_or(0),
+            Self::Thickness => library
+                .plate_thickness_mm
+                .get(&contour.id)
+                .map_or(0, |h| h.to_bits()),
             Self::Material => library
                 .material_id(contour.id)
                 .or_else(|| {
@@ -598,8 +608,8 @@ impl State {
         let criterion = *criterion;
         let mut confirm = false;
         let mut cancel = false;
-        let response =
-            egui::Modal::new(egui::Id::new(("contour_filter_values", criterion))).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique(("contour_filter_values", criterion)))
+            .show(ctx, |ui| {
                 if criterion == Criterion::Floor {
                     ui.heading("Этажи для фильтра");
                 } else {
@@ -700,7 +710,7 @@ pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
         Stroke::new(1.5_f32, style.fg_stroke.color),
     ));
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Фильтр объектов")
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Фильтр объектов")
     });
     response.on_hover_text("Фильтр объектов")
 }
@@ -741,6 +751,15 @@ impl App {
                     name: f.name.clone(),
                     elevation_mm: Some(f.elevation_mm),
                 })
+                .collect(),
+            Criterion::Thickness => self
+                .contours
+                .iter()
+                .filter(|c| c.kind == kind)
+                .filter_map(|c| library.plate_thickness_mm.get(&c.id).map(|h| h.to_bits()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|h| Choice::named(h, format!("{} мм", f64::from_bits(h))))
                 .collect(),
             Criterion::Section => std::iter::once(Choice::named(0, "Без сечения"))
                 .chain(
@@ -1051,7 +1070,7 @@ impl App {
                             if ui.add_enabled(filter.name.is_none(),egui::Button::new("Наименование")).clicked() {
                                 filter.name = Some(String::new());
                                 filter.matched = None;
-                                ui.close_menu();
+                                ui.close();
                             }
                             for criterion in Criterion::ALL {
                                 if !criterion.applies(filter.kind) {
@@ -1065,13 +1084,13 @@ impl App {
                                     };
                                     filter.choices.insert(criterion, ChoiceFilter::Single(value));
                                     filter.matched = None;
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                             if matches!(filter.kind, Kind::Hole | Kind::WallOpening) && ui.add_enabled(!filter.use_area, egui::Button::new("Площадь отверстия")).clicked() {
                                 filter.use_area = true;
                                 filter.matched = None;
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                         let area = filter.area_active()
@@ -1140,7 +1159,8 @@ mod tests {
         let mut time = 0.;
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
             time += 0.1;
-            ctx.run(
+            crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1155,9 +1175,9 @@ mod tests {
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
-        let before = ctx
-            .memory(|m| m.area_rect(egui::Id::new("Фильтр объектов")))
-            .unwrap();
+        // Window::new hashes the optional text of its atoms in egui 0.38.
+        let window = egui::Id::unique(Some("Фильтр объектов"));
+        let before = ctx.memory(|m| m.area_rect(window)).unwrap();
         let fields = |out: &egui::FullOutput| {
             let header = out
                 .shapes
@@ -1205,9 +1225,7 @@ mod tests {
             }],
         );
         let out = frame(&mut app, vec![]);
-        let after = ctx
-            .memory(|m| m.area_rect(egui::Id::new("Фильтр объектов")))
-            .unwrap();
+        let after = ctx.memory(|m| m.area_rect(window)).unwrap();
         assert!(
             after.width() > before.width() + 200.,
             "{before:?} => {after:?}"
@@ -1371,7 +1389,8 @@ mod tests {
         app.contours[3].placement.slab_rigid_z_mm = -0.;
         app.contours[4].placement.slab_rigid_z_mm = 100.;
         app.view_visibility.contours.insert(5);
-        app.stiffnesses.assignments = BTreeMap::from([(1, 1), (2, 2), (3, 1), (4, 2), (5, 2)]);
+        app.stiffnesses.plate_thickness_mm =
+            BTreeMap::from([(1, 200.), (2, 300.), (3, 200.), (4, 300.), (5, 300.)]);
         let elastic = ElasticMaterial {
             e_mpa: 30000.,
             nu: 0.2,
@@ -1391,8 +1410,8 @@ mod tests {
                 },
             );
         }
-        app.stiffnesses.elastic_assignments.insert(1, 10);
-        app.stiffnesses.contour_materials = BTreeMap::from([(2, 10), (3, 11), (5, 10)]);
+
+        app.stiffnesses.contour_materials = BTreeMap::from([(1, 10), (2, 10), (3, 11), (5, 10)]);
         for id in [20, 21] {
             app.stiffnesses.designs.insert(
                 id,
@@ -1403,12 +1422,12 @@ mod tests {
                 },
             );
         }
-        app.stiffnesses.design_assignments.insert(1, 20);
-        app.stiffnesses.contour_designs = BTreeMap::from([(2, 20), (3, 21), (5, 20)]);
+
+        app.stiffnesses.contour_designs = BTreeMap::from([(1, 20), (2, 20), (3, 21), (5, 20)]);
         let choices = BTreeMap::from([
             (
-                Criterion::Section,
-                ChoiceFilter::Multiple(BTreeSet::from([1, 2])),
+                Criterion::Thickness,
+                ChoiceFilter::Multiple(BTreeSet::from([200f64.to_bits(), 300f64.to_bits()])),
             ),
             (Criterion::Material, ChoiceFilter::Single(10)),
             (Criterion::Design, ChoiceFilter::Single(20)),
@@ -1441,10 +1460,10 @@ mod tests {
             rectangle(1, Kind::Support, 1000.),
             rectangle(2, Kind::Hole, 1000.),
         ];
-        app.stiffnesses.assignments.insert(1, 2);
+        app.stiffnesses.plate_thickness_mm.insert(1, 200.);
         app.contours[0].placement.wall_rigid_zones = true;
         let wall = BTreeMap::from([
-            (Criterion::Section, ChoiceFilter::Single(2)),
+            (Criterion::Thickness, ChoiceFilter::Single(200f64.to_bits())),
             (Criterion::WallRigidZones, ChoiceFilter::Single(1)),
         ]);
         assert_eq!(app.filtered_contour_ids(Kind::Support, None, &wall), [1]);
@@ -1573,22 +1592,30 @@ mod tests {
             (Kind::Column, 2, Family::Column, 20),
             (Kind::Slab, 3, Family::Slab, 21),
         ] {
-            let section = app.stiffnesses.add(family, Default::default());
-            app.stiffnesses.assignments.insert(id, section);
-            app.stiffnesses.elastic_assignments.insert(section, 10);
-            app.stiffnesses.design_assignments.insert(section, design);
+            let (criterion, section) = if family.is_plate() {
+                app.stiffnesses.plate_thickness_mm.insert(id, 200.);
+                app.stiffnesses.contour_materials.insert(id, 10);
+                app.stiffnesses.contour_designs.insert(id, design);
+                (Criterion::Thickness, 200f64.to_bits())
+            } else {
+                let section = app.stiffnesses.add(family, Default::default());
+                app.stiffnesses.assignments.insert(id, section);
+                app.stiffnesses.elastic_assignments.insert(section, 10);
+                app.stiffnesses.design_assignments.insert(section, design);
+                (Criterion::Section, section)
+            };
             if kind == Kind::Beam {
                 app.stiffnesses.assignments.insert(4, section);
                 app.stiffnesses.contour_materials.insert(4, 11);
             }
             let filters = BTreeMap::from([
-                (Criterion::Section, ChoiceFilter::Single(section)),
+                (criterion, ChoiceFilter::Single(section)),
                 (Criterion::Material, ChoiceFilter::Single(10)),
                 (Criterion::Design, ChoiceFilter::Single(design)),
             ]);
             assert_eq!(app.filtered_contour_ids(kind, None, &filters), vec![id]);
             assert!(app
-                .contour_filter_choices(kind, Criterion::Section)
+                .contour_filter_choices(kind, criterion)
                 .iter()
                 .any(|c| c.id == section));
             assert!(!app

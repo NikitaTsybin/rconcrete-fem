@@ -13,7 +13,7 @@ mod source_dxf;
 pub use app::run;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use app::{lir_worker_read, lir_worker_recover};
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "parallel-solver")))]
 pub use app::{start_web, stop_web};
 mod platform;
 
@@ -88,3 +88,21 @@ mod rigid_links;
 pub(super) mod foundation;
 
 pub(super) mod intersections;
+
+/// Test frames inspect shapes and input without a GPU texture consumer.
+#[cfg(test)]
+mod headless {
+    use eframe::egui::{Context, FullOutput, RawInput, Ui};
+
+    pub fn ui(ctx: &Context, input: RawInput, draw: impl FnMut(&mut Ui)) -> FullOutput {
+        let mut frame = ctx.run_ui(input, draw);
+        frame.textures_delta.clear();
+        frame
+    }
+
+    pub fn pass(ctx: &Context, input: RawInput, draw: impl FnMut(&Context)) -> FullOutput {
+        let mut frame = ctx.run_pass(input, draw);
+        frame.textures_delta.clear();
+        frame
+    }
+}

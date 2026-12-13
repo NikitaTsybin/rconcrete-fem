@@ -1022,7 +1022,7 @@ impl App {
             && (ctx.input(|i| !i.events.is_empty() || i.pointer.any_down())
                 || (self.spatial.enabled
                     && ctx
-                        .data(|d| d.get_temp::<fem_ui::ModalView>(egui::Id::new("modal_view")))
+                        .data(|d| d.get_temp::<fem_ui::ModalView>(egui::Id::unique("modal_view")))
                         .is_some_and(|v| {
                             v.playing
                                 && v.mesh_generation == self.mesh_generation

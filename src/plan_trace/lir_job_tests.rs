@@ -40,7 +40,8 @@ fn background_restore_preserves_geometry_and_worker_result_roundtrips() {
 }
 
 fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
-    let _ = ctx.run(
+    let _ = crate::plan_trace::headless::pass(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
             events,

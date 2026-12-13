@@ -122,6 +122,7 @@ fn overlapping_line_loads_attach_once_and_preserve_unattached_portions() {
         gravity: 10.,
         weight_factor: 0.,
         title: "Partial line load overlap".into(),
+        ..Default::default()
     };
     let export = encode_with_surfaces(
         &all,
@@ -183,7 +184,7 @@ fn materials_are_shared_and_assignments_survive_interleaved_sections() {
         contour(2, Kind::Beam),
         contour(3, Kind::Slab),
     ];
-    let library = stiffness::Library::default();
+    let library = stiffness::Library::legacy_fixture();
     let plate = library.entries[&1].clone();
     let beam = library.entries[&3].clone();
     let mut renamed = plate.clone();
@@ -211,7 +212,7 @@ fn materials_are_shared_and_assignments_survive_interleaved_sections() {
 
 #[test]
 fn section_keys_keep_dimensions_elastic_properties_and_density_distinct() {
-    let base = stiffness::Library::default().entries[&1].clone();
+    let base = stiffness::Library::legacy_fixture().entries[&1].clone();
     let all = (1..=7)
         .map(|id| contour(id, Kind::Slab))
         .collect::<Vec<_>>();

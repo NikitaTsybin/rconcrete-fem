@@ -444,10 +444,9 @@ fn properties_changed_in_fem_are_preserved_and_dxf_readonly_changes_are_rejected
 }
 
 #[test]
+#[ignore = "requires FEM_EXTERNAL_DXF_REOPEN"]
 fn independently_saved_dxf_is_read_without_guessing_entity_ids() {
-    let Some(path) = std::env::var_os("FEM_EXTERNAL_DXF_REOPEN") else {
-        return;
-    };
+    let path = std::env::var_os("FEM_EXTERNAL_DXF_REOPEN").expect("set FEM_EXTERNAL_DXF_REOPEN");
     let p = dxf::read(&std::fs::read(path).unwrap()).unwrap();
     let mut app = app();
     app.revit_identity =

@@ -39,8 +39,8 @@ mod tests {
         }
         app.sync_stiffness_sources();
         let [first, second] = [app.contours[0].id, app.contours[1].id];
-        let section = app.stiffnesses.assignments[&first];
-        assert_eq!(app.stiffnesses.assignments[&second], section);
+        let section = app.stiffnesses.plate_thickness_mm[&first];
+        assert_eq!(app.stiffnesses.plate_thickness_mm[&second], section);
         let first_material = app.stiffnesses.material_id(first).unwrap();
         let second_material = app.stiffnesses.elastic.keys().next_back().unwrap() + 1;
         let mut material = app.stiffnesses.elastic[&first_material].clone();
@@ -55,7 +55,9 @@ mod tests {
         app.stiffnesses
             .material_colors
             .insert(second_material, [90, 80, 60]);
-        app.stiffnesses.colors.insert(section, [22, 44, 66]);
+        app.stiffnesses
+            .thickness_colors
+            .insert(section.to_string(), [22, 44, 66]);
         app.drawing_visibility.stiffness_colors = true;
         app.drawing_visibility.material_colors = true;
         assert_eq!(
@@ -109,10 +111,10 @@ mod tests {
         let before = app.contours.clone();
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("self_weight"),
+                egui::Id::unique("self_weight"),
             ));
             app.draw_loads(&painter, app.camera, rect);
         });
@@ -121,10 +123,10 @@ mod tests {
         ));
         assert_eq!(app.contours, before);
         app.show_loads = false;
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("self_weight"),
+                egui::Id::unique("self_weight"),
             ));
             app.draw_loads(&painter, app.camera, rect);
         });
@@ -160,10 +162,10 @@ mod tests {
             assert!(!a.selectable(&a.contours[0]));
             assert!(a.selected.is_none());
             assert!(a.snap([0., 0.], None).is_none());
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Middle,
-                    egui::Id::new("loads"),
+                    egui::Id::unique("loads"),
                 ));
                 a.draw_loads(&painter, a.camera, viewport);
             });
@@ -277,6 +279,13 @@ impl Default for Visibility {
     }
 }
 impl Visibility {
+    /// In 3D the structure edge pass owns the entire wall outline, including openings.
+    /// Keep border() unchanged for visibility, picking and the 2D plan.
+    pub(super) fn spatial_border(self, kind: Kind) -> bool {
+        self.border(kind)
+            && !(self.structure_edges && matches!(kind, Kind::Support | Kind::WallOpening))
+    }
+
     pub fn border(self, kind: Kind) -> bool {
         match kind {
             Kind::Axis => self.axes,
@@ -363,6 +372,16 @@ impl App {
         }
         if !self.drawing_visibility.stiffness_colors {
             return None;
+        }
+        if family.is_plate() {
+            let h = self.stiffnesses.plate_thickness_mm.get(&id)?;
+            let [r, g, b] = self
+                .stiffnesses
+                .thickness_colors
+                .get(&h.to_string())
+                .copied()
+                .unwrap_or_else(|| family.default_color());
+            return Some(Color32::from_rgb(r, g, b));
         }
         let property = self.stiffnesses.assignments.get(&id)?;
         let [r, g, b] = self
@@ -544,7 +563,7 @@ impl App {
         self.apply_appearance(ui.ctx());
     }
     pub(super) fn apply_appearance(&self, ctx: &egui::Context) {
-        if ctx.style().visuals.dark_mode != self.drawing_visibility.dark_theme {
+        if ctx.global_style().visuals.dark_mode != self.drawing_visibility.dark_theme {
             ctx.set_visuals(if self.drawing_visibility.dark_theme {
                 egui::Visuals::dark()
             } else {
@@ -627,7 +646,7 @@ impl App {
         }
         let mut open = self.drawing_flags_open;
         let window = egui::Window::new("Флаги рисования")
-            .id(egui::Id::new("drawing_flags_window"))
+            .id(egui::Id::unique("drawing_flags_window"))
             .order(egui::Order::Foreground)
             .open(&mut open)
             .movable(mobile)
@@ -640,7 +659,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("drawing_flags_scroll")
-                    .max_height((ctx.screen_rect().height() - 100.).max(80.))
+                    .max_height((ctx.content_rect().height() - 100.).max(80.))
                     .show(ui, |ui| self.drawing_flags_controls(ui));
             });
         if let Some(response) = response.filter(|_| !mobile) {
@@ -702,7 +721,7 @@ impl App {
         if ui
             .checkbox(
                 &mut self.drawing_visibility.stiffness_colors,
-                "Цвета жёсткостей",
+                "Цвета толщин и сечений",
             )
             .changed()
             && self.drawing_visibility.stiffness_colors
@@ -736,7 +755,9 @@ impl App {
             ui.label("Габариты опор");
         });
         ui.checkbox(&mut self.drawing_visibility.structure_edges, "Рёбра")
-            .on_hover_text("Рёбра стен, колонн и включённых объёмов балок и плит в 3D");
+            .on_hover_text(
+                "Рёбра плит, стен, колонн и объёмных балок в 3D. Обводят также отверстия и проёмы.",
+            );
         ui.checkbox(&mut self.drawing_visibility.beam_extents, "Габариты балок")
             .on_hover_text("Показывать сечения балок в 3D с учётом поворота и жёстких вставок.");
         ui.checkbox(
@@ -892,13 +913,14 @@ mod compact_row_regression {
         let mut positions = vec![];
         let mut enabled = true;
         let mut color = [80, 120, 160];
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.))),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     let side = ui.spacing().icon_width;
                     for coloured in [true, false] {
                         ui.horizontal(|ui| {
@@ -948,7 +970,7 @@ pub(super) fn window_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
         ));
     }
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Флаги рисования")
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Флаги рисования")
     });
     response.on_hover_text("Флаги рисования")
 }
@@ -977,9 +999,8 @@ pub(super) fn properties_button(ui: &mut egui::Ui, open: bool) -> egui::Response
             style.fg_stroke.color,
         );
     }
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Свойства")
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Свойства"));
     response.on_hover_text("Свойства")
 }
 

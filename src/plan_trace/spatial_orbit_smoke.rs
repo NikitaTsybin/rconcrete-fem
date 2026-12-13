@@ -22,7 +22,7 @@ struct Frame {
 pub(super) struct Smoke {
     out: PathBuf,
     frame: usize,
-    captures: usize,
+    captures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     rows: Vec<Frame>,
 }
 
@@ -71,7 +71,7 @@ impl App {
             self.spatial.orbit_smoke = Some(Smoke {
                 out,
                 frame: 0,
-                captures: 0,
+                captures: Default::default(),
                 rows: Vec::new(),
             });
         }
@@ -129,35 +129,17 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
             return true;
         }
-        for event in ctx.input(|i| i.events.clone()) {
-            if let egui::Event::Screenshot {
-                image, user_data, ..
-            } = event
-            {
-                let Some(name) = user_data
-                    .data
-                    .as_ref()
-                    .and_then(|p| p.downcast_ref::<String>())
-                else {
-                    continue;
-                };
-                let mut bytes =
-                    format!("P6\n{} {}\n255\n", image.size[0], image.size[1]).into_bytes();
-                for p in &image.pixels {
-                    bytes.extend_from_slice(&p.to_array()[..3]);
-                }
-                std::fs::write(state.out.join(name), bytes).expect("write orbit capture");
-                state.captures += 1;
-            }
-        }
         if (WARMUP..WARMUP + 2 * POSES).contains(&state.frame) && CAPTURES.contains(&state.pose()) {
             let mode = if state.use_hull() { "hull" } else { "full" };
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
-                format!("{mode}-{:02}.ppm", state.pose()),
-            )));
+            let path = state.out.join(format!("{mode}-{:02}.ppm", state.pose()));
+            let captures = state.captures.clone();
+            ctx.request_screenshot(move |image| {
+                std::fs::write(path, smoke_ppm(&image)).expect("write orbit capture");
+                captures.fetch_add(1, std::sync::atomic::Ordering::Release);
+            });
         }
         state.frame += 1;
-        if state.captures == 2 * CAPTURES.len() {
+        if state.captures.load(std::sync::atomic::Ordering::Acquire) == 2 * CAPTURES.len() {
             assert_eq!(state.rows.len(), 2 * POSES);
             let rows = serde_json::to_vec_pretty(&state.rows).unwrap();
             std::fs::write(state.out.join("frames.json"), rows).expect("write orbit timings");

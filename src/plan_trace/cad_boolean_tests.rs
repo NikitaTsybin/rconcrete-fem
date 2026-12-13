@@ -228,7 +228,7 @@ fn union_of_four_linked_areas_reuses_assignments_and_keeps_separate_pieces() {
     ]);
     app.next_id = 5;
     for c in &app.contours {
-        app.stiffnesses.assignments.insert(c.id, 1);
+        app.stiffnesses.plate_thickness_mm.insert(c.id, 275.);
     }
     app.building.enabled = true;
     app.building.floors.push(building::Floor {
@@ -243,7 +243,7 @@ fn union_of_four_linked_areas_reuses_assignments_and_keeps_separate_pieces() {
     app.spatial.enabled = true;
     app.selection_all_floors = true;
     let before = app.contours.clone();
-    let assignments = app.stiffnesses.assignments.clone();
+    let assignments = app.stiffnesses.plate_thickness_mm.clone();
     let depth = app.history.len();
     let ids: Vec<_> = before.iter().map(|c| c.id).collect();
 
@@ -252,7 +252,7 @@ fn union_of_four_linked_areas_reuses_assignments_and_keeps_separate_pieces() {
     assert!((area(&app) - 4000000.).abs() < 1e-5);
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for c in &app.contours {
-        assert_eq!(app.stiffnesses.assignments.get(&c.id), Some(&1));
+        assert_eq!(app.stiffnesses.plate_thickness_mm.get(&c.id), Some(&275.));
         groups
             .entry(c.placement.floor_group.unwrap())
             .or_default()
@@ -266,7 +266,7 @@ fn union_of_four_linked_areas_reuses_assignments_and_keeps_separate_pieces() {
     assert_eq!(app.history.len(), depth + 1);
     app.undo();
     assert_eq!(app.contours, before);
-    assert_eq!(app.stiffnesses.assignments, assignments);
+    assert_eq!(app.stiffnesses.plate_thickness_mm, assignments);
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn boolean_refuses_unequal_loads_locks_dependencies_and_mixed_kinds_atomically()
 fn disconnected_results_copy_assignments_and_linked_floors_as_one_operation() {
     let mut app = fixture(Kind::Slab);
     for c in &app.contours {
-        app.stiffnesses.assignments.insert(c.id, 1);
+        app.stiffnesses.plate_thickness_mm.insert(c.id, 275.);
     }
     app.building.enabled = true;
     app.building.floors.push(building::Floor {
@@ -312,7 +312,7 @@ fn disconnected_results_copy_assignments_and_linked_floors_as_one_operation() {
     app.replicate_contours_to_floors(&[1, 2], &std::collections::BTreeSet::from([1, 2]))
         .unwrap();
     let before = app.contours.clone();
-    let assignments = app.stiffnesses.assignments.clone();
+    let assignments = app.stiffnesses.plate_thickness_mm.clone();
     let depth = app.history.len();
     app.cad_boolean(&[1, 2], BooleanOp::Xor).unwrap();
     assert_eq!(app.contours.len(), 4);
@@ -320,7 +320,7 @@ fn disconnected_results_copy_assignments_and_linked_floors_as_one_operation() {
     assert!(app
         .contours
         .iter()
-        .all(|c| app.stiffnesses.assignments.get(&c.id) == Some(&1)));
+        .all(|c| app.stiffnesses.plate_thickness_mm.get(&c.id) == Some(&275.)));
     let groups: std::collections::BTreeSet<_> = app
         .contours
         .iter()
@@ -338,7 +338,7 @@ fn disconnected_results_copy_assignments_and_linked_floors_as_one_operation() {
     }
     app.undo();
     assert_eq!(app.contours, before);
-    assert_eq!(app.stiffnesses.assignments, assignments);
+    assert_eq!(app.stiffnesses.plate_thickness_mm, assignments);
     app.contours
         .iter_mut()
         .find(|c| app.building.owner(c.id) == 2)

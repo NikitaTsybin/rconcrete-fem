@@ -139,7 +139,7 @@ impl Plane {
         layout: &Layout,
         floor: u64,
         z: f64,
-        step: f64,
+        mesh_step: Option<f64>,
     ) -> Result<Self, String> {
         let mut edges = Vec::new();
         let mut pins = Vec::new();
@@ -158,12 +158,11 @@ impl Plane {
             {
                 continue;
             }
-            let size = if c.kind == Kind::Hole {
-                step
-            } else {
-                c.mesh_step(step)
+            let points = match mesh_step {
+                Some(step) if c.kind == Kind::Hole => c.mesh_boundary(step)?,
+                Some(step) => c.mesh_boundary(c.mesh_step(step))?,
+                None => c.points.clone(),
             };
-            let points = c.mesh_boundary(size)?;
             if c.kind == Kind::Hole && c.curves.iter().all(|c| matches!(c, Curve::Line(..))) {
                 let opening = Polygon::new(super::ring(&points), vec![]).orient(Direction::Default);
                 openings.extend(opening.exterior().lines().filter_map(|l| {
@@ -375,7 +374,7 @@ pub(super) fn adjust(
     all: &[Contour],
     layout: &Layout,
     joints: &mut [Joint],
-    step: f64,
+    mesh_step: Option<f64>,
     tolerance: f64,
 ) -> Result<Alignment, String> {
     let columns = all
@@ -391,7 +390,7 @@ pub(super) fn adjust(
         let plane = match plates.entry((floor, z.to_bits())) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Plane::new(all, layout, floor, z, step)?)
+                entry.insert(Plane::new(all, layout, floor, z, mesh_step)?)
             }
         };
         let originals = joints[i].footprints.clone();

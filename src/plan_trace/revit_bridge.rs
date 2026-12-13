@@ -887,67 +887,68 @@ impl App {
                     Kind::Column => Family::Column,
                     _ => Family::Wall,
                 };
-                let previous = stiffness
-                    .assignments
-                    .get(&id)
-                    .and_then(|key| stiffness.entries.get(key))
-                    .cloned();
-                let design = stiffness.design_id(id);
-                let elastic = stiffness.material_id(id).or_else(|| {
-                    stiffness
+                if family.is_plate() {
+                    stiffness.plate_thickness_mm.insert(id, h);
+                } else {
+                    let previous = stiffness
                         .assignments
                         .get(&id)
-                        .and_then(|section| stiffness.elastic_assignments.get(section))
-                        .copied()
-                });
-                let mut material = previous.as_ref().map_or_else(
-                    || {
-                        if kind == Kind::Slab {
-                            Default::default()
-                        } else {
-                            crate::plan_trace::fem::element::Material::wall_default()
-                        }
-                    },
-                    |entry| entry.material,
-                );
-                material.thickness_mm = h;
-                let width = match shape {
-                    Shape::Member { width, .. } => width,
-                    _ => 200.,
-                };
-                let section = stiffness
-                    .entries
-                    .iter()
-                    .find_map(|(&key, entry)| {
-                        ((if family.is_plate() {
-                            entry.family.is_plate()
-                        } else {
-                            entry.family == family
-                                && (entry.width_mm - width).abs() < 1e-4
-                                && stiffness.design_assignments.get(&key).copied() == design
-                        }) && entry.material == material)
-                            .then_some(key)
-                    })
-                    .unwrap_or_else(|| {
-                        let id = stiffness.add(family, material);
-                        if !family.is_plate() {
-                            let entry = stiffness.entries.get_mut(&id).unwrap();
-                            entry.width_mm = width;
-                            if let Some(previous) = &previous {
-                                entry.reinforcement = previous.reinforcement;
-                            }
-                            if let Some(design) = design {
-                                stiffness.design_assignments.insert(id, design);
-                            }
-                        }
-                        id
+                        .and_then(|key| stiffness.entries.get(key))
+                        .cloned();
+                    let design = stiffness.design_id(id);
+                    let elastic = stiffness.material_id(id).or_else(|| {
+                        stiffness
+                            .assignments
+                            .get(&id)
+                            .and_then(|section| stiffness.elastic_assignments.get(section))
+                            .copied()
                     });
-                stiffness.assignments.insert(id, section);
-                if let Some(design) = design.filter(|_| family.is_plate()) {
-                    stiffness.contour_designs.insert(id, design);
-                }
-                if let Some(elastic) = elastic {
-                    stiffness.contour_materials.insert(id, elastic);
+                    let mut material = previous.as_ref().map_or_else(
+                        || {
+                            if kind == Kind::Slab {
+                                Default::default()
+                            } else {
+                                crate::plan_trace::fem::element::Material::wall_default()
+                            }
+                        },
+                        |entry| entry.material,
+                    );
+                    material.thickness_mm = h;
+                    let width = match shape {
+                        Shape::Member { width, .. } => width,
+                        _ => 200.,
+                    };
+                    let section = stiffness
+                        .entries
+                        .iter()
+                        .find_map(|(&key, entry)| {
+                            ((if family.is_plate() {
+                                entry.family.is_plate()
+                            } else {
+                                entry.family == family
+                                    && (entry.width_mm - width).abs() < 1e-4
+                                    && stiffness.design_assignments.get(&key).copied() == design
+                            }) && entry.material == material)
+                                .then_some(key)
+                        })
+                        .unwrap_or_else(|| {
+                            let id = stiffness.add(family, material);
+                            if !family.is_plate() {
+                                let entry = stiffness.entries.get_mut(&id).unwrap();
+                                entry.width_mm = width;
+                                if let Some(previous) = &previous {
+                                    entry.reinforcement = previous.reinforcement;
+                                }
+                                if let Some(design) = design {
+                                    stiffness.design_assignments.insert(id, design);
+                                }
+                            }
+                            id
+                        });
+                    stiffness.assignments.insert(id, section);
+                    if let Some(elastic) = elastic {
+                        stiffness.contour_materials.insert(id, elastic);
+                    }
                 }
             }
             if i.is_none() && revit_id.is_some() {
@@ -973,6 +974,9 @@ impl App {
                 .contour_floors
                 .retain(|id, _| !removed.contains(id));
             stiffness.assignments.retain(|id, _| !removed.contains(id));
+            stiffness
+                .plate_thickness_mm
+                .retain(|id, _| !removed.contains(id));
             stiffness
                 .contour_materials
                 .retain(|id, _| !removed.contains(id));

@@ -262,10 +262,10 @@ mod tests {
         assert!(generate(&vec![0; 307632]).is_err());
     }
     #[test]
+    #[ignore = "requires MINI_FEM_SPF_WRITE_SEED"]
     fn measured_fixture_reproduces_native_verified_output() {
-        let Some(path) = std::env::var_os("MINI_FEM_SPF_WRITE_SEED") else {
-            return;
-        };
+        let path =
+            std::env::var_os("MINI_FEM_SPF_WRITE_SEED").expect("set MINI_FEM_SPF_WRITE_SEED");
         let seed = fs::read(path).unwrap();
         let out = generate(&seed).unwrap();
         assert_eq!(out.len(), seed.len() + 1136);

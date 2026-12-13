@@ -561,27 +561,19 @@ pub(super) fn generate_with_front_columns(
     physical_contacts: Option<&[[[f64; 3]; 2]]>,
     front_columns: &[meshing::FrontColumn],
 ) -> Result<Mesh, String> {
-    fn segments(graph: &super::intersections::Graph) -> Vec<[[f64; 3]; 2]> {
-        graph
-            .lines
-            .iter()
-            .map(|s| s.ends)
-            .chain(graph.points.iter().map(|(p, _)| [*p, *p]))
-            .collect()
-    }
-    if let Some(contacts) = physical_contacts {
-        return generate_from_contacts(all, size, layout, options, contacts, None, front_columns);
-    }
-    let (physical, plate) =
-        super::intersections::build_for_meshing(all, &layout, size, options.align_joints)?;
-    let plate_contacts = plate.as_ref().map(segments);
+    let (physical, plate) = super::intersections::build_for_meshing(all, &layout, size)?;
+    let physical = physical_contacts
+        .is_none()
+        .then(|| physical.mesh_segments());
     generate_from_contacts(
         all,
         size,
         layout,
         options,
-        &segments(&physical),
-        plate_contacts.as_deref(),
+        physical_contacts
+            .or(physical.as_deref())
+            .unwrap_or_default(),
+        Some(&plate.mesh_segments()),
         front_columns,
     )
 }
@@ -935,7 +927,9 @@ fn generate_from_contacts(
                 .iter()
                 .filter(|(_, spans)| {
                     spans.iter().any(|e| {
-                        (plate_contacts.is_none() || e[1] - e[0] > WELD_TOLERANCE_MM)
+                        (plate_contacts.is_none()
+                            || !options.align_joints
+                            || e[1] - e[0] > WELD_TOLERANCE_MM)
                             && z >= e[0] - WELD_TOLERANCE_MM
                             && z <= e[1] + WELD_TOLERANCE_MM
                     })
@@ -1102,7 +1096,7 @@ fn generate_from_contacts(
     // The planar CDT is authoritative on a line shared with a plate.
     // Keep independent spacing only outside the plate's constrained edges.
     use rstar::{primitives::Line, RTree};
-    let plate_chains = plate_contacts.is_some().then(|| {
+    let plate_chains = paths.iter().any(|(c, _)| c.kind == Kind::Beam).then(|| {
         RTree::bulk_load(
             mesh.constrained_edges
                 .iter()
@@ -1125,12 +1119,18 @@ fn generate_from_contacts(
             .flat_map(|(e, _)| e.iter().copied())
             .filter(|&[x, y]| {
                 c.kind != Kind::Beam
-                    || plate_chains.as_ref().is_none_or(|chains| {
-                        chains
-                            .locate_within_distance([x, y, extent[0]], WELD_TOLERANCE_MM.powi(2))
-                            .next()
-                            .is_none()
-                    })
+                    || (path
+                        .windows(2)
+                        .any(|p| meshing::on_segment([x, y], [p[0], p[1]]))
+                        && plate_chains.as_ref().is_none_or(|chains| {
+                            chains
+                                .locate_within_distance(
+                                    [x, y, extent[0]],
+                                    WELD_TOLERANCE_MM.powi(2),
+                                )
+                                .next()
+                                .is_none()
+                        }))
             })
             .chain(
                 plate_pins
@@ -1373,6 +1373,129 @@ mod tests {
                 .all(|b| plate_edges.contains(&edge(b.nodes[0], b.nodes[1]))));
         }
     }
+
+    #[test]
+    fn beam_over_wall_uses_plate_spacing_at_its_own_elevation() {
+        let axis = vec![[0., 0.], [4000., 0.]];
+        let slab_points = vec![[0., 0.], [4000., 0.], [4000., 1500.], [0., 1500.]];
+        let mut beam = contour(4, Kind::Beam, axis.clone());
+        beam.support_open = true;
+        let all = [
+            contour(1, Kind::Slab, slab_points.clone()),
+            contour(2, Kind::Support, axis),
+            contour(3, Kind::Slab, slab_points),
+            beam,
+        ];
+        let layout = Layout {
+            levels: vec![
+                Level {
+                    id: 1,
+                    z: 0.,
+                    top: 2050.,
+                },
+                Level {
+                    id: 2,
+                    z: 2050.,
+                    top: 4100.,
+                },
+            ],
+            owners: BTreeMap::from([(1, 1), (2, 1), (3, 2), (4, 2)]),
+            legacy_wall_extent: None,
+        };
+        let options = quad_mesh::Options {
+            align_joints: false,
+            merge: true,
+            ..Default::default()
+        };
+        let contacts = [
+            [[137., 0., 0.], [462., 0., 0.]],
+            [[0., 0., 2050.], [4000., 0., 2050.]],
+        ];
+        let mesh = generate_with_intersections(&all, 500., layout, options, &contacts).unwrap();
+        let data = mesh.building.as_ref().unwrap();
+        let plate_edges = mesh
+            .elements
+            .iter()
+            .flat_map(|e| {
+                let [a, b, c] = e.nodes;
+                [edge(a, b), edge(b, c), edge(c, a)]
+            })
+            .filter(|e| {
+                e.iter()
+                    .all(|&n| data.z[n] == 2050. && mesh.nodes[n].xy[1] == 0.)
+            })
+            .collect::<BTreeSet<_>>();
+        let beam_edges = data
+            .beams
+            .iter()
+            .map(|b| edge(b.nodes[0], b.nodes[1]))
+            .collect();
+        assert!(plate_edges.len() > 1);
+        assert_eq!(plate_edges, beam_edges);
+    }
+
+    #[test]
+    fn a_new_constraint_replaces_preliminary_wall_contact_spacing() {
+        let slab = contour(
+            1,
+            Kind::Slab,
+            vec![[0., 0.], [1600., 0.], [1600., 1200.], [0., 1200.]],
+        );
+        let wall = contour(2, Kind::Support, vec![[0., 0.], [1600., 0.]]);
+        let mut footprint_edge =
+            contour(3, Kind::Triangulation, vec![[400.05, 0.], [400.05, 700.]]);
+        footprint_edge.support_open = true;
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 2000.,
+            }],
+            owners: BTreeMap::from([(1, 1), (2, 1), (3, 1)]),
+            legacy_wall_extent: None,
+        };
+        let displayed = crate::plan_trace::intersections::build_sampled(
+            &[slab.clone(), wall.clone()],
+            Some(&layout),
+            [0.; 2],
+            400.,
+        )
+        .unwrap();
+        let physical = displayed
+            .lines
+            .iter()
+            .map(|line| line.ends)
+            .collect::<Vec<_>>();
+        assert!(physical.iter().flatten().any(|p| p[0] == 400.));
+        let options = quad_mesh::Options {
+            align_joints: false,
+            merge: true,
+            ..Default::default()
+        };
+        let mesh = generate_with_front_columns(
+            &[slab, wall, footprint_edge],
+            400.,
+            layout,
+            options,
+            Some(&physical),
+            &[],
+        )
+        .unwrap();
+        let joint_nodes = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| n.xy[1].abs() < WELD_TOLERANCE_MM && mesh.node_z(*i) == 0.)
+            .map(|(_, n)| n.xy[0])
+            .collect::<Vec<_>>();
+        assert!(joint_nodes
+            .iter()
+            .any(|&x| (x - 400.05).abs() < WELD_TOLERANCE_MM));
+        assert!(joint_nodes
+            .iter()
+            .all(|&x| (x - 400.).abs() > WELD_TOLERANCE_MM));
+    }
+
     #[test]
     fn free_beam_shares_exact_xyz_with_slab_and_column_without_projecting_axis() {
         let mut slab = contour(
@@ -2021,6 +2144,71 @@ mod tests {
             .unwrap();
         assert!(scene.support_nodes[&2].contains(&junction));
     }
+
+    #[test]
+    fn wall_uses_finished_plate_edges_instead_of_old_contact_subdivisions() {
+        let all = [
+            contour(
+                1,
+                Kind::Slab,
+                vec![[0., 0.], [4000., 0.], [4000., 1500.], [0., 1500.]],
+            ),
+            contour(2, Kind::Support, vec![[0., 0.], [4000., 0.]]),
+        ];
+        let layout = Layout {
+            levels: vec![Level {
+                id: 1,
+                z: 0.,
+                top: 2050.,
+            }],
+            owners: BTreeMap::from([(1, 1), (2, 1)]),
+            legacy_wall_extent: None,
+        };
+        for merge in [false, true] {
+            let options = quad_mesh::Options {
+                merge,
+                ..Default::default()
+            };
+            let mut mesh = generate(&all, 500., layout.clone(), options).unwrap();
+            // An earlier sampling of the intersection left breakpoints inside a plate edge.
+            mesh.building
+                .as_mut()
+                .unwrap()
+                .contacts
+                .push([[137., 0., 0.], [462., 0., 0.]]);
+            fem::precompute_wall_mesh(&mut mesh, 500.).unwrap();
+            let scene = fem::shell::scene(
+                &mesh,
+                &vec![fem::element::Material::default(); mesh.elements.len()],
+                &fem::shell::Settings::default(),
+                500.,
+                &all,
+            )
+            .unwrap();
+            let joint_edges = |support| {
+                scene
+                    .surfaces
+                    .iter()
+                    .filter(|surface| surface.support == support)
+                    .flat_map(|surface| {
+                        let ns = &surface.nodes;
+                        ns.iter().zip(ns.iter().cycle().skip(1))
+                    })
+                    .filter(|&(a, b)| {
+                        [*a, *b].into_iter().all(|n| {
+                            let [_, y, z] = scene.xyz[n];
+                            y.abs() < WELD_TOLERANCE_MM && z.abs() < WELD_TOLERANCE_MM
+                        })
+                    })
+                    .map(|(&a, &b)| edge(a, b))
+                    .collect::<BTreeSet<_>>()
+            };
+            let plate = joint_edges(None);
+            assert!(plate.len() > 1);
+            assert_eq!(joint_edges(Some(2)), plate, "merge={merge}");
+        }
+    }
+
     fn load(
         all: &mut Vec<Contour>,
         layout: &mut Layout,

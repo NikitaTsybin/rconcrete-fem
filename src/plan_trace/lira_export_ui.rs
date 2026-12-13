@@ -80,11 +80,13 @@ fn lira_combination_variants_follow_case_order_and_preserve_case_parameters() {
             id: 4,
             name: String::new(),
             coefficients: [(2, 0.), (35, -0.75), (99, 12.)].into(),
+            fixed_variant: None,
         },
         Combination {
             id: 7,
             name: "Длинное название сочетания ".repeat(4),
             coefficients: [(35, 2.)].into(),
+            fixed_variant: None,
         },
     ];
     let rsn = lira_combinations(&cases, &combinations).unwrap();
@@ -447,8 +449,7 @@ impl App {
                     crate::plan_trace::fem::lira_foundation(&mesh, &contours, gravity)?;
                 let owners = lira_export::element_owners(&scene, &mesh, &contours, step)?;
                 let blocks = lira_export::object_block_ids(&owners);
-                let section_ids =
-                    binary.then(|| lira_export::element_section_ids(&owners, &library));
+                let section_ids = lira_export::element_section_ids(&owners, &library);
                 let mut export = crate::plan_trace::lira_export::encode_with_section_ids(
                     &scene,
                     &loads,
@@ -457,7 +458,7 @@ impl App {
                     &title,
                     &rigid,
                     &horizontal,
-                    section_ids.as_deref(),
+                    Some(&section_ids),
                 )?;
                 crate::plan_trace::lira_export::append_foundation(
                     &mut export,

@@ -248,34 +248,37 @@ impl App {
                     .y
                     .clamp(rect.top(), (rect.bottom() - size.y).max(rect.top())),
             );
-            egui::Area::new(egui::Id::new(("triangulation_grid_field", contour.id, i)))
-                .order(egui::Order::Foreground)
-                .fixed_pos(at)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(label);
-                            let response = ui.add_enabled(
-                                enabled,
-                                egui::TextEdit::singleline(&mut editor.values[i])
-                                    .desired_width(58.),
-                            );
-                            if response.changed() {
-                                editor.dirty = true;
+            egui::Area::new(egui::Id::unique((
+                "triangulation_grid_field",
+                contour.id,
+                i,
+            )))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        let response = ui.add_enabled(
+                            enabled,
+                            egui::TextEdit::singleline(&mut editor.values[i]).desired_width(58.),
+                        );
+                        if response.changed() {
+                            editor.dirty = true;
+                        }
+                        if response.has_focus() || response.lost_focus() {
+                            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                cancel = true;
+                            } else if editor.dirty
+                                && (response.lost_focus()
+                                    || ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                            {
+                                commit = true;
                             }
-                            if response.has_focus() || response.lost_focus() {
-                                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                                    cancel = true;
-                                } else if editor.dirty
-                                    && (response.lost_focus()
-                                        || ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                                {
-                                    commit = true;
-                                }
-                            }
-                        });
+                        }
                     });
                 });
+            });
         }
         if cancel {
             self.grid_editor = Some(Editor::new(contour.id, grid));

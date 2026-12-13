@@ -420,7 +420,7 @@ impl App {
     ) -> bool {
         let mut modal = ui
             .ctx()
-            .data(|d| d.get_temp::<super::fem_ui::ModalView>(egui::Id::new("modal_view")))
+            .data(|d| d.get_temp::<super::fem_ui::ModalView>(egui::Id::unique("modal_view")))
             .filter(|view| {
                 view.mesh_generation == self.mesh_generation
                     && view.stiffness_variant == self.stiffness_variant
@@ -442,7 +442,7 @@ impl App {
         let modal_animation = modal.as_mut().map(|view| {
             let result = view.animation(now, active);
             ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("modal_view"), view.clone()));
+                .data_mut(|d| d.insert_temp(egui::Id::unique("modal_view"), view.clone()));
             result
         });
         if deformation.is_some() || modal.is_some() {
@@ -1375,7 +1375,7 @@ impl App {
                 }
             }
             if self.intersections.show && self.intersections.current {
-                for line in &self.intersections.graph.lines {
+                for (_, line) in self.intersection_segments(true) {
                     if line
                         .owners
                         .iter()
@@ -1473,7 +1473,7 @@ impl App {
         };
         let deformation_only = ui
             .ctx()
-            .data(|d| d.get_temp::<bool>(egui::Id::new("deformation_only")))
+            .data(|d| d.get_temp::<bool>(egui::Id::unique("deformation_only")))
             .unwrap_or(false);
         // During navigation the retained GPU geometry only needs the two depth
         // extrema. Indexed CPU projections are still available lazily to
@@ -1963,7 +1963,7 @@ impl App {
             .iter()
             .any(|c| c.kind.is_restraint() && self.contour_visible(c));
         let occlusion = (explicit_restraints
-            || self.thickness_values_visible()
+            || self.schema_values_visible()
             || self.contours.iter().any(|c| {
                 c.kind == Kind::Axis
                     && self.contour_visible(c)
@@ -1972,6 +1972,9 @@ impl App {
                         .any(|p| rect.contains(project([p[0], p[1], self.source_heights(c)[0]]).0))
             })
             || !result_labels.is_empty()
+            || (self.intersections.show
+                && self.intersections.current
+                && self.intersections.numbers)
             || (mesh.is_some()
                 && !camera_busy
                 && (self.drawing_visibility.node_numbers
@@ -2060,7 +2063,19 @@ impl App {
             let world =
                 spatial_world::geometry(self, scene, center, extent, result_range, world_key);
             // The shader expands edge tangents in physical screen pixels.
-            spatial_depth::paint_world(&painter, rect, world, cut_matrix);
+            spatial_depth::paint_world(&painter, rect, world.clone(), cut_matrix);
+            if !world.slab_cuts.is_empty() {
+                let mut cuts = spatial_depth::Builder::new(rect, &depth_points);
+                for &(edge, ink) in &world.slab_cuts {
+                    cuts.line(edge.map(&project), 1.5, ink);
+                }
+                spatial_depth::paint_layer(
+                    &painter,
+                    rect,
+                    std::sync::Arc::new(cuts.vertices),
+                    spatial_depth::Layer::SlabCuts,
+                );
+            }
             if self.show_results {
                 if let Some(range) = result_range {
                     spatial_points::paint(
@@ -2093,8 +2108,10 @@ impl App {
             } else {
                 let mut builder = spatial_depth::Builder::new(rect, &depth_points);
 
+                let solid_slabs = spatial_world::slab_solids_active(self);
                 for contour in self.contours.iter().filter(|c| {
                     (mesh.is_some() || !spatial_world::source_outline_kind(c.kind))
+                        && !(solid_slabs && (c.kind == Kind::Slab || c.active_hole()))
                         && (matches!(
                             c.kind,
                             Kind::Slab
@@ -2115,7 +2132,7 @@ impl App {
                     }
                     let heights = self.source_heights(contour);
                     if contour.kind == Kind::WallOpening {
-                        if self.drawing_visibility.border(contour.kind) {
+                        if self.drawing_visibility.spatial_border(contour.kind) {
                             if let Ok(face) = self.wall_opening_face(contour) {
                                 for i in 0..4 {
                                     builder.line(
@@ -2129,7 +2146,7 @@ impl App {
                         continue;
                     }
                     if contour.kind == Kind::Support {
-                        if self.drawing_visibility.border(contour.kind) {
+                        if self.drawing_visibility.spatial_border(contour.kind) {
                             if let Ok(geometry) = self.wall_geometry(contour) {
                                 for &edge in &geometry.edges {
                                     builder.line(
@@ -2167,7 +2184,7 @@ impl App {
                             }
                         }
                     }
-                    if matches!(contour.kind, Kind::Support | Kind::RigidLink)
+                    if contour.kind == Kind::RigidLink
                         && self.drawing_visibility.border(contour.kind)
                     {
                         if let (Some(&bottom), Some(&top)) = (heights.first(), heights.last()) {
@@ -2320,7 +2337,7 @@ impl App {
                             {
                                 Color32::YELLOW
                             } else {
-                                self.object_ink(contour.id, contour.kind)
+                                spatial_world::outline_ink(self, contour)
                             };
                             let inactive = is_sum
                                 && contour
@@ -2696,7 +2713,7 @@ impl App {
                 }
             }
         }
-        self.spatial_intersections(&painter, rect, &project, &depth_points);
+        self.spatial_intersections(&painter, rect, &project, &depth_points, occlusion.as_ref());
         self.paint_warning(&painter, |p| project(p).0);
         let axis_origin = rect.left_bottom() + egui::vec2(65., -65.);
         for (a, label, color) in [
@@ -2777,6 +2794,7 @@ impl App {
                 spatial_depth::Layer::SelectedElements,
             );
         }
+        self.paint_plaxis_cut(&painter, &project, center, extent);
         if compact || touch_navigation {
             self.paint_spatial_source_lines(&painter, &project, rect, &depth_points);
             self.paint_spatial_axis_labels(&painter, rect, &project, occlusion.as_ref());
@@ -2903,7 +2921,7 @@ impl App {
                 Pos2::new(f32::INFINITY, f32::INFINITY)
             }
         });
-        self.paint_thickness_values(&painter, rect, |point| {
+        self.paint_schema_values(&painter, rect, |point| {
             let (at, depth) = project(point);
             (self.sections.contains(point)
                 && occlusion.as_ref().is_none_or(|o| o.visible(at, depth)))
@@ -3637,13 +3655,14 @@ mod source_geometry_tests {
         let ctx = egui::Context::default();
         let frame = |app: &mut App| {
             app.start_load_fill_frame();
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             );
             app.spatial
@@ -3781,13 +3800,14 @@ mod source_geometry_tests {
                 ends: [[0., 0., 0.], [2000., 0., 0.]],
                 owners: vec![1],
             });
-        let frame = egui::Context::default().run(
+        let frame = crate::plan_trace::headless::ui(
+            &egui::Context::default(),
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     app.schema_refresh();
                     app.spatial_canvas(ui);
                 });
@@ -3819,14 +3839,15 @@ mod source_geometry_tests {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200., 800.));
         let frame = |app: &mut App| {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(rect),
                     events: vec![egui::Event::PointerMoved(rect.center())],
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             );
         };
@@ -3969,15 +3990,16 @@ mod source_geometry_tests {
         app.sync_building_objects();
         let ctx = egui::Context::default();
         let frame = |app: &mut App, time, events| {
-            ctx.run(
+            crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     time: Some(time),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             )
         };
@@ -4031,6 +4053,8 @@ mod source_geometry_tests {
             &mut app,
             0.1,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0., 120.),
                 modifiers: egui::Modifiers::NONE
@@ -4048,14 +4072,15 @@ mod source_geometry_tests {
         app.construction_grid.center = [4000., 2500.];
         let ctx = egui::Context::default();
         let frame = |app: &mut App, events| {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             );
         };
@@ -4068,6 +4093,8 @@ mod source_geometry_tests {
         frame(
             &mut app,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0., -800.),
                 modifiers: egui::Modifiers::NONE,
@@ -4090,14 +4117,15 @@ mod source_geometry_tests {
         let ctx = egui::Context::default();
         let frame = |app: &mut App, events| {
             let mut rect = Rect::NOTHING;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         rect = Rect::from_min_size(ui.next_widget_position(), ui.available_size());
                         app.spatial_canvas(ui);
                     });
@@ -4171,13 +4199,14 @@ mod source_geometry_tests {
         app.show_mesh = true;
         let ctx = egui::Context::default();
         let mut frame = |app: &mut App| {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(rect),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             );
         };

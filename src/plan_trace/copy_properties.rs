@@ -140,13 +140,7 @@ impl App {
         if !takes_same_properties(source, target) {
             return Err("Выберите объект того же типа".into());
         }
-        let assignments = |id| {
-            [
-                self.stiffnesses.assignments.get(&id).copied(),
-                self.stiffnesses.contour_materials.get(&id).copied(),
-                self.stiffnesses.contour_designs.get(&id).copied(),
-            ]
-        };
+        let assignments = |id| self.stiffnesses.properties(id);
         let values = assignments(source.id);
         let group = target.placement.floor_group;
         let keep_mesh = matches!(target.kind, Kind::Auxiliary | Kind::Axis);
@@ -255,14 +249,7 @@ mod tests {
         app.building.contour_floors = BTreeMap::from([(1, 1), (2, 2), (3, 3)]);
         app.sync_building_objects();
         app.sync_stiffness_sources();
-        let section = app.stiffnesses.add(
-            crate::plan_trace::stiffness::Family::Slab,
-            crate::plan_trace::fem::element::Material {
-                thickness_mm: 375.,
-                ..Default::default()
-            },
-        );
-        app.stiffnesses.assignments.insert(1, section);
+        app.stiffnesses.plate_thickness_mm.insert(1, 375.);
         app.sync_stiffness_sources();
         let before = app.contours.clone();
         let saved_owners = app.building.contour_floors.clone();

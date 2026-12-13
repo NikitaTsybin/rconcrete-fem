@@ -10,6 +10,9 @@ pub struct Combination {
     #[serde(default)]
     pub name: String,
     pub coefficients: BTreeMap<u64, f64>,
+    /// An export combination with recovered forces belongs to one load variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_variant: Option<Variant>,
 }
 impl Combination {
     pub fn new(id: u64, cases: impl IntoIterator<Item = u64>) -> Self {
@@ -17,6 +20,7 @@ impl Combination {
             id,
             name: id.to_string(),
             coefficients: cases.into_iter().map(|id| (id, 1.)).collect(),
+            fixed_variant: None,
         }
     }
     pub fn display_name(&self) -> String {
@@ -27,6 +31,7 @@ impl Combination {
         }
     }
     pub fn weights(&self, cases: &[LoadCase], variant: Variant) -> Result<Vec<(u64, f64)>, String> {
+        let variant = self.fixed_variant.unwrap_or(variant);
         cases
             .iter()
             .map(|case| {

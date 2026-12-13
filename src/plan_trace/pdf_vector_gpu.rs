@@ -82,6 +82,7 @@ struct Out {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>,@location(1
  let linear=select(high,low,rgb<vec3<f32>(0.04045));return vec4<f32>(select(rgb,linear,params.options.y>0.5)*alpha,alpha);
 }
 "#;
+#[cfg(not(all(target_arch = "wasm32", feature = "parallel-solver")))]
 pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     let Some(s) = &cc.wgpu_render_state else {
         return;
@@ -112,11 +113,11 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
             module: &source_shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<SourceVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Unorm8x4,2=>Float32x2],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &source_shader,
@@ -134,7 +135,7 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
             count: samples,
             ..Default::default()
         },
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
     let composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -144,11 +145,11 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
             module: &final_shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 20,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &final_shader,
@@ -163,13 +164,13 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
         primitive: Default::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth24Plus,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
     s.renderer.write().callback_resources.insert(Gpu {
@@ -420,8 +421,10 @@ impl egui_wgpu::CallbackTrait for Draw {
             };
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("PDF vector view"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
                         view: target,
                         resolve_target: resolve,
                         ops: wgpu::Operations {

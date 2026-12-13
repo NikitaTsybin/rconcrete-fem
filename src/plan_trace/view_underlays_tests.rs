@@ -37,7 +37,7 @@ pub(in crate::plan_trace::app) fn fixture(kind: sections::Kind, positive: bool) 
     app.property_apply(
         &[object_properties::Item::Underlay(17)],
         object_properties::Change::UnderlayView(Some(1)),
-        egui::Id::new("attach"),
+        egui::Id::unique("attach"),
     );
     app.selected_underlay = Some(17);
     app
@@ -85,20 +85,20 @@ fn view_underlay_attachment_and_depth_are_undoable_and_locks_are_respected() {
     app.property_apply(
         &[object_properties::Item::Underlay(17)],
         object_properties::Change::UnderlayView(Some(1)),
-        egui::Id::new("locked"),
+        egui::Id::unique("locked"),
     );
     assert!(!app.building.underlay_views.contains_key(&17));
     app.underlays_locked = false;
     app.property_apply(
         &[object_properties::Item::Underlay(17)],
         object_properties::Change::UnderlayView(Some(1)),
-        egui::Id::new("attach-again"),
+        egui::Id::unique("attach-again"),
     );
     let before = app.underlay_world_corners(17).unwrap();
     app.property_apply(
         &[object_properties::Item::Underlay(17)],
         object_properties::Change::UnderlayOffset(500.),
-        egui::Id::new("depth"),
+        egui::Id::unique("depth"),
     );
     assert_ne!(before, app.underlay_world_corners(17).unwrap());
     app.undo();
@@ -193,14 +193,15 @@ fn view_underlay_pointer_resize_keeps_plane_and_opposite_corner_and_undo() {
     let to = project(app.underlay_world(17, target)).0;
     let ctx = egui::Context::default();
     let frame = |app: &mut App, events| {
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     let (rect, response) =
                         ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                     app.spatial_underlay_edit(ui, &response, rect, &project, &[]);

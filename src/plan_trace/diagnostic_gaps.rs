@@ -272,12 +272,13 @@ mod tests {
     #[test]
     fn beam_touching_slab_corner_retains_gap_along_edge() {
         let slab: Contour = serde_json::from_value(serde_json::json!({
-            "id": 726, "kind": "Slab", "points": [[96820., 53720.], [98980., 54260.],
+            "id": 726, "kind": "Slab", "support_open": false, "curves": [],
+            "points": [[96820., 53720.], [98980., 54260.],
                 [98000., 56000.], [96000., 55200.]]
         }))
         .unwrap();
         let mut beam: Contour = serde_json::from_value(serde_json::json!({
-            "id": 2802, "kind": "Beam", "support_open": true,
+            "id": 2802, "kind": "Beam", "support_open": true, "curves": [],
             "points": [[96810., 53720.], [98980., 54260.]]
         }))
         .unwrap();

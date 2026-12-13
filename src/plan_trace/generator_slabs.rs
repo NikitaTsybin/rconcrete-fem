@@ -133,7 +133,7 @@ mod tests {
         let floors = app.building.contour_floors.clone();
         let section_properties = |app: &App| {
             app.stiffnesses
-                .assignments
+                .plate_thickness_mm
                 .keys()
                 .map(|&id| {
                     let section = app.stiffnesses.resolved_entry(id).unwrap();

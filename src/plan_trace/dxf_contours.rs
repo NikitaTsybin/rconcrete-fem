@@ -381,7 +381,7 @@ impl App {
                 tolerance: 0.1,
                 message: String::new(),
             });
-            ui.close_menu();
+            ui.close();
         }
     }
     pub(super) fn dxf_contours_dialog(&mut self, ctx: &egui::Context) {

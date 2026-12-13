@@ -92,7 +92,7 @@ impl App {
                             .selectable_value(&mut options.angle_step, angle, format!("{angle}°"))
                             .clicked()
                         {
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 });
@@ -125,7 +125,7 @@ impl App {
         self.curve_controls.last().or(self.draft.last()).copied()
     }
     pub(super) fn locked_vertex_direction(&self, ui: &egui::Ui, raw: Point) -> Option<snap::Snap> {
-        let key = egui::Id::new("locked_vertex_direction");
+        let key = egui::Id::unique("locked_vertex_direction");
         let drag = self.drag.as_ref().filter(|d| d.vertex.is_some());
         let step = self.snap_settings.angle_step.to_radians();
         if !self.snap_settings.polar
@@ -284,7 +284,7 @@ impl App {
         let Some(frame) = self.editing_view_frame() else {
             return;
         };
-        let sample_id = egui::Id::new("editing_view_polar_sample");
+        let sample_id = egui::Id::unique("editing_view_polar_sample");
         if !self.snap_settings.polar || !self.snap_settings.geometry_nodes {
             self.dwell_polar_anchor = None;
             self.dwell_polar_candidate = None;
@@ -630,7 +630,8 @@ mod tests {
         a.dynamic_rect = Some(rect);
         a.camera.zoom = 0.1;
         let pointer = a.camera.screen([1000., 4.], rect);
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 events: vec![

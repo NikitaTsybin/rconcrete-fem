@@ -788,21 +788,83 @@ pub(super) fn meshing_sources_with_rigid_snap(
     align_joints: bool,
     front_columns: Option<&mut Vec<super::meshing::FrontColumn>>,
 ) -> Result<(Vec<Contour>, rigid_mesh_snap::Alignment), String> {
-    let mut joints = rigid_joints(all, settings, layout.as_ref(), None, step);
-    let outlines = match layout.as_ref() {
-        Some(layout) if align_joints => rigid_mesh_snap::adjust(
-            all,
-            layout,
-            &mut joints,
-            step,
-            super::app::boundary_alignment::MESH_TOLERANCE_MM,
-        )?,
-        _ => Default::default(),
-    };
+    let (joints, outlines) = mesh_joints(all, settings, layout.as_ref(), step, align_joints)?;
     Ok((
         meshing_sources_for_joints(all, settings, layout, step, joints, front_columns),
         outlines,
     ))
+}
+
+fn mesh_joints(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: Option<&Layout>,
+    step: f64,
+    align_joints: bool,
+) -> Result<(Vec<Joint>, rigid_mesh_snap::Alignment), String> {
+    let mut joints = rigid_joints(all, settings, layout, None, step);
+    let outlines = match layout {
+        Some(layout) if align_joints => rigid_mesh_snap::adjust(
+            all,
+            layout,
+            &mut joints,
+            Some(step),
+            super::app::boundary_alignment::MESH_TOLERANCE_MM,
+        )?,
+        _ => Default::default(),
+    };
+    Ok((joints, outlines))
+}
+
+pub(super) fn rigid_intersection_segments(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: Option<&Layout>,
+    align_joints: bool,
+) -> Result<Vec<(u64, super::intersections::Segment)>, String> {
+    let mut joints = if settings.rigid_columns {
+        joints(all, &settings.columns, layout)
+    } else {
+        vec![]
+    };
+    if let Some(layout) = layout.filter(|_| align_joints) {
+        rigid_mesh_snap::adjust(
+            all,
+            layout,
+            &mut joints,
+            None,
+            super::app::boundary_alignment::MESH_TOLERANCE_MM,
+        )?;
+    }
+    let mut segments = Vec::new();
+    let mut push_outline = |floor, z, points: Vec<Point>, owners: &[u64]| {
+        let count = if points.len() > 2 { points.len() } else { 1 };
+        for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)).take(count) {
+            if (a[0] - b[0]).hypot(a[1] - b[1]) > super::building_mesh::WELD_TOLERANCE_MM {
+                segments.push((
+                    floor,
+                    super::intersections::Segment {
+                        ends: [a, b].map(|[x, y]| [x, y, z]),
+                        owners: owners.to_vec(),
+                    },
+                ));
+            }
+        }
+    };
+    for joint in joints {
+        let owners = joint
+            .footprints
+            .iter()
+            .map(|f| f.column)
+            .collect::<Vec<_>>();
+        for points in mesh_perimeters(&joint) {
+            push_outline(joint.floor, joint.z, points, &owners);
+        }
+    }
+    for (points, floor, z, wall) in wall_rigid::outlines(all, settings, layout) {
+        push_outline(floor, z, points, &[wall]);
+    }
+    Ok(segments)
 }
 
 fn meshing_sources_for_joints(
@@ -900,9 +962,9 @@ fn meshing_sources_for_joints(
         }
     }
     additions.extend(
-        wall_rigid::outlines(all, settings, layout.as_ref(), step)
+        wall_rigid::outlines(all, settings, layout.as_ref())
             .into_iter()
-            .map(|(points, floor, z)| (Kind::Triangulation, points, floor, z)),
+            .map(|(points, floor, z, _)| (Kind::Triangulation, points, floor, z)),
     );
     for (kind, points, floor, z) in additions {
         let mut placement = super::model::Placement::default();
@@ -1931,6 +1993,18 @@ mod tests {
             assert_eq!(perimeters.len(), 1);
             assert_eq!(perimeters[0].points.len(), 4);
             assert!(outer.iter().all(|p| perimeters[0].points.contains(p)));
+            let preview =
+                rigid_intersection_segments(all, &settings, layout.as_ref(), true).unwrap();
+            assert_eq!(preview.len(), 4);
+            assert!(preview.iter().all(|(floor, line)| {
+                *floor == 2
+                    && line.owners.contains(&1)
+                    && line.owners.contains(&2)
+                    && line
+                        .ends
+                        .iter()
+                        .all(|&[x, y, z]| z == 3000. && perimeters[0].points.contains(&[x, y]))
+            }));
             assert!(
                 matches!(fronts.as_slice(), [super::super::meshing::FrontColumn::RigidBoundary { points, .. }] if points == &perimeters[0].points)
             );

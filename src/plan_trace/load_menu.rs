@@ -74,7 +74,7 @@ impl App {
                 for (target, name) in destinations {
                     if ui.button(name).clicked() {
                         self.move_load_to_case(id, target);
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });

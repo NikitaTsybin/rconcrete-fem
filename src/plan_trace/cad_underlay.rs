@@ -174,6 +174,7 @@ impl App {
                 faces: Arc::new(faces),
                 edges: Arc::new(edges),
                 direction_labels: vec![],
+                slab_cuts: vec![],
             }),
         });
         // Retain one version only. Transform/zoom changes do not add cache entries.

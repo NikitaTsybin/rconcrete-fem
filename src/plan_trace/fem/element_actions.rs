@@ -677,71 +677,95 @@ pub fn nodal_actions(
             .map(|row| row.iter().zip(&cell.dofs).map(|(k, &d)| k * q[d]).sum())
             .collect::<Vec<_>>()
     };
-    let index = geometry_index(mesh, step);
-    let owner = scene
-        .surfaces
-        .iter()
-        .enumerate()
-        .flat_map(|(i, s)| s.display.iter().map(move |&d| (d, i)))
-        .collect::<BTreeMap<_, _>>();
-    let (point_nodes, _) = point_load_nodes(mesh, scene, all);
     let mut equivalent = vec![0.; ndof];
-    for &(id, weight) in weights {
-        if !weight.is_finite() {
-            return Err("Нечисловой коэффициент загружения".into());
+    if surface.display.is_empty() {
+        // Building walls have no horizontal load-projection cells. The only
+        // distributed action assigned to them by visit_loads is self-weight.
+        let mut weight = 0.;
+        for &(id, factor) in weights {
+            let case = load_cases
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| format!("Нет загружения {id}"))?;
+            if case.kind == LoadType::SelfWeight {
+                weight += factor;
+            }
         }
-        if weight == 0. {
-            continue;
-        }
-        let case = load_cases
-            .iter()
-            .find(|c| c.id == id)
-            .ok_or_else(|| format!("Нет загружения {id}"))?;
-        visit_loads(
-            mesh,
-            scene,
-            all,
-            case,
-            &index,
-            &owner,
-            &point_nodes,
-            g,
-            step,
-            Some(selected),
-            |i, p| surface_shape(scene, i, p),
-            |event| {
-                match event {
-                    LoadEvent::Point {
-                        surface,
-                        local,
-                        force,
-                        direct_node: false,
-                    } if surface == selected => {
-                        cell.force_into(local, force.map(|v| v * weight), |row, v| {
-                            for &(d, w) in row {
-                                equivalent[d] += w * v;
-                            }
-                        })
-                    }
-                    LoadEvent::Pressure { surface, force } if surface == selected => cell
-                        .pressure_into(force.map(|v| v * weight), |row, v| {
-                            for &(d, w) in row {
-                                equivalent[d] += w * v;
-                            }
-                        }),
-                    LoadEvent::SelfWeight { surface } if surface == selected => cell.pressure_into(
-                        [0., 0., -material.self_weight_kn_m2(g) * weight],
-                        |row, v| {
-                            for &(d, w) in row {
-                                equivalent[d] += w * v;
-                            }
-                        },
-                    ),
-                    _ => {}
+        cell.pressure_into(
+            [0., 0., -material.self_weight_kn_m2(g) * weight],
+            |row, v| {
+                for &(d, w) in row {
+                    equivalent[d] += w * v;
                 }
-                Ok(())
             },
-        )?;
+        );
+    } else {
+        let index = geometry_index(mesh, step);
+        let owner = scene
+            .surfaces
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.display.iter().map(move |&d| (d, i)))
+            .collect::<BTreeMap<_, _>>();
+        let (point_nodes, _) = point_load_nodes(mesh, scene, all);
+        for &(id, weight) in weights {
+            if !weight.is_finite() {
+                return Err("Нечисловой коэффициент загружения".into());
+            }
+            if weight == 0. {
+                continue;
+            }
+            let case = load_cases
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| format!("Нет загружения {id}"))?;
+            visit_loads(
+                mesh,
+                scene,
+                all,
+                case,
+                &index,
+                &owner,
+                &point_nodes,
+                g,
+                step,
+                Some(selected),
+                |i, p| surface_shape(scene, i, p),
+                |event| {
+                    match event {
+                        LoadEvent::Point {
+                            surface,
+                            local,
+                            force,
+                            direct_node: false,
+                        } if surface == selected => {
+                            cell.force_into(local, force.map(|v| v * weight), |row, v| {
+                                for &(d, w) in row {
+                                    equivalent[d] += w * v;
+                                }
+                            })
+                        }
+                        LoadEvent::Pressure { surface, force } if surface == selected => cell
+                            .pressure_into(force.map(|v| v * weight), |row, v| {
+                                for &(d, w) in row {
+                                    equivalent[d] += w * v;
+                                }
+                            }),
+                        LoadEvent::SelfWeight { surface } if surface == selected => cell
+                            .pressure_into(
+                                [0., 0., -material.self_weight_kn_m2(g) * weight],
+                                |row, v| {
+                                    for &(d, w) in row {
+                                        equivalent[d] += w * v;
+                                    }
+                                },
+                            ),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+        }
     }
     for (i, &d) in cell.dofs.iter().enumerate() {
         internal[i] -= equivalent[d];

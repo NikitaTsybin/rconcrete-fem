@@ -9,6 +9,8 @@ import json
 import math
 from pathlib import Path
 import zipfile
+from functools import lru_cache
+from analytical_limits import plates_thin, timoshenko_beam6, models_20261207
 
 ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
@@ -17,6 +19,38 @@ writer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(writer)
 
 
+def navier_field(x, y, terms=301):
+    """Uniform q=1 kPa, a=b=6m, nu=.2; exact hard-SS M/Q independent of t.
+
+    M=-D*[w_xx+nu*w_yy, w_yy+nu*w_xx, (1-nu)*w_xy],
+    Q=div(M). The same M/Q solve Kirchhoff and hard-SS Mindlin equations.
+    """
+    waves = [(m*math.pi/6, math.sin(m*math.pi*x/6), math.cos(m*math.pi*x/6),
+              math.sin(m*math.pi*y/6), math.cos(m*math.pi*y/6), m)
+             for m in range(1, 2*terms, 2)]
+    result = [0.]*5
+    for alpha, sx, cx, _, _, m in waves:
+        for beta, _, _, sy, cy, n in waves:
+            k2 = alpha*alpha+beta*beta
+            q = 16/(math.pi**2*m*n)
+            result[0] += q*(alpha*alpha+.2*beta*beta)/k2**2*sx*sy
+            result[1] += q*(beta*beta+.2*alpha*alpha)/k2**2*sx*sy
+            result[2] -= q*.8*alpha*beta/k2**2*cx*cy
+    # Sum the second Fourier index analytically for Q. Direct double sums of
+    # third derivatives converge too slowly to serve as a tight shear oracle.
+    # sum_odd sin(n theta)/(n(n^2+m^2)) = pi/(4m^2)*(1-cosh(m(theta-pi/2))/cosh(m*pi/2)).
+    # The constant cosine sum is pi^2/8-pi*theta/4; remaining terms are exponential.
+    for axis, (u, v) in enumerate(((x, y), (y, x)), 3):
+        correction = 0.
+        for m in range(1, 2*terms, 2):
+            z = m*math.pi
+            ratio = (math.exp(-z*v/6)+math.exp(-z*(1-v/6)))/(1+math.exp(-z))
+            correction += math.cos(z*u/6)*ratio/(m*m)
+        result[axis] = 3-u-24/math.pi**2*correction
+    return result
+
+
+@lru_cache(maxsize=1)
 def oracles():
     e, nu, length, b, h = 30e6, .2, 3., .2, .4
     area, iy, iz, g = b*h, b*h**3/12, h*b**3/12, e/(2*(1+nu))
@@ -66,6 +100,44 @@ def oracles():
             k = math.sqrt(n/ei)
             w = q/(2*n*k)*(math.tan(k*length/2)-k*length/2)
         nonlinear.append({"ratio": ratio, "compression_kn": n, "point_kn": q, "w_mm": w*1000})
+    d = 30e6*.2**3/(12*(1-.2**2))
+    patches = []
+    for name, curvature in [("kx", [.0004, 0., 0.]), ("ky", [0., .00025, 0.]),
+                            ("twist", [0., 0., .0003])]:
+        kx, ky, kxy = curvature
+        patches.append({"name": name, "curvature_per_m": curvature,
+                        "moments_knm_m": [-d*(kx+.2*ky), -d*(ky+.2*kx), -d*.8/2*kxy]})
+    field_checks = []
+    for xy in [(1.5, 2.25), (2.25, 1.5), (3., 3.)]:
+        fine = navier_field(*xy)
+        coarse = navier_field(*xy, terms=151)
+        field_checks.append({"xy_m": xy, "mx_my_mxy_qx_qy": fine,
+                             "truncation_151_301_abs": max(abs(a-b) for a,b in zip(fine, coarse))})
+    thin = []
+    for t in [.6, .06, .006]:
+        pressure = (t/.2)**3
+        bending = plates["Kirchhoff"]["center_w_mm"]
+        shear600 = plates["Mindlin"]["center_w_mm"] - bending/27
+        thin.append({"thickness_mm": t*1000, "pressure_kn_m2": pressure,
+                     "center_w_mm": bending+shear600*(.6/t)*pressure})
+    # Timoshenko, with separately declared translational and rotary inertia.
+    te, tnu, tl, tb, th, trho = 30e6, .2, 3., .2, .6, 2.5
+    ta, ti = tb*th, tb*th**3/12
+    tei, ts = te*ti, (5/6)*te/(2*(1+tnu))*ta
+    tk = math.pi/tl
+    tm, tj = trho*ta, trho*ti
+    omega_no_j = tei*tk**4/(tm*(1+tei*tk*tk/ts))
+    # det(K-mode - omega^2 M-mode)=0; stable expression for lower branch.
+    bb = tj*ts*tk*tk+tm*(ts+tei*tk*tk)
+    cc = ts*tei*tk**4
+    omega_with_j = 2*cc/(bb+math.sqrt(bb*bb-4*tm*tj*cc))
+    timo = {"length_mm": tl*1000, "width_mm": tb*1000, "height_mm": th*1000,
+            "e_mpa": te/1000, "nu": tnu, "mass_t": tm*tl,
+            "shear_rigidity_kn": ts, "ei_kn_m2": tei,
+            "center_w_mm": 10*(tl**3/(48*tei)+tl/(4*ts))*1000,
+            "f_no_rotary_hz": math.sqrt(omega_no_j)/(2*math.pi),
+            "f_with_rotary_hz": math.sqrt(omega_with_j)/(2*math.pi),
+            "critical_kn": tei*tk*tk/(1+tei*tk*tk/ts), "reference_compression_kn": 1000.}
     return {"schema": 1, "units": "mm, kN, kN*m, rad, tonne, Hz",
             "cantilever": cantilever, "torsion_j_m4": j, "plates": plates,
             "cantilever_root_forces": [[120, 0, 0, 0, 0, 0], [0, 0, 0, 21, 7, 0],
@@ -76,7 +148,12 @@ def oracles():
             "beam6": {"center_w_mm": 10*length**3/(48*ei)*1000,
                       "f1_hz": math.pi/(2*length**2)*math.sqrt(ei/mass),
                       "mass_t": mass*length, "euler_kn": ncr,
-                      "buckling_factor": ncr/100}, "p_delta": nonlinear}
+                      "buckling_factor": ncr/100}, "p_delta": nonlinear,
+            "shell_patches": patches, "navier_fields": field_checks, "thin_plates": thin,
+            "timoshenko_spectrum": timo,
+            "cubic_recovery": {"coefficient_per_m2": .0001,
+                               "qx_kn_m": 0., "qy_kn_m": -2*d*.0001},
+            "plates_thin": plates_thin(), "timoshenko_beam6": timoshenko_beam6()}
 
 
 def model(name, contours, material, beam=False, theory="EulerBernoulli", shell="Kirchhoff"):
@@ -112,6 +189,47 @@ def c(identifier, kind, pts, mask=None, load=None):
         case, value, direction, moment = load
         result["load"] = writer.load_data(case, value, direction=direction, moment=moment, closed=kind == "LoadArea")
     return result
+
+
+def bending_model(theory):
+    """Exact constant curvature through continuum boundary work, not FE K*u."""
+    outline = [[0, 0], [2000, 0], [2000, 1000], [0, 1000]]
+    objects = [c(1, "Slab", outline), c(2, "PointRestraint", [[0, 0]], 31),
+               c(3, "PointRestraint", [[0, 1000]], 1)]
+    # Four subdivisions per boundary side, consistent edge traction nodal weights.
+    boundary = []
+    for a, b in zip(outline, outline[1:]+outline[:1]):
+        boundary += [[a[0]+(b[0]-a[0])*i/4, a[1]+(b[1]-a[1])*i/4] for i in range(4)]
+    for case, patch in enumerate(oracles()["shell_patches"], 1):
+        mx, my, mxy = patch["moments_knm_m"]
+        actions = [[0., 0., 0.] for _ in boundary]  # global Fz(up), Mx, My
+        for i, p in enumerate(boundary):
+            j = (i+1) % len(boundary)
+            q = boundary[j]
+            dx, dy = (q[0]-p[0])/1000, (q[1]-p[1])/1000
+            length = math.hypot(dx, dy)
+            tx, ty = dx/length, dy/length
+            nx, ny = ty, -tx
+            mnn = mx*nx*nx+my*ny*ny+2*mxy*nx*ny
+            mnt = (mx*nx+mxy*ny)*tx+(mxy*nx+my*ny)*ty
+            couple = (mnn*ny, -mnn*nx) if theory == "Kirchhoff" else (mxy*nx+my*ny, -mx*nx-mxy*ny)
+            for k in (i, j):
+                actions[k][1] += couple[0]*length/2
+                actions[k][2] += couple[1]*length/2
+            if theory == "Kirchhoff":
+                actions[i][0] -= mnt
+                actions[j][0] += mnt
+        for point, action in zip(boundary, actions):
+            for component, value in enumerate(action):
+                if abs(value) > 1e-13:
+                    objects.append(c(10+len(objects), "LoadPoint", [point],
+                                     load=(case, -value if component == 0 else value,
+                                           ["Z", "X", "Y"][component], component != 0)))
+    mat = writer.material(200.)
+    mat["weight"] = {"value": 25., "units": "KiloNewton"}
+    project = model("Constant curvature "+theory, objects, mat, shell=theory)
+    project["settings"]["counters"][0] = max(o["id"] for o in objects)+1
+    return project
 
 
 def models():
@@ -177,6 +295,38 @@ def models():
     sp["settings"]["nonlinear_options"] = {"enabled": True, "combination": 1, "variant": "Design"}
     sp["settings"]["active_combination"] = 1
     yield "strip_p_delta_half_euler", sp
+    for theory in ("Kirchhoff", "Mindlin"):
+        yield "bending_patch_"+theory, bending_model(theory)
+    for quads in (False, True):
+        tp = model("Thin MITC4" if quads else "Thin MITC3", copy.deepcopy(plate), copy.deepcopy(bm), shell="Mindlin")
+        # Uniform pressure scales with t^3: finite, small displacement as t/a -> 0.
+        t = 6.
+        for entry in tp["stiffnesses"]["entries"].values():
+            entry["material"]["thickness_mm"] = t
+            entry["material"]["e_mpa"] = 30000.
+            entry["material"]["nu"] = .2
+        tp["stiffnesses"]["elastic"]["1"].update(name="E30000 nu0.2")
+        for elastic in ("primary", "alternative"):
+            tp["stiffnesses"]["elastic"]["1"][elastic].update(e_mpa=30000., nu=.2)
+        tp["materials"]["1"].update(thickness_mm=t, e_mpa=30000., nu=.2)
+        tp["contours"][-1]["load"]["magnitude"]["value"] = (t/200.)**3
+        tp["settings"]["mesh_size"] = 187.5
+        tp["contours"][0]["mesh_size_mm"] = 187.5
+        tp["settings"]["mesh_options"]["merge"] = quads
+        yield "thin_MITC4" if quads else "thin_MITC3", tp
+    timo_geometry = copy.deepcopy(beam6)
+    for obj in timo_geometry:
+        for point in obj["points"]:
+            point[0] /= 2
+    timo_geometry[-1]["load"]["magnitude"]["value"] = -1000.
+    tm = copy.deepcopy(mat)
+    tm["thickness_mm"] = 600.
+    tp = model("Timoshenko 3m", timo_geometry, tm, True, "Timoshenko")
+    tp["cases"].append({"id": 3, "name": "Mass: self weight", "kind": "SelfWeight", "gamma_f": 1., "gamma_l": 1.})
+    tp["settings"]["mesh_size"] = 100.
+    tp["contours"][0]["mesh_size_mm"] = 100.
+    yield "timoshenko_mass_euler", tp
+    yield from models_20261207(writer, model, c)
 
 
 def main():

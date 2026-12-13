@@ -700,9 +700,7 @@ mod tests {
         app.contours = vec![slab(1, outer.clone()), cutter, slab(3, outer)];
         app.next_id = 4;
         app.building.contour_floors = BTreeMap::from([(1, 1), (2, 1), (3, 2)]);
-        let stiffness = app.stiffnesses.add_default_section(true);
-        app.stiffnesses.assignments = [1, 2, 3].map(|id| (id, stiffness)).into();
-
+        app.sync_stiffness_sources();
         let prepared = prepare(&mut app).unwrap();
         let decoded = spf_reader::decode(&w::encode(&prepared.scene).unwrap()).unwrap();
         assert_eq!(decoded.elements.len(), 3);
@@ -824,10 +822,9 @@ mod tests {
         assert!((area * loads[0].value * 1.3 * G_STANDARD - 46.).abs() < 1e-10);
     }
     #[test]
+    #[ignore = "requires MINI_FEM_SPF_INPUT"]
     fn opt_in_spf_actual_project() {
-        let Some(input) = std::env::var_os("MINI_FEM_SPF_INPUT") else {
-            return;
-        };
+        let input = std::env::var_os("MINI_FEM_SPF_INPUT").expect("set MINI_FEM_SPF_INPUT");
         let mut app = App::default();
         let input = PathBuf::from(input);
         let is_lir = input

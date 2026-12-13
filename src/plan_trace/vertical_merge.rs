@@ -389,10 +389,7 @@ mod tests {
         a.sync_stiffness_sources();
         assert_eq!(a.merge_vertical_members().unwrap(), 0);
         let mut a = fixture("Support");
-        let mut e = a.stiffnesses.entries[&2].clone();
-        e.material.thickness_mm += 100.;
-        a.stiffnesses.entries.insert(5, e);
-        a.stiffnesses.assignments.insert(2, 5);
+        a.stiffnesses.plate_thickness_mm.insert(2, 300.);
         assert_eq!(a.merge_vertical_members().unwrap(), 0);
     }
     #[test]
@@ -420,7 +417,10 @@ mod tests {
     #[test]
     fn identical_sections_with_different_contour_materials_stay_separate() {
         let mut a = fixture("Support");
-        assert_eq!(a.stiffnesses.assignments[&1], a.stiffnesses.assignments[&2]);
+        assert_eq!(
+            a.stiffnesses.plate_thickness_mm[&1],
+            a.stiffnesses.plate_thickness_mm[&2]
+        );
         let old = a.stiffnesses.material_id(1).unwrap();
         let mut material = a.stiffnesses.elastic[&old].clone();
         material.name = "Другой материал стены".into();

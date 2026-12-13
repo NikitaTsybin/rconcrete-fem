@@ -1419,10 +1419,9 @@ mod tests {
         assert!(e.contains("ни одного геометрического"), "{e}");
     }
     #[test]
+    #[ignore = "requires MINI_FEM_SPF_FIXTURE"]
     fn opt_in_real_spf_regression() {
-        let Ok(path) = std::env::var("MINI_FEM_SPF_FIXTURE") else {
-            return;
-        };
+        let path = std::env::var("MINI_FEM_SPF_FIXTURE").expect("set MINI_FEM_SPF_FIXTURE");
         let d = std::fs::read(path).unwrap();
         let p = decode(&d).unwrap();
         assert!(!p.elements.is_empty());

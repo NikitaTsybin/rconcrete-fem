@@ -206,7 +206,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600., 500.));
         let ctx = egui::Context::default();
         let circles = |app: &App| {
-            ctx.run(
+            crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(rect),
                     ..Default::default()

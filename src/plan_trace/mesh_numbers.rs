@@ -15,6 +15,20 @@ struct Label {
     depth: f64,
 }
 
+pub(super) fn reserve_label(occupied: &mut HashSet<(i32, i32)>, area: Rect) -> bool {
+    let bin = |p: Pos2| ((p.x / 12.).floor() as i32, (p.y / 12.).floor() as i32);
+    let [lo, hi] = [bin(area.min), bin(area.max)];
+    if (lo.0..=hi.0).any(|x| (lo.1..=hi.1).any(|y| occupied.contains(&(x, y)))) {
+        return false;
+    }
+    for x in lo.0..=hi.0 {
+        for y in lo.1..=hi.1 {
+            occupied.insert((x, y));
+        }
+    }
+    true
+}
+
 fn mean(points: &[[f64; 3]]) -> Option<[f64; 3]> {
     (!points.is_empty()).then(|| {
         std::array::from_fn(|a| points.iter().map(|p| p[a]).sum::<f64>() / points.len() as f64)
@@ -213,15 +227,8 @@ impl App {
             if !rect.contains_rect(area) {
                 continue;
             }
-            let bin = |p: Pos2| ((p.x / 12.).floor() as i32, (p.y / 12.).floor() as i32);
-            let [lo, hi] = [bin(area.min), bin(area.max)];
-            if (lo.0..=hi.0).any(|x| (lo.1..=hi.1).any(|y| occupied.contains(&(x, y)))) {
+            if !reserve_label(&mut occupied, area) {
                 continue;
-            }
-            for x in lo.0..=hi.0 {
-                for y in lo.1..=hi.1 {
-                    occupied.insert((x, y));
-                }
             }
             painter.rect_filled(
                 area,
@@ -519,10 +526,10 @@ mod tests {
             ..Default::default()
         };
         let ctx = egui::Context::default();
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("mesh_numbers"),
+                egui::Id::unique("mesh_numbers"),
             ));
             app.paint_mesh_numbers_2d(&painter, rect(), camera);
         });
@@ -549,10 +556,10 @@ mod tests {
         );
         app.clear_mesh();
         assert!(app.with_numbering_scene(|_| ()).is_err());
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("empty_mesh_numbers"),
+                egui::Id::unique("empty_mesh_numbers"),
             ));
             app.paint_mesh_numbers_2d(&painter, rect(), camera);
         });

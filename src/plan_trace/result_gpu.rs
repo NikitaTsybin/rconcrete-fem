@@ -106,11 +106,11 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 32,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -132,13 +132,13 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth24Plus,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -164,6 +164,7 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
         uploads: 0,
     }
 }
+#[cfg(not(all(target_arch = "wasm32", feature = "parallel-solver")))]
 pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     if let Some(state) = &cc.wgpu_render_state {
         state
@@ -172,7 +173,7 @@ pub(super) fn install(cc: &eframe::CreationContext<'_>) {
             .callback_resources
             .insert(new_gpu(&state.device, state.target_format));
         cc.egui_ctx
-            .data_mut(|d| d.insert_temp(egui::Id::new("slab_world_results_gpu"), true));
+            .data_mut(|d| d.insert_temp(egui::Id::unique("slab_world_results_gpu"), true));
     }
 }
 /// Returns false for a CPU-only backend, where the caller keeps its clipped path.
@@ -183,7 +184,7 @@ pub(super) fn paint(
     camera: Camera,
 ) -> bool {
     if !painter.ctx().data(|d| {
-        d.get_temp::<bool>(egui::Id::new("slab_world_results_gpu"))
+        d.get_temp::<bool>(egui::Id::unique("slab_world_results_gpu"))
             .unwrap_or(false)
     }) {
         return false;
@@ -280,12 +281,13 @@ mod tests {
                 }
             }
         }
-        let instance = wgpu::Instance::default();
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter =
             block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
         println!("adapter: {:?}", adapter.get_info());
         let (device, queue) =
-            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -357,8 +359,10 @@ mod tests {
             {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        multiview_mask: None,
                         label: None,
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            depth_slice: None,
                             view: &view,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -422,9 +426,9 @@ mod tests {
             buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
-            let data = buffer.slice(..).get_mapped_range();
+            let data = buffer.slice(..).get_mapped_range().unwrap();
             if let Some([x, y]) = pixel {
                 let at = y * 256 + x * 4;
                 assert_eq!(&data[at..at + 4], &[255, 0, 0, 255]);

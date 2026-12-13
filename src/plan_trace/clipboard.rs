@@ -693,6 +693,11 @@ impl App {
         let properties = contours
             .iter()
             .filter_map(|c| {
+                if matches!(c.kind, Kind::Slab | Kind::Support) {
+                    let mut value = self.stiffnesses.resolved_entry_for(c.id, 0)?;
+                    value.family = super::object_properties::family(c.kind)?;
+                    return Some((c.id, value));
+                }
                 let id = self.stiffnesses.assignments.get(&c.id)?;
                 let mut entry = self.stiffnesses.entries.get(id)?.clone();
                 // Keep the section's legacy data separate from contour overrides.
@@ -791,7 +796,7 @@ impl App {
         })
     }
     pub(super) fn clipboard_keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         for event in ctx.input(|i| i.events.clone()) {
@@ -1339,6 +1344,17 @@ impl App {
                 continue;
             }
             let named = bundle.named_materials.get(old);
+            if property.family.is_plate() {
+                let lib = &mut self.stiffnesses;
+                lib.plate_thickness_mm
+                    .insert(new, property.material.thickness_mm);
+                let material = match named {
+                    Some(named) => lib.import_named_material(named.material.clone(), named.color),
+                    None => lib.plate_material(property.material),
+                };
+                lib.contour_materials.insert(new, material);
+                continue;
+            }
             let has_design = bundle.named_designs.contains_key(old);
             let found = self
                 .stiffnesses
@@ -2004,7 +2020,8 @@ mod tests {
         a.choose_tool(Tool::Rectangle);
         a.sketch_click([3000., 1000.], false);
         a.sketch_click([4000., 2000.], false);
-        a.materials.entry(1).or_default().thickness_mm = 350.;
+        a.stiffnesses.plate_thickness_mm.insert(1, 350.);
+        a.sync_stiffness_sources();
         a.begin(Kind::Support);
         a.sketch_click([0., 500.], false);
         a.sketch_click([6000., 500.], false);
@@ -2402,7 +2419,7 @@ mod tests {
     fn clipboard_preserves_contour_material_and_color_without_duplicating_section() {
         let mut source = sample();
         source.sync_stiffness_sources();
-        let section = source.stiffnesses.assignments[&4];
+        let section = source.stiffnesses.plate_thickness_mm[&4];
         let old = source.stiffnesses.material_id(4).unwrap();
         let mut material = source.stiffnesses.elastic[&old].clone();
         material.name = "Материал стены из буфера".into();
@@ -2426,7 +2443,7 @@ mod tests {
         let id = target.contours.last().unwrap().id;
         let imported = target.stiffnesses.material_id(id).unwrap();
         assert_eq!(target.stiffnesses.entries.len(), before);
-        assert_eq!(target.stiffnesses.assignments[&id], section);
+        assert_eq!(target.stiffnesses.plate_thickness_mm[&id], section);
         assert_eq!(target.stiffnesses.elastic[&imported], material);
         assert_eq!(target.stiffnesses.material_colors[&imported], color);
     }
@@ -2459,6 +2476,7 @@ mod tests {
 
         let mut target = sample();
         target.sync_stiffness_sources();
+        let designs = target.stiffnesses.contour_designs.clone();
         let section_count = target.stiffnesses.entries.len();
         target.start_paste(data, None).unwrap();
         target.commit_paste([13000., 7000.]).unwrap();
@@ -2471,13 +2489,13 @@ mod tests {
             let id = target.stiffnesses.contour_designs[&copy.id];
             assert_eq!(target.stiffnesses.designs[&id], expected);
             assert_eq!(
-                target.stiffnesses.assignments[&copy.id],
-                target.stiffnesses.assignments[&original]
+                target.stiffnesses.plate_thickness_mm[&copy.id],
+                target.stiffnesses.plate_thickness_mm[&original]
             );
         }
         target.undo();
         assert_eq!(target.contours.len(), 4);
-        assert!(target.stiffnesses.contour_designs.is_empty());
+        assert_eq!(target.stiffnesses.contour_designs, designs);
     }
     #[test]
     fn standalone_child_reparents_at_destination_and_invalid_place_is_atomic() {
@@ -2503,7 +2521,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut a = sample();
         a.select_only(Some(4));
-        let out = ctx.run(
+        let out = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 events: vec![egui::Event::Copy],
                 ..Default::default()
@@ -2528,7 +2547,8 @@ mod tests {
         assert!(a.start_paste(data.clone(), None).is_err());
         assert_eq!(a.contours, before);
         a.input_locked = false;
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 events: vec![egui::Event::Paste(text.clone())],
                 ..Default::default()
@@ -2540,19 +2560,21 @@ mod tests {
         assert!(a.clipboard_op.is_none());
         assert_eq!(a.contours, before);
         // Text input focus must retain standard native clipboard handling.
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 events: vec![],
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     let r = ui.text_edit_singleline(&mut a.status);
                     r.request_focus();
                 });
             },
         );
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 events: vec![egui::Event::Paste(text)],
                 ..Default::default()
@@ -2612,14 +2634,15 @@ mod tests {
         let pointer = node + egui::vec2(3., 0.);
         let ctx = egui::Context::default();
         let frame = |app: &mut App, events| {
-            ctx.run(
+            crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) =
                             ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
                         app.spatial_source_interaction(
@@ -2660,14 +2683,15 @@ mod tests {
     fn base_point_mouse_then_place_click_does_not_move_sources_or_start_a_frame() {
         fn frame(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) -> Rect {
             let mut rect = Rect::NOTHING;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         rect = ui.available_rect_before_wrap();
                         a.canvas(ui);
                     });

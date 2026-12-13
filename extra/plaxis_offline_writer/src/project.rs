@@ -503,18 +503,23 @@ impl Model {
         }
     }
 
-    fn point(&mut self, xyz: Point, load: Option<f64>) -> Result<String> {
+    fn point(&mut self, xyz: Point, load: Option<[Point; 2]>) -> Result<String> {
         self.include_point(xyz);
         let mut point = self.ids.duplicate(if load.is_some() {
             &self.point_load
         } else {
             &self.point
         });
-        if let Some(force) = load {
+        if let Some([force, moment]) = load {
             self.point_loads += 1;
             let item = point.child_mut("userfeatures")?.child_mut("pointload")?;
             item.label(format!("PointLoad_{}", self.point_loads));
-            item.value("fz", 1000.0 * force)?;
+            for (property, value) in ["fx", "fy", "fz", "mx", "my", "mz"]
+                .into_iter()
+                .zip(force.into_iter().chain(moment))
+            {
+                item.value(property, 1000.0 * value)?;
+            }
         }
         let points = self.geometry("points")?;
         point.label(format!("Point_{}", points.len() + 1));
@@ -558,7 +563,7 @@ impl Model {
         Ok(())
     }
 
-    fn attach_line_load(&mut self, first: Point, q: [f64; 2]) -> Result<()> {
+    fn attach_line_load(&mut self, first: Point, q: [Point; 2]) -> Result<()> {
         let template = self.line_load.child("userfeatures")?.child("lineload")?;
         let mut load = self.ids.duplicate(template);
         self.write_line_load(&mut load, first, q)?;
@@ -571,12 +576,19 @@ impl Model {
         Ok(())
     }
 
-    fn write_line_load(&mut self, load: &mut Node, first: Point, q: [f64; 2]) -> Result<()> {
+    fn write_line_load(&mut self, load: &mut Node, first: Point, q: [Point; 2]) -> Result<()> {
         self.lines += 1;
         load.label(format!("LineLoad_{}", self.lines));
         load.xyz(first, "ref")?;
-        load.value("qz_start", 1000.0 * q[0])?;
-        load.value("qz_end", 1000.0 * q[1])
+        for (property, value) in [
+            "qx_start", "qy_start", "qz_start", "qx_end", "qy_end", "qz_end",
+        ]
+        .into_iter()
+        .zip(q.into_iter().flatten())
+        {
+            load.value(property, 1000.0 * value)?;
+        }
+        Ok(())
     }
 
     fn polygon_parameters(&mut self, polygon: &mut Node, xyz: &[Point]) -> Result<()> {
@@ -662,7 +674,9 @@ impl Model {
                 let area = contents.child_mut("surfaceload")?;
                 area.label(format!("SurfaceLoad_{}", self.areas));
                 area.xyz(origin, "ref")?;
-                area.value("sigz", 1000.0 * q)?;
+                for (property, value) in ["sigx", "sigy", "sigz"].into_iter().zip(q) {
+                    area.value(property, 1000.0 * value)?;
+                }
             }
         }
         let surfaces = self.geometry("surfaces")?;
@@ -710,12 +724,12 @@ impl Model {
 
 enum LineFeature {
     Beam { material: String, axis: Point },
-    Load([f64; 2]),
+    Load([Point; 2]),
 }
 
 enum SurfaceFeature {
     Plate(String),
-    Load(f64),
+    Load(Point),
 }
 
 fn number(text: &str) -> Result<f64> {
@@ -761,6 +775,18 @@ impl<'a> Props<'a> {
     }
     fn num(&self, key: &str) -> Result<f64> {
         number(self.get(key)?)
+    }
+
+    fn vector(&self, [x, y, z]: [&str; 3]) -> Result<Point> {
+        let read = |key| self.0.get(key).map_or(Ok(0.), |value| number(value));
+        Ok([read(x)?, read(y)?, read(z)?])
+    }
+
+    fn line_load(&self) -> Result<[Point; 2]> {
+        Ok([
+            self.vector(["qx_start", "qy_start", "qz_start"])?,
+            self.vector(["qx_end", "qy_end", "qz_end"])?,
+        ])
     }
 }
 
@@ -854,7 +880,7 @@ pub fn encode(source: &str, title: &str) -> Result<Project> {
                     .take()
                     .ok_or("Missing preceding unloaded PLAXIS beam")?;
                 let props = Props::parse(&body["Lines[-1] ".len()..])?;
-                model.attach_line_load(first, [props.num("qz_start")?, props.num("qz_end")?])?;
+                model.attach_line_load(first, props.line_load()?)?;
             }
             "_surfload" | "_lineload" | "_pointload" => {
                 let end = body.rfind(')').ok_or("Missing PLAXIS load geometry")?;
@@ -862,27 +888,30 @@ pub fn encode(source: &str, title: &str) -> Result<Project> {
                 let props = Props::parse(&body[end + 1..])?;
                 match command {
                     "_surfload" => {
-                        model.surface(&xyz, &[], SurfaceFeature::Load(props.num("sigz")?))?
+                        let q = props.vector(["sigx", "sigy", "sigz"])?;
+                        model.surface(&xyz, &[], SurfaceFeature::Load(q))?
                     }
                     "_lineload" => {
                         beam_start = None;
-                        model.line(
-                            &xyz,
-                            LineFeature::Load([props.num("qz_start")?, props.num("qz_end")?]),
-                        )?;
+                        model.line(&xyz, LineFeature::Load(props.line_load()?))?;
                     }
                     _ => {
                         let &[point] = xyz.as_slice() else {
                             return Err("A PLAXIS point load needs one point".into());
                         };
-                        model.point(point, Some(props.num("Fz")?))?;
+                        let force = props.vector(["Fx", "Fy", "Fz"])?;
+                        let moment = props.vector(["Mx", "My", "Mz"])?;
+                        model.point(point, Some([force, moment]))?;
                     }
                 }
             }
             "_surfload_rings" => {
-                let (rings, q): (Vec<Vec<Point>>, f64) =
+                let (rings, q): (Vec<Vec<Point>>, Point) =
                     serde_json::from_str(body).map_err(|e| e.to_string())?;
                 let (outer, holes) = rings.split_first().ok_or("Missing PLAXIS outer ring")?;
+                if q.iter().any(|x| !x.is_finite()) {
+                    return Err("Invalid PLAXIS surface load".into());
+                }
                 model.surface(outer, holes, SurfaceFeature::Load(q))?;
             }
             "_gotostructures" | "_plate" | "_beam" => {}

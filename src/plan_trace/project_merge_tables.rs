@@ -64,6 +64,7 @@ pub(super) fn copy_load_cases(
             }
             if !target.combinations.iter().any(|c| {
                 c.name == source_combo.name
+                    && c.fixed_variant == source_combo.fixed_variant
                     && coefficients.iter().all(|(case, weight)| {
                         c.coefficients.get(case).copied().unwrap_or(1.) == *weight
                     })
@@ -72,6 +73,7 @@ pub(super) fn copy_load_cases(
                     id: take_id(&mut counter)?,
                     name: source_combo.name.clone(),
                     coefficients,
+                    fixed_variant: source_combo.fixed_variant,
                 });
             }
         }
@@ -251,6 +253,15 @@ pub(super) fn copy_stiffness(
     }
     target.next_id = counter;
     for (&old, &new) in contours {
+        if let Some(&h) = source.plate_thickness_mm.get(&old) {
+            target.plate_thickness_mm.insert(new, h);
+            if let Some(&color) = source.thickness_colors.get(&h.to_string()) {
+                target
+                    .thickness_colors
+                    .entry(h.to_string())
+                    .or_insert(color);
+            }
+        }
         if let Some(section) = source
             .assignments
             .get(&old)

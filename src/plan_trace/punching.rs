@@ -78,7 +78,7 @@ impl App {
                     continue;
                 }
                 let enabled = working.contains(&[a, b]);
-                egui::Area::new(egui::Id::new(("punching_edge", c.id, i)))
+                egui::Area::new(egui::Id::unique(("punching_edge", c.id, i)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(center + egui::vec2(10., 10.))
                     .show(ui.ctx(), |ui| {
@@ -379,20 +379,18 @@ impl App {
                 p.distance(a + d * t) < 8.
             });
             if hover {
-                egui::show_tooltip_at_pointer(
-                    painter.ctx(),
-                    egui::LayerId::new(
-                        egui::Order::Tooltip,
-                        egui::Id::new("summation_edge_tooltip"),
-                    ),
-                    egui::Id::new(("summation_edge_value", id, edge.index)),
-                    |ui| {
-                        ui.label(format!(
-                            "Область суммирования {id} · ребро {}\n{text}",
-                            edge.index + 1
-                        ));
-                    },
-                );
+                egui::Tooltip::always_open(
+                    painter.ctx().clone(),
+                    painter.layer_id(),
+                    egui::Id::unique(("summation_edge_value", id, edge.index)),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(format!(
+                        "Область суммирования {id} · ребро {}\n{text}",
+                        edge.index + 1
+                    ));
+                });
             }
         }
     }
@@ -427,17 +425,15 @@ impl App {
                     Color32::RED,
                 );
                 if pointer.is_some_and(|p| p.distance(center) < 18.) {
-                    egui::show_tooltip_at_pointer(
-                        painter.ctx(),
-                        egui::LayerId::new(
-                            egui::Order::Tooltip,
-                            egui::Id::new("summation_diagnostic"),
-                        ),
-                        egui::Id::new(("summation_error", id)),
-                        |ui| {
-                            ui.label(format!("Область суммирования {id}\n{}", r.diagnostic));
-                        },
-                    );
+                    egui::Tooltip::always_open(
+                        painter.ctx().clone(),
+                        painter.layer_id(),
+                        egui::Id::unique(("summation_error", id)),
+                        egui::PopupAnchor::Pointer,
+                    )
+                    .show(|ui| {
+                        ui.label(format!("Область суммирования {id}\n{}", r.diagnostic));
+                    });
                 }
                 continue;
             }
@@ -494,22 +490,23 @@ impl App {
             }
             painter.circle_filled(center, 3., color);
             if pointer.is_some_and(|p| p.distance(center) < 16.) {
-                egui::show_tooltip_at_pointer(
-                    painter.ctx(),
-                    egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("punching_tooltip")),
-                    egui::Id::new(("punching_value", id)),
-                    |ui| {
-                        ui.label(format!(
-                            "Область суммирования {id}\nF={} {}\nMx={} {}·м\nMy={} {}·м",
-                            self.punching_number(r.force),
-                            self.load_units.label(),
-                            self.punching_number(r.mx),
-                            self.load_units.label(),
-                            self.punching_number(r.my),
-                            self.load_units.label()
-                        ));
-                    },
-                );
+                egui::Tooltip::always_open(
+                    painter.ctx().clone(),
+                    painter.layer_id(),
+                    egui::Id::unique(("punching_value", id)),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(format!(
+                        "Область суммирования {id}\nF={} {}\nMx={} {}·м\nMy={} {}·м",
+                        self.punching_number(r.force),
+                        self.load_units.label(),
+                        self.punching_number(r.mx),
+                        self.load_units.label(),
+                        self.punching_number(r.my),
+                        self.load_units.label()
+                    ));
+                });
             }
         }
         if let Some(index) = Self::summation_scale_index(field) {
@@ -559,9 +556,7 @@ impl App {
             }
             let settings = self
                 .stiffnesses
-                .assignments
-                .get(&slab.id)
-                .and_then(|id| self.stiffnesses.entries.get(id))
+                .resolved_entry_for(slab.id, self.stiffness_variant)
                 .map(|e| e.reinforcement)
                 .unwrap_or_default();
             let h0 = slabs[&slab.id].thickness_mm
@@ -728,9 +723,7 @@ impl App {
                     let h = slabs[&slab.id].thickness_mm;
                     let settings = self
                         .stiffnesses
-                        .assignments
-                        .get(&slab.id)
-                        .and_then(|id| self.stiffnesses.entries.get(id))
+                        .resolved_entry_for(slab.id, self.stiffness_variant)
                         .map(|e| e.reinforcement)
                         .unwrap_or_default();
                     let cover = settings

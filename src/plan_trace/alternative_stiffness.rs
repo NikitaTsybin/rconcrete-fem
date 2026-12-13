@@ -83,7 +83,9 @@ impl App {
             && !(self.support_height.automatic_building_top
                 && self.support_height.building_top_mask != 0)
         {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("automatic_restraint_prompt"), [0_u8; 3]));
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("automatic_restraint_prompt"), [0_u8; 3])
+            });
             return;
         }
         if let Err(error) = self.nonlinear_request() {
@@ -135,7 +137,7 @@ impl App {
             second.modal_weights = modal_weights;
             second.effective_lengths = self.calculate_effective_lengths;
         }
-        ctx.data_mut(|d| d.remove::<fem_ui::ModalView>(egui::Id::new("modal_view")));
+        ctx.data_mut(|d| d.remove::<fem_ui::ModalView>(egui::Id::unique("modal_view")));
         let alternative_tx = if second.is_some() {
             let (tx, rx) = mpsc::channel();
             self.alternative_job = Some(rx);

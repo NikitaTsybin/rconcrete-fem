@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct MeshSections {
     rigid: bool,
     sections: Vec<(u64, f64, f64)>,
@@ -700,7 +700,8 @@ mod tests {
             let outlines = app.column_rigid_outlines();
             assert!(!outlines.is_empty());
             assert_eq!(app.column_joint_cache.borrow().rebuild_counts(), before);
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(rect),
                     ..Default::default()

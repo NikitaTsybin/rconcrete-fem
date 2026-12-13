@@ -35,14 +35,15 @@ fn scene(flags: [bool; 3]) -> (App, [[f64; 3]; 2]) {
     (app, ends)
 }
 fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
-    let _ = ctx.run(
+    let _ = crate::plan_trace::headless::ui(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200., 800.))),
             events,
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
                 app.spatial_measurements(ui, &response, rect, &project, &[], &[], None, true);

@@ -10,6 +10,9 @@ mod effective_length_columns;
 pub(crate) mod element_actions;
 #[path = "nonlinear.rs"]
 mod nonlinear;
+#[cfg(test)]
+#[path = "reference_matrix_diagnostics.rs"]
+pub(super) mod reference_diagnostics;
 use super::super::loads::{LoadCase, LoadType};
 use super::*;
 type V3 = [f64; 3];

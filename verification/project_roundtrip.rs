@@ -10,7 +10,7 @@ fn reference_source_models_open_and_restore() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "zip"))
         .collect::<Vec<_>>();
     paths.sort();
-    assert_eq!(paths.len(), 8);
+    assert_eq!(paths.len(), 18);
     for path in paths {
         let source =
             Project::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));

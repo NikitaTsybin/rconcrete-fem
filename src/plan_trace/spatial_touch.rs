@@ -184,16 +184,18 @@ mod tests {
         let before = app.contours.clone();
         let history = app.history.len();
         let frame = |app: &mut App, events| {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(390., 844.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
+                    let ctx = &root.ctx().clone();
                     app.prepare_mobile_view(ctx);
-                    app.mobile_view_bar(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                    app.mobile_view_bar(root);
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             );
         };
@@ -250,7 +252,7 @@ impl View {
         orbit_allowed: bool,
     ) -> bool {
         // Layout changes and switching interfaces must not orphan an active gesture.
-        let id = egui::Id::new("fem_spatial_touch_navigation");
+        let id = egui::Id::unique("fem_spatial_touch_navigation");
         let mut state = ui
             .ctx()
             .data(|d| d.get_temp::<Touches>(id))

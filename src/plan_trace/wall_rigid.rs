@@ -33,7 +33,7 @@ impl Band {
             [a[0] + n[0] * h, a[1] + n[1] * h],
         ]
     }
-    fn masters(&self, scene: Option<&shell::Scene>) -> Vec<Point> {
+    fn masters(&self, scene: Option<&shell::Scene>, default_step: f64) -> Vec<Point> {
         let [a, b] = self.ends;
         let length = (b[0] - a[0]).hypot(b[1] - a[1]);
         let n = self.normal();
@@ -58,7 +58,12 @@ impl Band {
                 })
                 .collect();
         }
-        let count = (length / self.step).ceil().clamp(1., 100_000.) as usize;
+        let step = if self.step > 0. {
+            self.step
+        } else {
+            default_step
+        };
+        let count = (length / step).ceil().clamp(1., 100_000.) as usize;
         (0..=count)
             .map(|i| {
                 let t = i as f64 / count as f64;
@@ -73,7 +78,6 @@ pub struct WallJointCache {
     levels: Vec<crate::plan_trace::building_mesh::Level>,
     scene: (usize, usize, usize),
     step: f64,
-    bands: Vec<Band>,
     joints: Arc<Vec<Joint>>,
     revision: u64,
 }
@@ -100,33 +104,13 @@ impl WallJointCache {
             }
             return (self.revision, self.joints.clone());
         }
-        let fallback = Layout {
-            levels: vec![crate::plan_trace::building_mesh::Level {
-                id: 0,
-                z: 0.,
-                top: 0.,
-            }],
-            legacy_wall_extent: Some(settings.extent()),
-            ..Default::default()
-        };
+        let fallback = legacy_layout(settings);
         let layout = layout.unwrap_or(&fallback);
         let relevant = |c: &&Contour| {
             walls.contains(&c.id)
                 || c.kind == Kind::Slab
                 || c.active_hole()
                 || c.kind == Kind::WallOpening && c.parent.is_some_and(|id| walls.contains(&id))
-        };
-        let thickness = |c: &Contour| {
-            if c.kind == Kind::Support {
-                settings
-                    .materials
-                    .get(&c.id)
-                    .copied()
-                    .unwrap_or_default()
-                    .thickness_mm
-            } else {
-                0.
-            }
         };
         let scene_key = scene.map_or((0, 0, 0), |s| {
             (
@@ -144,7 +128,7 @@ impl WallJointCache {
         let same = self.sources.iter().all(|old| {
             current.next().is_some_and(|c| {
                 old.geometry.matches(c, layout)
-                    && old.thickness == thickness(c)
+                    && old.thickness == wall_thickness(c, settings)
                     && old.step == c.mesh_size_mm
             })
         }) && current.next().is_none();
@@ -156,78 +140,18 @@ impl WallJointCache {
             .filter(relevant)
             .map(|c| Source {
                 geometry: ContactSource::new(c, layout),
-                thickness: thickness(c),
+                thickness: wall_thickness(c, settings),
                 step: c.mesh_size_mm,
             })
             .collect();
         self.levels = layout.levels.clone();
         self.scene = scene_key;
         self.step = step;
-        self.bands.clear();
-        let domain = ContactDomain::new(all, Some(layout));
-        for wall in all.iter().filter(|c| walls.contains(&c.id)) {
-            let extent = layout.extent(wall);
-            let Ok(patches) = crate::plan_trace::wall_openings::patches_from_path(
-                wall,
-                all,
-                extent,
-                &wall.points,
-            ) else {
-                continue;
-            };
-            for patch in patches {
-                let mut band = Band {
-                    wall: wall.id,
-                    floor: 0,
-                    z: 0.,
-                    bottom: extent[0],
-                    ends: patch.ends,
-                    half_width: thickness(wall) * 0.5,
-                    step: if wall.mesh_size_mm > 0. {
-                        wall.mesh_size_mm
-                    } else {
-                        step
-                    },
-                };
-                if band.half_width <= 0.
-                    || (band.ends[1][0] - band.ends[0][0]).hypot(band.ends[1][1] - band.ends[0][1])
-                        < 1e-6
-                {
-                    continue;
-                }
-                let outline = band.outline();
-                let polygon = Polygon::new(ring(&outline), vec![]);
-                let mut planes = BTreeMap::new();
-                for entry in domain
-                    .index
-                    .locate_in_envelope_intersecting(&spatial_bounds(envelope(&outline)))
-                {
-                    let body = &domain.bodies[entry.id as usize];
-                    let source = &domain.sources[body.source];
-                    if source.kind != Kind::Slab
-                        || body.extent[0] < patch.z[0] - 1e-6
-                        || body.extent[0] > patch.z[1] + 1e-6
-                    {
-                        continue;
-                    }
-                    if let ContactShape::Plate(plate) = &body.shape {
-                        if polygon.intersects(plate) {
-                            planes.insert((body.extent[0] * 1e6).round() as i64, source.floor);
-                        }
-                    }
-                }
-                for (z, floor) in planes {
-                    band.z = z as f64 / 1e6;
-                    band.floor = floor;
-                    self.bands.push(Band { ..band });
-                }
-            }
-        }
         let mut groups = vec![];
         let mut seen = BTreeSet::new();
-        for band in &self.bands {
+        for band in collect_bands(all, settings, layout, &walls) {
             let n = band.normal();
-            for master in band.masters(scene) {
+            for master in band.masters(scene, step) {
                 let key = (
                     band.wall,
                     (band.z * 1e6).round() as i64,
@@ -268,18 +192,110 @@ impl WallJointCache {
         (self.revision, self.joints.clone())
     }
 }
+fn legacy_layout(settings: &shell::Settings) -> Layout {
+    Layout {
+        levels: vec![crate::plan_trace::building_mesh::Level {
+            id: 0,
+            z: 0.,
+            top: 0.,
+        }],
+        legacy_wall_extent: Some(settings.extent()),
+        ..Default::default()
+    }
+}
+
+fn wall_thickness(c: &Contour, settings: &shell::Settings) -> f64 {
+    if c.kind == Kind::Support {
+        settings
+            .materials
+            .get(&c.id)
+            .copied()
+            .unwrap_or_default()
+            .thickness_mm
+    } else {
+        0.
+    }
+}
+
+fn collect_bands(
+    all: &[Contour],
+    settings: &shell::Settings,
+    layout: &Layout,
+    walls: &BTreeSet<u64>,
+) -> Vec<Band> {
+    if walls.is_empty() {
+        return vec![];
+    }
+    let mut bands = Vec::new();
+    let domain = ContactDomain::new(all, Some(layout));
+    for wall in all.iter().filter(|c| walls.contains(&c.id)) {
+        let extent = layout.extent(wall);
+        let Ok(patches) =
+            crate::plan_trace::wall_openings::patches_from_path(wall, all, extent, &wall.points)
+        else {
+            continue;
+        };
+        for patch in patches {
+            let mut band = Band {
+                wall: wall.id,
+                floor: 0,
+                z: 0.,
+                bottom: extent[0],
+                ends: patch.ends,
+                half_width: wall_thickness(wall, settings) * 0.5,
+                step: wall.mesh_size_mm,
+            };
+            if band.half_width <= 0.
+                || (band.ends[1][0] - band.ends[0][0]).hypot(band.ends[1][1] - band.ends[0][1])
+                    < 1e-6
+            {
+                continue;
+            }
+            let outline = band.outline();
+            let polygon = Polygon::new(ring(&outline), vec![]);
+            let mut planes = BTreeMap::new();
+            for entry in domain
+                .index
+                .locate_in_envelope_intersecting(&spatial_bounds(envelope(&outline)))
+            {
+                let body = &domain.bodies[entry.id as usize];
+                let source = &domain.sources[body.source];
+                if source.kind != Kind::Slab
+                    || body.extent[0] < patch.z[0] - 1e-6
+                    || body.extent[0] > patch.z[1] + 1e-6
+                {
+                    continue;
+                }
+                if let ContactShape::Plate(plate) = &body.shape {
+                    if polygon.intersects(plate) {
+                        planes.insert((body.extent[0] * 1e6).round() as i64, source.floor);
+                    }
+                }
+            }
+            for (z, floor) in planes {
+                band.z = z as f64 / 1e6;
+                band.floor = floor;
+                bands.push(Band { ..band });
+            }
+        }
+    }
+    bands
+}
+
 pub(super) fn outlines(
     all: &[Contour],
     settings: &shell::Settings,
     layout: Option<&Layout>,
-    step: f64,
-) -> Vec<(Vec<Point>, u64, f64)> {
-    let mut cache = WallJointCache::default();
-    cache.refresh(all, settings, layout, None, step);
-    cache
-        .bands
+) -> Vec<(Vec<Point>, u64, f64, u64)> {
+    let walls = all
         .iter()
-        .map(|b| (b.outline(), b.floor, b.z))
+        .filter(|c| c.kind == Kind::Support && c.placement.wall_rigid_zones)
+        .map(|c| c.id)
+        .collect::<BTreeSet<_>>();
+    let fallback = legacy_layout(settings);
+    collect_bands(all, settings, layout.unwrap_or(&fallback), &walls)
+        .into_iter()
+        .map(|b| (b.outline(), b.floor, b.z, b.wall))
         .collect()
 }
 
@@ -323,6 +339,25 @@ mod tests {
         };
         (vec![wall, slab], settings, layout)
     }
+    #[test]
+    fn intersection_preview_only_shows_the_wall_band_perimeter() {
+        let (all, settings, layout) = fixture();
+        let segments =
+            super::rigid_intersection_segments(&all, &settings, Some(&layout), true).unwrap();
+        assert_eq!(segments.len(), 4);
+        assert!(segments.iter().all(|(floor, segment)| {
+            *floor == 2
+                && segment.owners == [1]
+                && segment
+                    .ends
+                    .iter()
+                    .all(|p| (p[0] == 0. || p[0] == 2000.) && p[2] == 3000.)
+        }));
+        let (_, joints) =
+            WallJointCache::default().refresh(&all, &settings, Some(&layout), None, 400.);
+        assert!(joints.iter().any(|joint| joint.master == [400., 0.]));
+    }
+
     #[test]
     fn wall_rigid_preview_is_transverse_opt_in_and_respects_plate_holes() {
         let (mut all, settings, mut layout) = fixture();

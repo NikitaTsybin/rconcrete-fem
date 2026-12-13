@@ -7,13 +7,14 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
+rconcrete-egui-data-editor = { package = "rconcrete-egui-data-editor-038", git = "https://github.com/NikitaTsybin/rconcrete-egui-data-editor.git", rev = "2ec92526539113102efd3b9cc23b24646a57e601", default-features = false }
 mini_fem_dwg_reader = { path = "../extra/dwg_reader" }
 lir_asp_parser = { path = "../extra/lir_asp_rust" }
 lir_binary_writer = { path = "../extra/lir_binary_writer" }
 plaxis_offline_writer = { path = "../extra/plaxis_offline_writer" }
 mini_fem = { path = ".." }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
-wgpu = { version = "24", default-features = false, features = ["webgl"] }
+eframe = { version = "=0.38.0", default-features = false, features = ["clipboard", "links", "default_fonts", "wgpu"] }
+wgpu = { version = "30", default-features = false, features = ["webgl"] }
 rfd = "0.15"
 encoding_rs = "0.8"
 base64 = "0.22"

@@ -160,14 +160,15 @@ mod move_tests {
         };
         let ctx = egui::Context::default();
         for _ in 0..2 {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     events: vec![egui::Event::PointerMoved(Pos2::new(150., 200.))],
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) =
                             ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
                         app.spatial_source_interaction(
@@ -541,12 +542,12 @@ impl App {
         }
         if ui.button("Переместить").clicked() {
             self.begin_scaling(Mode::Move);
-            ui.close_menu();
+            ui.close();
             return;
         }
         if ui.button("Повернуть").clicked() {
             self.begin_scaling(Mode::Rotate);
-            ui.close_menu();
+            ui.close();
             return;
         }
         ui.menu_button("Масштабирование", |ui| {
@@ -556,7 +557,7 @@ impl App {
             ] {
                 if ui.button(text).clicked() {
                     self.begin_scaling(mode);
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -1135,7 +1136,7 @@ impl App {
         let mut accept = false;
         let mut cancel = false;
         egui::Window::new("Масштабирование")
-            .id(egui::Id::new("scaling_factor"))
+            .id(egui::Id::unique("scaling_factor"))
             .default_pos(op.dialog_at)
             .collapsible(false)
             .resizable(false)

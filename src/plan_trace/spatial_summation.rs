@@ -326,7 +326,8 @@ mod tests {
             (Pos2::new(p[0] as f32, p[1] as f32), p[2])
         };
         let draw = |app: &App| {
-            ctx.run(
+            crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.))),
                     ..Default::default()
@@ -334,7 +335,7 @@ mod tests {
                 |ctx| {
                     let painter = ctx.layer_painter(egui::LayerId::new(
                         egui::Order::Middle,
-                        egui::Id::new("sum-test"),
+                        egui::Id::unique("sum-test"),
                     ));
                     app.spatial_summation(
                         &painter,

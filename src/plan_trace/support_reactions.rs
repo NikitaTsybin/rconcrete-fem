@@ -419,13 +419,14 @@ mod tests {
         let text = a.support_reaction_hover(p, rect).unwrap();
         assert!(text.contains("Опора 10") && text.contains("-1.30"));
         let ctx = egui::Context::default();
-        let out = ctx.run(
+        let out = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     a.paint_support_reactions(ui.painter(), rect, None)
                 });
             },

@@ -922,10 +922,10 @@ mod tests {
         .is_err());
     }
     #[test]
+    #[ignore = "requires MINI_FEM_SPF_TABLE_FIXTURE"]
     fn real_seed_or_control_identity_opt_in() {
-        let Ok(path) = std::env::var("MINI_FEM_SPF_TABLE_FIXTURE") else {
-            return;
-        };
+        let path =
+            std::env::var("MINI_FEM_SPF_TABLE_FIXTURE").expect("set MINI_FEM_SPF_TABLE_FIXTURE");
         let d = std::fs::read(path).unwrap();
         let m = mat_table(&d).unwrap();
         let wanted: Vec<_> = m

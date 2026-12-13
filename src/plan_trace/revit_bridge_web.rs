@@ -109,7 +109,7 @@ impl App {
             || self.scaling_op.is_some()
             || self.underlay_drag.is_some()
             || ctx.input(|i| i.pointer.primary_down())
-            || (ctx.wants_keyboard_input() && ctx.input(|i| i.raw.focused))
+            || (ctx.egui_wants_keyboard_input() && ctx.input(|i| i.raw.focused))
     }
     pub(in super::super) fn revit_bridge_controls(&mut self, ui: &mut egui::Ui) {
         ui.collapsing("Revit / Dynamo", |ui| {

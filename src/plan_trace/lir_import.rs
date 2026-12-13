@@ -3008,8 +3008,8 @@ impl App {
         }
         let mut close = false;
         let mut accept = false;
-        let response = egui::Modal::new(egui::Id::new("lir_reconstruction")).show(ctx,|ui| {
-            let width=(ctx.screen_rect().width()-64.).clamp(220.,720.);
+        let response = egui::Modal::new(egui::Id::unique("lir_reconstruction")).show(ctx,|ui| {
+            let width=(ctx.content_rect().width()-64.).clamp(220.,720.);
             ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.heading("Импорт LIR");
@@ -3022,7 +3022,7 @@ impl App {
             else if !dialog.error.is_empty(){ui.colored_label(Color32::LIGHT_RED,"Восстановление не завершено. Подробности ниже.");}
             else{ui.label("Проверьте параметры и нажмите «Восстановить объекты».");}
             ui.separator();
-            egui::ScrollArea::vertical().id_salt("lir_import_body").max_height((ctx.screen_rect().height()-220.).clamp(80.,560.)).auto_shrink([false,true]).show(ui,|ui| {
+            egui::ScrollArea::vertical().id_salt("lir_import_body").max_height((ctx.content_rect().height()-220.).clamp(80.,560.)).auto_shrink([false,true]).show(ui,|ui| {
                 ui.label(&dialog.name);
                 if let Some(summary)=&dialog.summary {
                     ui.label(format!("Узлов: {} · распознанных КЭ: {} · отключённых: {}",summary.nodes,summary.elements,summary.inactive));
@@ -3673,13 +3673,14 @@ mod tests {
             let start = std::time::Instant::now();
             app.sync_building_objects();
             app.start_load_fill_frame();
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 750.))),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.spatial_canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.spatial_canvas(ui));
                 },
             );
             start.elapsed()

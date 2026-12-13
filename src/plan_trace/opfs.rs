@@ -196,7 +196,7 @@ impl App {
                     });
                     ui.interact(
                         row.response.rect,
-                        ui.id().with(("opfs_file", name)),
+                        ui.scope_id().with(("opfs_file", name)),
                         egui::Sense::click(),
                     )
                     .on_hover_text(format!("{name}\n{saved_at}"))
@@ -209,21 +209,21 @@ impl App {
                             .clicked()
                         {
                             open = Some(name.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(!busy, egui::Button::new("Скачать"))
                             .clicked()
                         {
                             download = Some(name.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(!busy, egui::Button::new("Удалить"))
                             .clicked()
                         {
                             delete = Some(name.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }
@@ -259,7 +259,7 @@ impl App {
             })
             .unwrap_or_else(|| "Проект.slab.zip".into());
         self.opfs.dialog = Some(Dialog::Name(name));
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("opfs_project_name")));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("opfs_project_name")));
     }
 
     fn open_opfs(&mut self, ctx: &egui::Context, name: String) {
@@ -297,7 +297,7 @@ impl App {
 
     pub(crate) fn opfs_dialog(&mut self, ctx: &egui::Context) {
         if self.opfs.opening {
-            egui::Modal::new(egui::Id::new("opfs_opening")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("opfs_opening")).show(ctx, |ui| {
                 ui.spinner();
                 ui.label("Открытие проекта из OPFS…");
             });
@@ -306,13 +306,13 @@ impl App {
         let Some(mut dialog) = self.opfs.dialog.take() else {
             return;
         };
-        let modal = egui::Modal::new(egui::Id::new("opfs_dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("opfs_dialog")).show(ctx, |ui| {
             let action = match &mut dialog {
                 Dialog::Name(name) => {
                     ui.heading("Сохранить в OPFS");
                     ui.label("Имя проекта");
                     let field = ui.add(
-                        egui::TextEdit::singleline(name).id(egui::Id::new("opfs_project_name")),
+                        egui::TextEdit::singleline(name).id(egui::Id::unique("opfs_project_name")),
                     );
                     let name = project_name(name);
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

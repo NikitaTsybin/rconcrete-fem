@@ -127,7 +127,7 @@ mod tests {
         app.property_apply(
             &[Item::Contour(id)],
             Change::SpaceType("Помещение".into()),
-            egui::Id::new("space_test"),
+            egui::Id::unique("space_test"),
         );
         app.sync_building_objects();
         assert!(app

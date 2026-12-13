@@ -476,7 +476,7 @@ impl App {
             if ui.button("Завершить операцию").clicked() {
                 self.command_log("Команда завершена");
                 self.cad_edit.operation = None;
-                ui.close_menu();
+                ui.close();
             }
         });
         if self.cad_edit.operation.is_none() {

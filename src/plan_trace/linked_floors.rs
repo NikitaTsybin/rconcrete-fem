@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, PartialEq)]
 pub(super) struct Snapshot {
     contour: Contour,
-    assignments: [Option<u64>; 3],
+    assignments: crate::plan_trace::stiffness::ObjectProperties,
 }
 
 #[cfg(test)]
@@ -152,11 +152,7 @@ impl App {
     fn floor_instance_snapshot(&self, c: &Contour) -> Snapshot {
         Snapshot {
             contour: c.clone(),
-            assignments: [
-                self.stiffnesses.assignments.get(&c.id).copied(),
-                self.stiffnesses.contour_materials.get(&c.id).copied(),
-                self.stiffnesses.contour_designs.get(&c.id).copied(),
-            ],
+            assignments: self.stiffnesses.properties(c.id),
         }
     }
 
@@ -300,13 +296,7 @@ impl App {
                     .floor_instances
                     .get(&c.id)
                     .is_some_and(|old| {
-                        old.contour == *c
-                            && old.assignments
-                                == [
-                                    self.stiffnesses.assignments.get(&c.id).copied(),
-                                    self.stiffnesses.contour_materials.get(&c.id).copied(),
-                                    self.stiffnesses.contour_designs.get(&c.id).copied(),
-                                ]
+                        old.contour == *c && old.assignments == self.stiffnesses.properties(c.id)
                     })
             })
         {
@@ -428,20 +418,11 @@ impl App {
             .collect();
     }
 
-    pub(super) fn set_instance_assignments(&mut self, id: u64, values: [Option<u64>; 3]) {
-        for (map, value) in [
-            &mut self.stiffnesses.assignments,
-            &mut self.stiffnesses.contour_materials,
-            &mut self.stiffnesses.contour_designs,
-        ]
-        .into_iter()
-        .zip(values)
-        {
-            if let Some(value) = value {
-                map.insert(id, value);
-            } else {
-                map.remove(&id);
-            }
-        }
+    pub(super) fn set_instance_assignments(
+        &mut self,
+        id: u64,
+        values: crate::plan_trace::stiffness::ObjectProperties,
+    ) {
+        self.stiffnesses.set_properties(id, values);
     }
 }

@@ -212,14 +212,15 @@ fn editing_view_drag_column_preserves_depth_and_height_and_undo_in_both_directio
             let at = project(base).0;
             let ctx = egui::Context::default();
             let frame = |app: &mut App, events| {
-                ctx.run(
+                crate::plan_trace::headless::ui(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| {
                             let (r, response) = ui.allocate_exact_size(
                                 ui.available_size(),
                                 egui::Sense::click_and_drag(),

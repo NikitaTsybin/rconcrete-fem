@@ -2,7 +2,7 @@
 //! Shared contact chains are fixed before optional interior refinement.
 use super::*;
 use crate::plan_trace::{
-    building_mesh::{Data, Wall},
+    building_mesh::{outside_contacts, Data, Wall},
     meshing,
 };
 use mini_fem::geo::{BooleanOps, Contains, Intersects, LineString, MultiPolygon, Polygon};
@@ -14,6 +14,7 @@ mod regular;
 
 type P = [f64; 2];
 const GRID_EPS: f64 = crate::plan_trace::building_mesh::WELD_TOLERANCE_MM;
+const MIN_TRIANGLE_ANGLE_DEG: f64 = 22.;
 #[derive(Default)]
 pub(super) struct Faces {
     pub triangles: Vec<(u64, [[f64; 3]; 3])>,
@@ -195,15 +196,26 @@ fn rectangular_grid(
                 && (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) > 1e-7
         })
     };
+    let minimum_angle_cos = MIN_TRIANGLE_ANGLE_DEG.to_radians().cos();
+    let good_transition = |p: [P; 3]| {
+        convex(&p)
+            && (0..3).all(|i| {
+                let [a, b, c] = [p[i], p[(i + 1) % 3], p[(i + 2) % 3]];
+                let u = [a[0] - b[0], a[1] - b[1]];
+                let v = [c[0] - b[0], c[1] - b[1]];
+                u[0] * v[0] + u[1] * v[1] <= minimum_angle_cos * u[0].hypot(u[1]) * v[0].hypot(v[1])
+            })
+    };
     let (tri_start, quad_start) = (output.triangles.len(), output.quads.len());
     for band in 0..bands {
+        let band_tri_start = output.triangles.len();
         let a = chain(band);
         let b = chain(band + 1);
         let lower = |x| point(x, band);
         let upper = |x| point(x, band + 1);
         let (mut i, mut j) = (0, 0);
         let mut valid = true;
-        while i + 1 < a.len() || j + 1 < b.len() {
+        while valid && (i + 1 < a.len() || j + 1 < b.len()) {
             let pa = lower(a[i]);
             let pb = upper(b[j]);
             let next_a = a.get(i + 1);
@@ -225,7 +237,7 @@ fn rectangular_grid(
                 }
                 (Some(&na), nb) if nb.is_none_or(|&nb| na < nb) => {
                     let t = [pa, lower(na), pb];
-                    valid &= convex(&t);
+                    valid &= good_transition(t);
                     let mut t = t.map(orient);
                     if transpose {
                         t.reverse();
@@ -235,7 +247,7 @@ fn rectangular_grid(
                 }
                 (_, Some(&nb)) => {
                     let t = [pa, upper(nb), pb];
-                    valid &= convex(&t);
+                    valid &= good_transition(t);
                     let mut t = t.map(orient);
                     if transpose {
                         t.reverse();
@@ -246,7 +258,9 @@ fn rectangular_grid(
                 (None, None) | (Some(_), None) => unreachable!(),
             }
         }
-        if !valid {
+        // Regular strips can absorb isolated transitions. A band with several
+        // mismatches needs interior nodes from the constrained triangulator.
+        if !valid || output.triangles.len() - band_tri_start > 2 {
             output.triangles.truncate(tri_start);
             output.quads.truncate(quad_start);
             return false;
@@ -306,6 +320,30 @@ fn rectangular_grid_uses_one_corner_for_weld_coincident_contacts() {
     assert_eq!(chains[0], chains[1]);
     assert_eq!(chains[2], chains[3]);
     assert!(rectangular_axes(&domain, &fragments, [[0.01, 1500.]]).is_none());
+}
+
+#[test]
+fn irregular_transitions_leave_the_wall_for_the_constrained_triangulator() {
+    let g = Group {
+        id: 1,
+        origin: [0., 0.],
+        axis: [1., 0.],
+        patches: vec![],
+    };
+    let main_chain = vec![0., 400., 800., 1200., 1600.];
+    let z = vec![0., 400., 800.];
+    for top in [
+        vec![0., 400., 402., 800., 1200., 1600.],
+        vec![0., 200., 400., 600., 800., 1000., 1200., 1400., 1600.],
+    ] {
+        let mut mesh = Faces::default();
+        assert!(!rectangular_grid(
+            &g,
+            &[main_chain.clone(), top, z.clone(), z.clone()],
+            &mut mesh,
+        ));
+        assert!(mesh.triangles.is_empty() && mesh.quads.is_empty());
+    }
 }
 
 #[test]
@@ -675,6 +713,7 @@ pub(super) fn triangulate(
                 );
             }
         }
+        let mut plate_contacts = Vec::new();
         for e in edge_index.locate_in_envelope_intersecting(&bounds) {
             let a = xyz(e.nodes[0]);
             let b = xyz(e.nodes[1]);
@@ -694,7 +733,7 @@ pub(super) fn triangulate(
                 let lo = a[0].min(b[0]).max(p[0].min(q[0]));
                 let hi = a[0].max(b[0]).min(p[0].max(q[0]));
                 if hi - lo > GRID_EPS {
-                    contacts.push([[lo, a[1]], [hi, a[1]]]);
+                    plate_contacts.push([[lo, a[1]], [hi, a[1]]]);
                 }
             }
         }
@@ -722,14 +761,22 @@ pub(super) fn triangulate(
                         isolated_pins.push(p[0]);
                     }
                 } else {
-                    contacts.extend(
-                        domain.0.iter().flat_map(|poly| {
-                            crate::plan_trace::intersections::clip_segment(poly, p)
-                        }),
-                    );
+                    for clipped in domain
+                        .0
+                        .iter()
+                        .flat_map(|poly| crate::plan_trace::intersections::clip_segment(poly, p))
+                    {
+                        if (clipped[0][1] - clipped[1][1]).abs() < GRID_EPS {
+                            // Use the graph spacing only outside the finished plate edges.
+                            contacts.extend(outside_contacts(clipped, &plate_contacts));
+                        } else {
+                            contacts.push(clipped);
+                        }
+                    }
                 }
             }
         }
+        contacts.extend(plate_contacts);
         // Boolean clipping may quantize the same original contact independently
         // from the domain boundary. Restore its known anchor coordinates too,
         // before noding/deduplicating the combined arrangement.
@@ -749,7 +796,7 @@ pub(super) fn triangulate(
         }
         let mut lines = Vec::new();
         for &edge in &boundary {
-            for [a, b] in crate::plan_trace::building_mesh::outside_contacts(edge, &contacts) {
+            for [a, b] in outside_contacts(edge, &contacts) {
                 let d = [b[0] - a[0], b[1] - a[1]];
                 let along = |p: &P| (p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1];
                 let mut chain = vec![a, b];
@@ -896,7 +943,7 @@ pub(super) fn triangulate(
             let result = cdt.refine(
                 RefinementParameters::new()
                     .keep_constraint_edges()
-                    .with_angle_limit(AngleLimit::from_deg(22.))
+                    .with_angle_limit(AngleLimit::from_deg(MIN_TRIANGLE_ANGLE_DEG))
                     .with_min_required_area(step * step * 0.10)
                     .with_max_allowed_area(step * step * 0.5)
                     .with_max_additional_vertices(

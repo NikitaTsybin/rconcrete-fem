@@ -27,7 +27,18 @@ impl App {
         }) {
             return;
         }
-        if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command {
+        let modifiers = input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::ModifiersChanged(m) | egui::Event::Key { modifiers: m, .. } => {
+                    Some(*m)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| ctx.input(|i| i.modifiers));
+        if modifiers.ctrl || modifiers.alt || modifiers.command {
             return;
         }
         let numeric = input.events.iter().any(|e| {
@@ -125,7 +136,7 @@ impl App {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return true;
         }
         for event in ctx.input(|i| i.events.clone()) {
@@ -221,7 +232,7 @@ impl App {
         if self.rectangle_dynamic_input(ctx) {
             return;
         }
-        if ctx.wants_keyboard_input() || self.dynamic_anchor().is_none() {
+        if ctx.egui_wants_keyboard_input() || self.dynamic_anchor().is_none() {
             return;
         }
         let Some(rect) = self.dynamic_rect else {
@@ -341,7 +352,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         a.dynamic_rect = Some(rect);
         let pointer = a.camera.screen([70., 160.], rect);
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new("sidebar_input")));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sidebar_input")));
         let key = |key| egui::Event::Key {
             key,
             physical_key: None,
@@ -349,7 +360,8 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 events: vec![
@@ -394,7 +406,8 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 events: vec![
@@ -424,7 +437,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         app.dynamic_rect = Some(rect);
         let pointer = app.camera.screen([30., 40.], rect);
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 events: vec![

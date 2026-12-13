@@ -116,7 +116,7 @@ fn axis_extension_is_display_only_undoable_and_saved_without_changing_points() {
     app.property_apply(
         &ids,
         Change::AxisExtension(3500.),
-        egui::Id::new("axis_extension_test"),
+        egui::Id::unique("axis_extension_test"),
     );
     for (a, b) in app.contours.iter().zip(&before) {
         assert_eq!(a.points, b.points);
@@ -140,7 +140,7 @@ fn axis_extension_is_display_only_undoable_and_saved_without_changing_points() {
         app.property_apply(
             &ids,
             Change::AxisExtension(value),
-            egui::Id::new("axis_extension_bad"),
+            egui::Id::unique("axis_extension_bad"),
         );
         assert_eq!(app.contours, unchanged);
     }
@@ -165,13 +165,14 @@ fn grid_tool_requires_confirmation_previews_without_mutation_and_cancels_cleanly
     app.axis_grid.open = false;
     app.axis_grid.placing = true;
     let ctx = egui::Context::default();
-    let output = ctx.run(
+    let output = crate::plan_trace::headless::ui(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 600.))),
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 app.paint_axis_grid_preview(ui.painter(), rect, [50., 70.], &|p| {
                     (

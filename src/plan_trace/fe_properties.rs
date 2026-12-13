@@ -718,7 +718,7 @@ impl App {
                 continue;
             }
             egui::Window::new(if force_view {"Узловые реакции КЭ · 3D"} else {"Свойства КЭ"})
-                .id(egui::Id::new(if force_view {"fe_force_window"} else {"fe_properties_window"}))
+                .id(egui::Id::unique(if force_view {"fe_force_window"} else {"fe_properties_window"}))
                 .open(&mut open).resizable(true).default_width(if force_view {760.} else {500.})
                 .default_height(if force_view {650.} else {520.}).show(ctx, |ui| {
                     if let Some(error) = &error { ui.label(error); return; }
@@ -782,7 +782,8 @@ impl App {
                     } else {
                         ui.heading(format!("КЭ {}", snapshot.number)); ui.label(&snapshot.label);
                         egui::Grid::new("fe_metadata").num_columns(2).show(ui, |ui| {
-                            for (label,value) in [("Исходный элемент",&snapshot.source),("Сечение / жёсткость",&snapshot.section),("Материал",&snapshot.material)] { ui.label(label); ui.label(value); ui.end_row(); }
+                            for (label,value) in [("Исходный элемент",&snapshot.source),("Материал",&snapshot.material)] { ui.label(label); ui.label(value); ui.end_row(); }
+                            if snapshot.section!="—"{ui.label("Сечение");ui.label(&snapshot.section);ui.end_row();}
                         });
                         ui.label(&snapshot.dimensions); ui.label(&snapshot.elastic);
                         egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
@@ -1090,7 +1091,8 @@ mod tests {
         app.fe_properties.source = Some(AnalysisLoadSource::LoadCase(1));
         let ctx = egui::Context::default();
         let frame = |app: &mut App| {
-            ctx.run(
+            crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400., 1000.))),
                     ..Default::default()
@@ -1226,6 +1228,7 @@ mod tests {
             id: 5,
             name: "Проверочное".into(),
             coefficients: BTreeMap::from([(1, 0.5), (2, 0.5)]),
+            fixed_variant: None,
         };
         let (weights, _) = AnalysisLoadSource::Combination(5)
             .resolve(&load_cases, &[combination], Variant::Normative)

@@ -7,7 +7,7 @@ pub(super) struct WallRestraints {
 }
 impl App {
     pub(super) fn automatic_restraint_dialog(&mut self, ctx: &egui::Context) {
-        let id = egui::Id::new("automatic_restraint_prompt");
+        let id = egui::Id::unique("automatic_restraint_prompt");
         let Some(mut state) = ctx.data(|d| d.get_temp::<[u8; 3]>(id)) else {
             return;
         };
@@ -181,7 +181,7 @@ impl App {
     pub(super) fn scene_context_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("Свойства").clicked() {
             self.open_properties_window();
-            ui.close_menu();
+            ui.close();
             return;
         }
         self.foundation_context_menu(ui);
@@ -207,11 +207,12 @@ impl App {
             && ui.button("Копировать с базовой точкой").clicked()
         {
             self.copy_base_command();
-            ui.close_menu();
+            ui.close();
             return;
         }
         self.dxf_contours_menu(ui);
         self.scaling_menu(ui);
+        self.reaction_transfer_menu(ui);
         self.load_transfer_menu(ui);
         self.floor_transfer_menu(ui);
         if self.selected_wall().is_some()
@@ -220,7 +221,7 @@ impl App {
                 .clicked()
         {
             self.begin(Kind::WallOpening);
-            ui.close_menu();
+            ui.close();
             return;
         }
         if self.building.enabled {
@@ -247,7 +248,7 @@ impl App {
                     if let Err(error) = self.add_bound_rigid_links(*wall, &columns) {
                         self.status = error;
                     }
-                    ui.close_menu();
+                    ui.close();
                     return;
                 }
             }
@@ -265,7 +266,7 @@ impl App {
                     mask: 4,
                     error: String::new(),
                 });
-                ui.close_menu();
+                ui.close();
                 return;
             }
         }
@@ -283,7 +284,7 @@ impl App {
                         ] {
                             if ui.button(label).clicked() {
                                 self.generate_punching_contours(Some(id), side);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     })
@@ -296,7 +297,7 @@ impl App {
                 .clicked()
             {
                 self.generate_punching_contours(Some(id), SlabSide::Above);
-                ui.close_menu();
+                ui.close();
             }
         }
         if let Some((id, edge)) = self.arc_menu_target {
@@ -308,13 +309,13 @@ impl App {
                 .clicked()
             {
                 self.begin_edge_arc(id, edge);
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
         }
         if self.arc_placement.is_some() && ui.button("Отменить дугу").clicked() {
             self.cancel();
-            ui.close_menu();
+            ui.close();
         }
         if let Some((id, i, vertex)) = self.menu_target {
             if ui
@@ -330,7 +331,7 @@ impl App {
                 .clicked()
             {
                 self.change_vertex(id, i, true);
-                ui.close_menu();
+                ui.close();
             }
             let can_remove = self.contour_geometry_editable(id)
                 && vertex
@@ -344,7 +345,7 @@ impl App {
                 .clicked()
             {
                 self.change_vertex(id, i, false);
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
         }
@@ -354,7 +355,7 @@ impl App {
             } else {
                 self.fit = true;
             }
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .add_enabled(
@@ -379,11 +380,11 @@ impl App {
             .clicked()
         {
             self.finish();
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Отменить обводку").clicked() {
             self.cancel();
-            ui.close_menu();
+            ui.close();
         }
     }
 }

@@ -933,7 +933,7 @@ impl Scale {
                             style.numeric_text(&self.rows[i - 1].upper)
                         }
                     });
-                    let id = ui.id().with(("scale_upper", i));
+                    let id = ui.scope_id().with(("scale_upper", i));
                     let focused = ui.memory(|m| m.has_focus(id));
                     let mut text = if focused {
                         self.rows[i].upper.clone()
@@ -1244,10 +1244,10 @@ mod tests {
         let ctx = egui::Context::default();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 200.));
         let style = super::super::app::drawing_flags::TextStyle::default();
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("legend"),
+                egui::Id::unique("legend"),
             ));
             s.legend(&painter, rect, [0., 8.], style);
         });
@@ -1288,11 +1288,11 @@ mod tests {
             decimals: 3,
             ..Default::default()
         };
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             s.legend(
                 &ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Middle,
-                    egui::Id::new("rc_legend"),
+                    egui::Id::unique("rc_legend"),
                 )),
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 200.)),
                 [0., 5.],
@@ -1330,8 +1330,8 @@ mod tests {
         let ctx = egui::Context::default();
         for decimals in [0, 2, 8] {
             let style = super::super::app::drawing_flags::TextStyle { decimals, ..style };
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::plan_trace::headless::ui(&ctx, egui::RawInput::default(), |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     s.ui(ui, [0., 10.], style);
                     s.legend(ui.painter(), ui.max_rect(), [0., 10.], style);
                 });

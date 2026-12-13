@@ -274,11 +274,7 @@ impl App {
                 (
                     id,
                     self.building.owner(source),
-                    [
-                        self.stiffnesses.assignments.get(&source).copied(),
-                        self.stiffnesses.contour_materials.get(&source).copied(),
-                        self.stiffnesses.contour_designs.get(&source).copied(),
-                    ],
+                    self.stiffnesses.properties(source),
                 )
             })
             .collect::<Vec<_>>();
@@ -297,22 +293,14 @@ impl App {
         ] {
             map.retain(|id, _| ids.contains(id));
         }
+        self.stiffnesses
+            .plate_thickness_mm
+            .retain(|id, _| ids.contains(id));
         for (id, floor, values) in assignments {
             if self.building.enabled {
                 self.building.contour_floors.insert(id, floor);
             }
-            for (map, value) in [
-                &mut self.stiffnesses.assignments,
-                &mut self.stiffnesses.contour_materials,
-                &mut self.stiffnesses.contour_designs,
-            ]
-            .into_iter()
-            .zip(values)
-            {
-                if let Some(value) = value {
-                    map.insert(id, value);
-                }
-            }
+            self.stiffnesses.set_properties(id, values);
         }
         self.building_sync.floor_instances.clear();
         self.sync_building_objects();

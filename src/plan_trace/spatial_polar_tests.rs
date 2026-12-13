@@ -40,14 +40,15 @@ fn setup(z: f64) -> App {
     app
 }
 fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
-    ctx.run(
+    crate::plan_trace::headless::ui(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
             events,
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
                 app.spatial_source_interaction(ui, &response, rect, &project, 0., &[], None);
@@ -197,15 +198,16 @@ fn saved_view_dwell_picks_transformed_cad_vertex_for_secondary_star() {
             (0.7, vec![]),
             (1.3, vec![]),
         ] {
-            let out = ctx.run(
+            let out = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
                     time: Some(time),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) = ui.allocate_exact_size(
                             ui.available_size(),
                             egui::Sense::click_and_drag(),

@@ -149,7 +149,7 @@ impl App {
         let mut accept = false;
         let mut cancel = false;
         egui::Window::new("Значение нагрузки")
-            .id(egui::Id::new("load_value_editor"))
+            .id(egui::Id::unique("load_value_editor"))
             .default_pos(edit.at)
             .collapsible(false)
             .resizable(false)

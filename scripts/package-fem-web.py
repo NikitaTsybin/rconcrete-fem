@@ -8,6 +8,7 @@ parallel='--no-parallel' not in sys.argv and (root/'fem_web/pkg_parallel/slab_co
 manifest=root/'fem_web/solver_build.json'
 manifest.write_text(json.dumps({'parallel':parallel}),encoding='utf-8')
 files=[root/'fem_web/index.html',root/'fem_web/icon.png',root/'fem_web/reinforcement_worker.js',root/'fem_web/solver_worker.js',root/'fem_web/pdf_worker.js',root/'fem_web/lir_worker.js',manifest]+list((root/'fem_web/pkg').rglob('*'))
+files.append(root/'fem_web/graphics_diagnostics.js')
 if parallel: files+=list((root/'fem_web/pkg_parallel').rglob('*'))
 files=[p for p in files if p.is_file() and p.suffix in ('.html','.png','.js','.wasm','.json')]
 assert any(p.suffix=='.wasm' for p in files)

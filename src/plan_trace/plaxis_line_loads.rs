@@ -77,7 +77,7 @@ fn norm(v: Xyz) -> f64 {
 
 struct LinearLoad {
     segment: Segment,
-    intensity: f64,
+    intensity: Xyz,
     beam_spans: Vec<[f64; 2]>,
 }
 
@@ -87,27 +87,27 @@ pub(super) struct LineLoads {
 }
 
 #[derive(Default)]
-struct Intervals(Vec<(f64, f64, i32)>);
+struct Intervals(Vec<(f64, Xyz, i32)>);
 
 impl Intervals {
-    fn add(&mut self, [start, end]: [f64; 2], intensity: f64, covered: bool) {
+    fn add(&mut self, [start, end]: [f64; 2], intensity: Xyz, covered: bool) {
         let covered = i32::from(covered);
         self.0.push((start, intensity, covered));
-        self.0.push((end, -intensity, -covered));
+        self.0.push((end, intensity.map(|v| -v), -covered));
     }
 
-    fn split(mut self, length: f64, mut intensity: f64) -> Vec<([f64; 2], f64)> {
-        self.0.push((length, 0., 0));
+    fn split(mut self, length: f64, mut intensity: Xyz) -> Vec<([f64; 2], Xyz)> {
+        self.0.push((length, [0.; 3], 0));
         self.0.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut pieces = Vec::<([f64; 2], f64)>::new();
+        let mut pieces = Vec::<([f64; 2], Xyz)>::new();
         let mut start = 0.;
         let mut covered = 0;
         for (at, change, coverage) in self.0 {
             if at - start > POSITION_EPS_MM || (at == length && at > start) {
-                let q = if covered != 0 || intensity.abs() < 0.5e-9 {
-                    0.
+                let q = if covered != 0 {
+                    [0.; 3]
                 } else {
-                    intensity
+                    intensity.map(|v| if v.abs() < 0.5e-9 { 0. } else { v })
                 };
                 if let Some((range, _)) = pieces.last_mut().filter(|(_, last)| *last == q) {
                     range[1] = at;
@@ -116,7 +116,9 @@ impl Intervals {
                 }
                 start = at;
             }
-            intensity += change;
+            for i in 0..3 {
+                intensity[i] += change[i];
+            }
             covered += coverage;
         }
         pieces
@@ -153,7 +155,11 @@ impl LineLoads {
                     if let Some(start) = previous.filter(|&p| p != next) {
                         loads.push(LinearLoad {
                             segment: Segment::new([start, next])?,
-                            intensity,
+                            intensity: l.direction.line_force(
+                                intensity,
+                                [start[0], start[1]],
+                                point,
+                            ),
                             beam_spans: Vec::new(),
                         });
                     }
@@ -190,7 +196,7 @@ impl LineLoads {
             }
         }
         let mut count = (0, 0);
-        for (span, q) in intervals.split(beam.length, 0.) {
+        for (span, q) in intervals.split(beam.length, [0.; 3]) {
             let ends = span.map(|t| beam.at(t));
             command(text, "_line", &ends)?;
             beam_axes(text, ends, roll)?;
@@ -198,13 +204,11 @@ impl LineLoads {
                 assign_latest(text, false, material);
             }
             count.0 += 1;
-            if q != 0. {
+            if q != [0.; 3] {
                 validate_line_intensity(q)?;
-                writeln!(
-                    text,
-                    "_lineload Lines[-1] \"qz_start\" {q:.9} \"qz_end\" {q:.9}"
-                )
-                .unwrap();
+                text.push_str("_lineload Lines[-1]");
+                line_properties(text, q);
+                text.push('\n');
                 count.1 += 1;
             }
         }
@@ -217,7 +221,7 @@ impl LineLoads {
             let segment = &load.segment;
             let mut intervals = Intervals::default();
             for &range in &load.beam_spans {
-                intervals.add(range, 0., true);
+                intervals.add(range, [0.; 3], true);
             }
             // The first source line covering a free interval writes its resultant.
             for item in self
@@ -230,16 +234,16 @@ impl LineLoads {
                 }
                 if let Some((range, _)) = segment.shared_span(&self.loads[other].segment) {
                     if other < id {
-                        intervals.add(range, 0., true);
+                        intervals.add(range, [0.; 3], true);
                     } else {
                         intervals.add(range, self.loads[other].intensity, false);
                     }
                 }
             }
             for (range, q) in intervals.split(segment.length, load.intensity) {
-                if q != 0. {
+                if q != [0.; 3] {
                     validate_line_intensity(q)?;
-                    load_command(text, "_line", &range.map(|t| segment.at(t)), q)?;
+                    load_command(text, "_line", &range.map(|t| segment.at(t)), q, [0.; 3])?;
                     count += 1;
                 }
             }
@@ -248,8 +252,8 @@ impl LineLoads {
     }
 }
 
-fn validate_line_intensity(q: f64) -> Result<(), String> {
-    if q.is_finite() {
+fn validate_line_intensity(q: Xyz) -> Result<(), String> {
+    if q.iter().all(|v| v.is_finite()) {
         Ok(())
     } else {
         Err("Некорректная суммарная интенсивность линейных нагрузок PLAXIS".into())

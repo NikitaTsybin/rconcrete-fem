@@ -43,10 +43,10 @@ mod tests {
             .unwrap()
             .id;
         app.sync_stiffness_sources();
-        let section = app.stiffnesses.assignments[&wall];
+
         let material = app.stiffnesses.material_id(wall).unwrap();
         app.stiffnesses.elastic.get_mut(&material).unwrap().concrete = Some(Default::default());
-        let design = app.stiffnesses.design_assignments[&section];
+        let design = app.stiffnesses.design_id(wall).unwrap();
         let settings = &mut app.stiffnesses.designs.get_mut(&design).unwrap().settings;
         settings.wall_height = true;
         settings.wall_length_factor = 0.9;
@@ -187,6 +187,12 @@ mod tests {
     #[test]
     fn changing_rc_properties_invalidates_design_without_clearing_fem_results() {
         let mut app = App::default();
+        app.begin(Kind::Slab);
+        app.choose_tool(Tool::Rectangle);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 4000.], false);
+        app.sync_stiffness_sources();
+        let design = app.stiffnesses.design_id(app.contours[0].id).unwrap();
         app.analysis = Some(crate::plan_trace::fem::Results {
             nonlinear: None,
             lengths: None,
@@ -212,10 +218,15 @@ mod tests {
         app.poll_reinforcement(&ctx);
         assert!(app.reinforcement.result.is_some());
         app.stiffnesses
-            .entries
-            .get_mut(&1)
+            .thickness_colors
+            .insert("200".into(), [10, 20, 30]);
+        app.poll_reinforcement(&ctx);
+        assert!(app.reinforcement.result.is_some());
+        app.stiffnesses
+            .designs
+            .get_mut(&design)
             .unwrap()
-            .reinforcement
+            .settings
             .asbx += 1.;
         app.poll_reinforcement(&ctx);
         assert!(app.analysis.is_some());
@@ -223,7 +234,8 @@ mod tests {
     }
     #[test]
     fn rc_settings_survive_property_roundtrip_and_old_projects_get_defaults() {
-        let mut property = crate::plan_trace::stiffness::Library::default().entries[&1].clone();
+        let mut property =
+            crate::plan_trace::stiffness::Library::legacy_fixture().entries[&1].clone();
         property.reinforcement.asby = 42.;
         property.reinforcement.concrete = 3;
         let mut json = serde_json::to_value(&property).unwrap();
@@ -561,6 +573,7 @@ impl App {
         let analysis = self.analysis.as_ref()?;
         let mut library = self.stiffnesses.snapshot(&self.contours);
         library.material_colors.clear();
+        library.thickness_colors.clear();
         serde_json::to_vec(&(
             self.mesh_generation,
             self.reinforcement_method,

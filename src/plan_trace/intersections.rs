@@ -15,10 +15,34 @@ pub struct Graph {
     pub lines: Vec<Segment>,
     pub points: Vec<([f64; 3], Vec<u64>)>,
 }
+impl Graph {
+    pub(super) fn mesh_segments(&self) -> Vec<[[f64; 3]; 2]> {
+        self.lines
+            .iter()
+            .map(|segment| segment.ends)
+            .chain(self.points.iter().map(|(point, _)| [*point; 2]))
+            .collect()
+    }
+}
 #[derive(Clone)]
 pub struct Segment {
     pub ends: [[f64; 3]; 2],
     pub owners: Vec<u64>,
+}
+pub(super) type PreviewLine = (Option<u64>, Segment);
+
+pub(super) fn preview_with_rigid(
+    graph: &Graph,
+    rigid: Vec<(u64, Segment)>,
+) -> Result<Vec<PreviewLine>, String> {
+    let lines = graph
+        .lines
+        .iter()
+        .cloned()
+        .map(|line| (None, line))
+        .chain(rigid.into_iter().map(|(floor, line)| (Some(floor), line)))
+        .collect();
+    noded_lines(lines, &graph.points)
 }
 #[derive(Clone)]
 struct Face {
@@ -111,9 +135,9 @@ pub fn height(c: &Contour, layout: Option<&Layout>, legacy: [f64; 2]) -> [f64; 2
 // Node the finite 3D contact arrangement before any FE spacing. Exact whole
 // segment deduplication misses partial overlaps, reversed chains and T joints.
 fn noded_lines(
-    lines: Vec<Segment>,
+    lines: Vec<PreviewLine>,
     anchors: &[([f64; 3], Vec<u64>)],
-) -> Result<Vec<Segment>, String> {
+) -> Result<Vec<PreviewLine>, String> {
     use rstar::{RTree, RTreeObject, AABB};
     const TOL: f64 = 1e-5;
     struct Indexed {
@@ -138,13 +162,16 @@ fn noded_lines(
         lines
             .iter()
             .enumerate()
-            .map(|(index, e)| Indexed {
+            .map(|(index, (_, e))| Indexed {
                 index,
                 bounds: bounds(e.ends),
             })
             .collect(),
     );
-    let mut cuts = lines.iter().map(|e| e.ends.to_vec()).collect::<Vec<_>>();
+    let mut cuts = lines
+        .iter()
+        .map(|(_, e)| e.ends.to_vec())
+        .collect::<Vec<_>>();
     let on = |p: [f64; 3], e: [[f64; 3]; 2]| {
         let d = sub(e[1], e[0]);
         let l2 = dot(d, d);
@@ -155,13 +182,13 @@ fn noded_lines(
         let delta = std::array::from_fn(|i| p[i] - e[0][i] - t * d[i]);
         t >= -TOL / l2.sqrt() && t <= 1. + TOL / l2.sqrt() && dot(delta, delta) <= TOL * TOL
     };
-    for (i, e) in lines.iter().enumerate() {
+    for (i, (_, e)) in lines.iter().enumerate() {
         for other in tree
             .locate_in_envelope_intersecting(&bounds(e.ends))
             .filter(|x| x.index > i)
         {
             let j = other.index;
-            let f = &lines[j];
+            let f = &lines[j].1;
             let mut common = Vec::new();
             for p in e.ends.into_iter().chain(f.ends) {
                 if on(p, e.ends) && on(p, f.ends) {
@@ -194,29 +221,52 @@ fn noded_lines(
     }
     for (p, _) in anchors {
         for e in tree.locate_in_envelope_intersecting(&AABB::from_point(*p)) {
-            if on(*p, lines[e.index].ends) {
+            if on(*p, lines[e.index].1.ends) {
                 cuts[e.index].push(*p);
             }
         }
     }
-    let mut out = Vec::new();
-    for (line, mut points) in lines.into_iter().zip(cuts) {
+    let mut unique = BTreeMap::<_, PreviewLine>::new();
+    for ((floor, line), mut points) in lines.into_iter().zip(cuts) {
         let d = sub(line.ends[1], line.ends[0]);
         points.sort_by(|a, b| {
             dot(sub(*a, line.ends[0]), d).total_cmp(&dot(sub(*b, line.ends[0]), d))
         });
         points.dedup_by(|a, b| dot(sub(*a, *b), sub(*a, *b)) <= TOL * TOL);
         for w in points.windows(2) {
-            out.push(Segment {
-                ends: [w[0], w[1]],
-                owners: line.owners.clone(),
-            });
+            let mut ends = [w[0], w[1]];
+            let mut key = ends.map(|p| p.map(|v| (v * 1e5).round() as i64));
+            if key[1] < key[0] {
+                key.swap(0, 1);
+                ends.swap(0, 1);
+            }
+            unique
+                .entry(key)
+                .and_modify(|(old_floor, old)| {
+                    if *old_floor != floor {
+                        *old_floor = None;
+                    }
+                    for &id in &line.owners {
+                        if !old.owners.contains(&id) {
+                            old.owners.push(id);
+                        }
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        floor,
+                        Segment {
+                            ends,
+                            owners: line.owners.clone(),
+                        },
+                    )
+                });
         }
-        if out.len() > super::limits::MAX_NODES {
+        if unique.len() > super::limits::MAX_NODES {
             return Err("Слишком много отрезков пересечений".into());
         }
     }
-    Ok(out)
+    Ok(unique.into_values().collect())
 }
 
 pub fn build(all: &[Contour], layout: Option<&Layout>, legacy: [f64; 2]) -> Result<Graph, String> {
@@ -617,34 +667,11 @@ pub fn build(all: &[Contour], layout: Option<&Layout>, legacy: [f64; 2]) -> Resu
             }
         }
     }
-    let mut unique = std::collections::BTreeMap::new();
-    for mut line in noded_lines(graph.lines, &graph.points)? {
-        if line.ends[0]
-            .iter()
-            .zip(line.ends[1])
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            < 1e-10
-        {
-            continue;
-        }
-        let mut key = line.ends.map(|p| p.map(|v| (v * 1e5).round() as i64));
-        if key[1] < key[0] {
-            key.swap(0, 1);
-            line.ends.swap(0, 1);
-        }
-        unique
-            .entry(key)
-            .and_modify(|old: &mut Segment| {
-                for &id in &line.owners {
-                    if !old.owners.contains(&id) {
-                        old.owners.push(id);
-                    }
-                }
-            })
-            .or_insert(line);
-    }
-    graph.lines = unique.into_values().collect();
+    let lines = graph.lines.into_iter().map(|line| (None, line)).collect();
+    graph.lines = noded_lines(lines, &graph.points)?
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
     let mut points = std::collections::BTreeMap::<[i64; 3], ([f64; 3], Vec<u64>)>::new();
     for (p, ids) in graph.points {
         let e = points
@@ -799,16 +826,15 @@ pub fn build_sampled(
     legacy: [f64; 2],
     size: f64,
 ) -> Result<Graph, String> {
-    Ok(build_for_step(all, layout, legacy, size, false)?.0)
+    Ok(build_for_step(all, layout, legacy, size)?.0)
 }
 
 pub(super) fn build_for_meshing(
     all: &[Contour],
     layout: &Layout,
     size: f64,
-    share_beam_edges: bool,
-) -> Result<(Graph, Option<Graph>), String> {
-    build_for_step(all, Some(layout), [0.; 2], size, share_beam_edges)
+) -> Result<(Graph, Graph), String> {
+    build_for_step(all, Some(layout), [0.; 2], size)
 }
 
 fn build_for_step(
@@ -816,8 +842,7 @@ fn build_for_step(
     layout: Option<&Layout>,
     legacy: [f64; 2],
     size: f64,
-    share_beam_edges: bool,
-) -> Result<(Graph, Option<Graph>), String> {
+) -> Result<(Graph, Graph), String> {
     let mut sampled = all.to_vec();
     for c in &mut sampled {
         if c.is_free_beam() {
@@ -842,13 +867,9 @@ fn build_for_step(
         .filter(|c| c.kind == Kind::Slab)
         .map(|c| (c.id, layout.map_or(0, |l| l.owner(c.id))))
         .collect::<BTreeMap<_, _>>();
-    let kinds = all
-        .iter()
-        .map(|c| (c.id, c.kind))
-        .collect::<BTreeMap<_, _>>();
     let loads = load_boundaries(all, layout, size)?;
     let mut lines = Vec::new();
-    let mut plate_lines = share_beam_edges.then(Vec::new);
+    let mut plate_lines = Vec::new();
     for line in graph.lines {
         let step = line
             .owners
@@ -865,16 +886,7 @@ fn build_for_step(
             .map(|(a, b)| (a - b).powi(2))
             .sum::<f64>()
             .sqrt();
-        let shared_beam = share_beam_edges
-            && (line.ends[0][2] - line.ends[1][2]).abs() < CONTACT_TOL
-            && line
-                .owners
-                .iter()
-                .any(|id| kinds.get(id) == Some(&Kind::Beam))
-            && !line
-                .owners
-                .iter()
-                .any(|id| kinds.get(id) == Some(&Kind::Support));
+        let in_plate_plane = (line.ends[0][2] - line.ends[1][2]).abs() < CONTACT_TOL;
         let at = |t: f64| {
             if t == 0. {
                 line.ends[0]
@@ -896,8 +908,10 @@ fn build_for_step(
                 return Err("Превышен лимит узлов пересечений".into());
             }
             let mut from = at(lo);
-            if let Some(plate) = plate_lines.as_mut().filter(|_| shared_beam) {
-                plate.push(Segment {
+            if in_plate_plane {
+                // The plate triangulator spaces the contact after intersecting it
+                // with its other constraints, including the generated rigid footprints.
+                plate_lines.push(Segment {
                     ends: [from, at(hi)],
                     owners: line.owners.clone(),
                 });
@@ -908,24 +922,20 @@ fn build_for_step(
                 } else {
                     at(lo + (hi - lo) * i as f64 / count as f64)
                 };
-                let segment = Segment {
+                lines.push(Segment {
                     ends: [from, to],
                     owners: line.owners.clone(),
-                };
-                if let Some(plate) = plate_lines.as_mut().filter(|_| !shared_beam) {
-                    plate.push(segment.clone());
-                }
-                lines.push(segment);
+                });
                 from = to;
             }
             lo = hi;
         }
     }
     graph.lines = lines;
-    let plate_graph = plate_lines.map(|lines| Graph {
-        lines,
+    let plate_graph = Graph {
+        lines: plate_lines,
         points: graph.points.clone(),
-    });
+    };
     Ok((graph, plate_graph))
 }
 
@@ -1060,9 +1070,13 @@ mod contact_arrangement_regression {
         contours[2].placement.slab.offset_mm = -3000.;
         let shared = build_sampled(&contours, Some(&layout), [0.; 2], 500.).unwrap();
         let xs = station_x(&shared);
-        let (physical, plate) = build_for_meshing(&contours, &layout, 500., true).unwrap();
+        let (physical, plate) = build_for_meshing(&contours, &layout, 500.).unwrap();
         assert_eq!(station_x(&physical), xs);
-        assert_eq!(station_x(&plate.unwrap()), xs);
+        let cuts = station_x(&plate);
+        assert!([0., 500.05, 700., 800., 1000.]
+            .iter()
+            .all(|x| cuts.iter().any(|p| (p - x).abs() < 1e-8)));
+        assert!(cuts.len() < xs.len());
         for x in [500.05, 700., 800.] {
             assert!(
                 xs.iter().any(|p| (*p - x).abs() < 1e-8),
@@ -1072,6 +1086,37 @@ mod contact_arrangement_regression {
         assert!(xs.windows(2).all(|w| w[1] - w[0] > 1.));
         assert!(!xs.contains(&500.));
         assert_eq!(shared.points, unmarked.points);
+    }
+
+    #[test]
+    fn rigid_boundary_and_physical_contact_share_endpoints_at_t_junction() {
+        let junction = [600., 0., 0.];
+        let graph = Graph {
+            lines: vec![Segment {
+                ends: [[0., 0., 0.], [1600., 0., 0.]],
+                owners: vec![1, 2],
+            }],
+            points: vec![],
+        };
+        let rigid = vec![(
+            1,
+            Segment {
+                ends: [junction, [600., 800., 0.]],
+                owners: vec![3],
+            },
+        )];
+        let preview = preview_with_rigid(&graph, rigid).unwrap();
+        assert_eq!(preview.len(), 3);
+        assert!(preview
+            .iter()
+            .all(|(_, line)| line.ends.contains(&junction)));
+        assert_eq!(
+            preview
+                .iter()
+                .filter(|(floor, _)| *floor == Some(1))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1090,9 +1135,9 @@ mod contact_arrangement_regression {
                 owners: vec![3],
             },
         ];
-        let lines = noded_lines(input, &[]).unwrap();
+        let lines = noded_lines(input.into_iter().map(|line| (None, line)).collect(), &[]).unwrap();
         let mut edges = std::collections::BTreeSet::new();
-        for mut line in lines {
+        for (_, mut line) in lines {
             line.ends.sort_by(|a, b| a.partial_cmp(b).unwrap());
             edges.insert(line.ends.map(|p| p.map(|v| v as i64)));
         }
@@ -1112,6 +1157,11 @@ mod contact_arrangement_regression {
                 owners: vec![2],
             },
         ];
-        assert_eq!(noded_lines(input, &[]).unwrap().len(), 2);
+        assert_eq!(
+            noded_lines(input.into_iter().map(|line| (None, line)).collect(), &[])
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

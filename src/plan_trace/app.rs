@@ -506,6 +506,7 @@ struct App {
     reinforcement_directions: bool,
     reinforcement_area_view: super::reinforcement::AreaView,
     analysis: Option<super::fem::Results>,
+    plaxis_cut_floor: Option<u64>,
     stiffness_variant: usize,
     alternative_cache: alternative_stiffness::Cache,
     alternative_job: Option<mpsc::Receiver<Result<super::fem::Results, String>>>,
@@ -725,7 +726,7 @@ struct App {
     frames: usize,
     started: Instant,
     capture_requested: bool,
-    capture_received: bool,
+    capture_received: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Default for App {
     fn default() -> Self {
@@ -783,6 +784,7 @@ impl Default for App {
             reinforcement_directions: false,
             reinforcement_area_view: Default::default(),
             analysis: None,
+            plaxis_cut_floor: None,
             stiffness_variant: 0,
             alternative_cache: Default::default(),
             alternative_job: None,
@@ -1005,7 +1007,7 @@ impl Default for App {
             frames: 0,
             started: Instant::now(),
             capture_requested: false,
-            capture_received: false,
+            capture_received: Default::default(),
         }
     }
 }
@@ -1190,6 +1192,15 @@ impl App {
         });
     }
     fn load_caption(&self, painter: &egui::Painter, center: Pos2, text: String) -> Rect {
+        self.draw_caption_if(painter, center, text, |_| true)
+    }
+    fn draw_caption_if(
+        &self,
+        painter: &egui::Painter,
+        center: Pos2,
+        text: String,
+        accept: impl FnOnce(Rect) -> bool,
+    ) -> Rect {
         let color = self.display_text.ink();
         let galley = painter.layout_no_wrap(
             text,
@@ -1197,6 +1208,9 @@ impl App {
             color,
         );
         let rect = Rect::from_center_size(center, galley.size() + egui::vec2(6., 3.));
+        if !accept(rect) {
+            return rect;
+        }
         painter.rect_filled(rect, 2., Color32::from_rgba_unmultiplied(25, 29, 36, 225));
         painter.galley(rect.min + egui::vec2(3., 1.5), galley, color);
         rect
@@ -2081,12 +2095,13 @@ impl App {
         }
         self.status = "Ребро заменено дугой. Ctrl+Z — отменить.".into();
     }
-    fn bottom_bar(&mut self, ctx: &egui::Context) {
+    fn bottom_bar(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
         let previous = self.active_load;
-        let panel_id = egui::Id::new("construction_grid_bar");
-        let previous_height =
-            egui::panel::PanelState::load(ctx, panel_id).map_or(0., |state| state.rect.height());
-        let panel = egui::TopBottomPanel::bottom(panel_id).show(ctx, |ui| {
+        let panel_id = egui::Id::unique("construction_grid_bar");
+        let previous_height = egui::panel::PanelState::load(ctx, root.make_persistent_id(panel_id))
+            .map_or(0., |state| state.size().y);
+        let panel = egui::Panel::bottom(panel_id).show(root, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if drawing_flags::window_button(ui, self.drawing_flags_open).clicked() {
                     self.drawing_flags_open = !self.drawing_flags_open;
@@ -2112,12 +2127,8 @@ impl App {
                 {
                     self.show_load_values = !self.show_load_values;
                 }
-                if ui
-                    .add_enabled_ui(self.analysis.is_some() || self.fe_mesh.is_some(), |ui| {
-                        result_values_icon(ui, self.show_result_values)
-                    })
-                    .inner
-                    .on_hover_text("Показывать значения результатов")
+                if result_values_icon(ui, self.show_result_values)
+                    .on_hover_text("Показывать значения на мозаиках анализа и результатах расчёта")
                     .clicked()
                 {
                     self.show_result_values = !self.show_result_values;
@@ -2173,7 +2184,7 @@ impl App {
                         if egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque) { self.construction_grid.color = [color.r(),color.g(),color.b()]; }
                         ui.label("Цвет RGB");
                         ui.horizontal(|ui| { for c in &mut self.construction_grid.color { ui.add(egui::DragValue::new(c).range(0..=255)); } });
-                        if ui.button("Указать базовую точку").clicked() { self.grid_pick_origin = true; ui.close_menu(); }
+                        if ui.button("Указать базовую точку").clicked() { self.grid_pick_origin = true; ui.close(); }
                     });
                 ui.separator();
                 self.floor_selector(ui);
@@ -2355,25 +2366,28 @@ impl App {
         }
         locked
     }
-    fn right_sidebar(&mut self, ctx: &egui::Context) {
+    fn right_sidebar(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
         let compact = compact_sidebars(ctx);
-        let panel = egui::SidePanel::right(if compact {
+        let panel = egui::Panel::right(if !self.right_open {
+            "contour_lock_panel_collapsed"
+        } else if compact {
             "contour_lock_panel_compact"
         } else {
             "contour_lock_panel"
         });
         let panel = if self.right_open {
-            panel.default_width(390.).min_width(340.).max_width(
-                (ctx.available_rect().width()
+            panel.default_size(390.).min_size(340.).max_size(
+                (root.available_rect_before_wrap().width()
                     - reserved_canvas_width(ctx)
-                    - self.inspector_dock.column_reserve)
-                    .max(0.),
+                    - self.inspector_dock.column_reserve())
+                .max(0.),
             )
         } else {
-            panel.exact_width(36.).resizable(false)
+            panel.exact_size(36.).resizable(false)
         };
         let rect = panel
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 if ui
                     .button(if self.right_open { ">" } else { "<" })
                     .on_hover_text(if self.right_open {
@@ -2384,6 +2398,7 @@ impl App {
                     .clicked()
                 {
                     self.right_open = !self.right_open;
+                    ctx.request_repaint();
                 }
                 if !self.right_open {
                     return;
@@ -2470,7 +2485,7 @@ impl App {
                         self.selection_controls(ui);
                         egui::CollapsingHeader::new("Загружения")
                             .default_open(false)
-                            .show(ui, |ui| self.load_case_table(ui, 110., 100., false));
+                            .show(ui, |ui| self.load_case_table(ui, true));
                         self.sync_result_units();
                         self.combination_controls(ui);
                         self.draw_order_controls(ui);
@@ -2563,7 +2578,7 @@ impl App {
         {
             return;
         }
-        let area = egui::Area::new(egui::Id::new("contour_tools"))
+        let area = egui::Area::new(egui::Id::unique("contour_tools"))
             .order(egui::Order::Foreground)
             .default_pos(ui.available_rect_before_wrap().left_top() + egui::vec2(10., 10.))
             .movable(true)
@@ -3117,23 +3132,7 @@ impl App {
             .then(|| scoped.iter().map(|c| c.id).collect());
         let mut layout = self.building_layout();
         self.sync_stiffness_sources();
-        let physical_contacts = if self.intersections.current {
-            self.intersections
-                .graph
-                .lines
-                .iter()
-                .map(|l| l.ends)
-                .chain(
-                    self.intersections
-                        .graph
-                        .points
-                        .iter()
-                        .map(|(p, _)| [*p, *p]),
-                )
-                .collect::<Vec<_>>()
-        } else {
-            vec![]
-        };
+        let use_source_contacts = self.intersections.current && !self.mesh_options.align_joints;
         let column_settings = self.support_height.clone();
         self.mesh_column_signature = self.column_signature();
         let size = self.mesh_size;
@@ -3175,6 +3174,16 @@ impl App {
             }
             let result = std::panic::catch_unwind(|| {
                 super::mesh_backend::configured(gmsh_exe, options.merge, options.optimise, || {
+                    let physical_contacts = match &layout {
+                        Some(layout) if use_source_contacts => super::intersections::build_sampled(
+                            &scoped,
+                            Some(layout),
+                            column_settings.extent(),
+                            size,
+                        )?
+                        .mesh_segments(),
+                        _ => vec![],
+                    };
                     let alignment = match &layout {
                         Some(layout) if options.align_joints => {
                             boundary_alignment::prepare_for_mesh(&scoped, layout, size)?
@@ -3194,8 +3203,8 @@ impl App {
                             front.then_some(&mut front_columns),
                         )?;
                     let mut mesh = if let Some(layout) = layout {
-                        let contacts = (!options.align_joints && !physical_contacts.is_empty())
-                            .then_some(physical_contacts.as_slice());
+                        let contacts =
+                            (!physical_contacts.is_empty()).then_some(physical_contacts.as_slice());
                         super::building_mesh::generate_with_front_columns(
                             &prepared,
                             size,
@@ -3348,8 +3357,15 @@ impl App {
         egui::CollapsingHeader::new("Экспорт").default_open(self.smoke).show(ui, |ui| {
             self.spf_export_controls(ui);
             ui.add_enabled_ui(self.contours.iter().any(|c|matches!(c.kind,Kind::Slab|Kind::Support|Kind::Beam|Kind::Column)), |ui| {
+                self.plaxis_export_options(ui);
                 if ui.button("Экспорт в PLAXIS 3D · проект").on_hover_text("Записывает P3D и папку P3DAT в ZIP. Выгружает исходную геометрию, материалы и выбранные нагрузки без КЭ-сетки.").clicked() {
-                    self.export_plaxis_project();
+                    self.export_plaxis_project(false);
+                }
+                if ui.add_enabled(
+                    self.has_plaxis_structure_selection(),
+                    egui::Button::new("PLAXIS 3D · экспорт выделенного"),
+                ).on_hover_text("Записывает выделенные конструкции и нагрузки текущего загружения или сочетания в P3D/P3DAT. Учитывает отверстия выбранных плит и площадных нагрузок.").clicked() {
+                    self.export_plaxis_project(true);
                 }
                 if ui.button("Экспорт в Plaxis 3D · Python").on_hover_text("Геометрия, жёсткости и нагрузки выбранного загружения или сочетания через PLAXIS Remote Scripting. Единицы: м, кН. Отверстия проверяются перед удалением внутренних частей. Обновление интерфейса PLAXIS не отключается.").clicked() {
                     self.export_plaxis_python();
@@ -3393,7 +3409,6 @@ impl App {
             });
         ui.horizontal_wrapped(|ui| self.intersection_controls(ui));
         ui.add_enabled_ui(!self.input_locked, |ui| {
-            let intersection_size = self.mesh_size;
             let previous = self.mesh_options;
             ui.horizontal_wrapped(|ui| {
                 ui.label("Размер КЭ, мм");
@@ -3420,7 +3435,7 @@ impl App {
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(enabled && self.intersections.current && intersection_size == self.mesh_size, egui::Button::new("Триангуляция"))
+                    .add_enabled(enabled && self.intersections.current, egui::Button::new("Триангуляция"))
                     .clicked()
                 {
                     self.start_mesh(ui.ctx());
@@ -3500,7 +3515,7 @@ impl App {
         };
         const TILE_BYTES: usize = 64 * 64 * 4;
         const ICONS: &[u8; TILE_BYTES * 10] = include_bytes!("contour_icons.rgba");
-        let id = egui::Id::new(("contour_icon", index));
+        let id = egui::Id::unique(("contour_icon", index));
         let ctx = ui.ctx();
         let texture = ctx
             .data(|data| data.get_temp::<egui::TextureHandle>(id))
@@ -3570,7 +3585,7 @@ impl App {
             let mut open = true;
             let mut parent = None;
             egui::Window::new("Плита для области КЭ")
-                .id(egui::Id::new("mesh_region_parent"))
+                .id(egui::Id::unique("mesh_region_parent"))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
@@ -4428,16 +4443,19 @@ impl App {
     #[cfg(test)]
     fn press_undo_after_control_release(&mut self) {
         let ctx = egui::Context::default();
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
-                modifiers: egui::Modifiers::NONE,
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Z,
-                    physical_key: Some(egui::Key::Z),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::CTRL,
-                }],
+                events: vec![
+                    egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: Some(egui::Key::Z),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL,
+                    },
+                    egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                ],
                 ..Default::default()
             },
             |ctx| {
@@ -4800,8 +4818,8 @@ impl App {
             })
             .or(geometry)
     }
-    fn ribbon(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("fem_ribbon").show(ctx, |ui| {
+    fn ribbon(&mut self, root: &mut egui::Ui) {
+        egui::Panel::top("fem_ribbon").show(root, |ui| {
             ui.horizontal(|ui| {
                 for (tab, label) in [
                     (RibbonTab::Create, "Создание"),
@@ -4986,31 +5004,34 @@ impl App {
         response
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
+    fn sidebar(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
         let compact = compact_sidebars(ctx);
-        let panel = egui::SidePanel::left(if compact {
+        let panel = egui::Panel::left(if !self.left_open {
+            "trace_controls_collapsed"
+        } else if compact {
             "trace_controls_compact"
         } else {
             "trace_controls"
         });
         let panel = if self.left_open {
-            let sidebar_space = ctx.available_rect().width()
+            let sidebar_space = root.available_rect_before_wrap().width()
                 - reserved_canvas_width(ctx)
-                - self.inspector_dock.column_reserve;
+                - self.inspector_dock.column_reserve();
             let max_width = match (compact, self.right_open) {
                 (true, true) => sidebar_space / 2.,
                 (false, true) => sidebar_space - 340.,
                 (_, false) => sidebar_space - 36.,
             };
             panel
-                .default_width(325.)
-                .min_width(280.)
-                .max_width(max_width.max(0.))
+                .default_size(325.)
+                .min_size(280.)
+                .max_size(max_width.max(0.))
         } else {
-            panel.exact_width(36.).resizable(false)
+            panel.exact_size(36.).resizable(false)
         };
-        let rect = panel.show(ctx,|ui|{
-  if ui.button(if self.left_open { "<" } else { ">" }).on_hover_text(if self.left_open { "Свернуть левую панель" } else { "Раскрыть левую панель" }).clicked() { self.left_open = !self.left_open; }
+        let rect = panel.show(root,|ui|{
+  if ui.button(if self.left_open { "<" } else { ">" }).on_hover_text(if self.left_open { "Свернуть левую панель" } else { "Раскрыть левую панель" }).clicked() { self.left_open = !self.left_open; ctx.request_repaint(); }
   if !self.left_open { return; }
   self.below_inspectors(ui, inspector_dock::Side::Left);
   ui.separator();
@@ -5406,7 +5427,7 @@ impl App {
         }
         if !picking_grid_origin && self.drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             ui.ctx().data_mut(|data| {
-                data.remove::<(u64, Point, f64)>(egui::Id::new("locked_vertex_direction"))
+                data.remove::<(u64, Point, f64)>(egui::Id::unique("locked_vertex_direction"))
             });
             let drag = self.drag.take().unwrap();
             if self.contours != drag.before {
@@ -6467,15 +6488,24 @@ fn tool_icon(ui: &mut egui::Ui, tool: Tool, selected: bool) -> bool {
         .on_hover_text(format!("{}\n{}", tool.name(), tool.hint()))
         .clicked()
 }
+fn smoke_ppm(image: &egui::ColorImage) -> Vec<u8> {
+    let mut bytes = format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
+    for pixel in image.pixels() {
+        bytes.extend_from_slice(&pixel.to_array()[..3]);
+    }
+    bytes
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if !self.soil_view.open && !mobile_view::compact(ctx) {
+        if !self.soil_view.open && !mobile_view::compact(ctx) && !self.load_table.grid_keyboard() {
             self.rectangle_raw_input(ctx, input);
             self.contour_hover_raw_input(ctx, input);
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         self.pdf_tiles.borrow_mut().maintenance(ctx, self.show_dxf);
         self.pdf_vectors
             .borrow_mut()
@@ -6546,7 +6576,7 @@ impl eframe::App for App {
             if self.prepare_load_mosaic_smoke(field) {
                 self.smoke_load_view = None;
                 self.capture_requested = false;
-                self.capture_received = false;
+                self.capture_received = Default::default();
                 self.frames = 0;
             }
         }
@@ -6571,7 +6601,9 @@ impl eframe::App for App {
             self.foundation_value_dialog(ctx);
             self.wall_restraint_dialog(ctx);
             self.automatic_restraint_dialog(ctx);
+            let grid_keyboard = self.load_table.grid_keyboard();
             if !mobile_compact
+                && !grid_keyboard
                 && !choosing_pdf
                 && !self.generator.open
                 && self.scaling_op.is_none()
@@ -6586,7 +6618,7 @@ impl eframe::App for App {
             if !mobile_compact
                 && !choosing_pdf
                 && !self.generator.open
-                && !ctx.wants_keyboard_input()
+                && !ctx.egui_wants_keyboard_input()
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.set_schema_analysis_mode(None);
@@ -6594,7 +6626,7 @@ impl eframe::App for App {
                 self.show_results = false;
                 self.punching_view = None;
                 self.length_view = 0;
-                ctx.data_mut(|d| d.remove::<fem_ui::ModalView>(egui::Id::new("modal_view")));
+                ctx.data_mut(|d| d.remove::<fem_ui::ModalView>(egui::Id::unique("modal_view")));
                 if self.spatial.enabled {
                     self.cancel();
                     self.select_only(None);
@@ -6603,9 +6635,10 @@ impl eframe::App for App {
             }
             // A sidebar button keeps keyboard focus after Delete. That must not
             // disable global undo; only an actual text editor owns text undo.
-            let editing_text = ctx
-                .memory(|m| m.focused())
-                .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+            let editing_text = grid_keyboard
+                || ctx
+                    .memory(|m| m.focused())
+                    .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
             if !mobile_compact && !choosing_pdf && !self.generator.open && !editing_text {
                 self.command_keys(ctx);
                 self.handle_undo_shortcut(ctx);
@@ -6626,7 +6659,7 @@ impl eframe::App for App {
             if !mobile_compact
                 && !choosing_pdf
                 && !self.generator.open
-                && !ctx.wants_keyboard_input()
+                && !ctx.egui_wants_keyboard_input()
             {
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.cancel();
@@ -6646,27 +6679,28 @@ impl eframe::App for App {
                     self.sketch_back();
                 }
             }
+            self.load_table.begin_case_views();
             if mobile_compact {
-                self.mobile_view_bar(ctx);
+                self.mobile_view_bar(root);
                 self.sync_source_view();
                 self.drawing_flags_window(ctx);
             } else {
                 if self.show_results {
                     self.set_schema_analysis_mode(None);
                 }
-                self.ribbon(ctx);
-                self.bottom_bar(ctx);
+                self.ribbon(root);
+                self.bottom_bar(root);
                 if self.properties.open && !self.fe_selection.items.is_empty() {
                     self.open_properties_window();
                 }
-                self.prepare_inspector_docks(ctx);
+                self.prepare_inspector_docks(root);
                 self.sync_source_view();
-                self.sidebar(ctx);
+                self.sidebar(root);
                 self.stiffness_table_window(ctx);
                 self.sync_source_view();
                 self.schema_refresh();
-                self.right_sidebar(ctx);
-                self.inspector_columns(ctx);
+                self.right_sidebar(root);
+                self.inspector_columns(root);
                 self.drawing_flags_window(ctx);
                 self.contour_filter_window(ctx);
                 self.object_properties_window(ctx);
@@ -6679,7 +6713,7 @@ impl eframe::App for App {
                 self.soil_pressure_window(ctx);
             }
         } else {
-            self.soil_editor_sidebars(ctx);
+            self.soil_editor_sidebars(root);
         }
         self.saf_export_window(ctx);
         self.spf_export_window(ctx);
@@ -6712,9 +6746,9 @@ impl eframe::App for App {
         self.sync_load_scale();
         self.sync_variant_scale();
         if !mobile_compact && !self.soil_view.open {
-            self.command_line_panel(ctx);
+            self.command_line_panel(root);
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root, |ui| {
             let name = if self.soil_view.open {
                 String::new()
             } else if let Some(view) = self
@@ -6809,32 +6843,30 @@ impl eframe::App for App {
         }
         if self.smoke {
             self.frames += 1;
-            for event in ctx.input(|i| i.events.clone()) {
-                if let egui::Event::Screenshot { image, .. } = event {
-                    let mut bytes =
-                        format!("P6\n{} {}\n255\n", image.size[0], image.size[1]).into_bytes();
-                    for p in &image.pixels {
-                        bytes.extend_from_slice(&p.to_array()[..3]);
-                    }
-                    crate::plan_trace::platform::write("target/slab_contours_smoke.ppm", bytes)
-                        .expect("write smoke screenshot");
-                    self.capture_received = true;
-                }
-            }
             if !self.capture_requested
                 && self.frames >= 20
                 && self.mesh_job.is_none()
                 && !self.pdf_vectors.borrow().busy()
                 && self.started.elapsed() > Duration::from_millis(1200)
             {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                let received = self.capture_received.clone();
+                ctx.request_screenshot(move |image| {
+                    crate::plan_trace::platform::write(
+                        "target/slab_contours_smoke.ppm",
+                        smoke_ppm(&image),
+                    )
+                    .expect("write smoke screenshot");
+                    received.store(true, std::sync::atomic::Ordering::Release);
+                });
                 self.capture_requested = true;
             }
             let smoke_ready = !self.pdf_vectors.borrow().busy()
                 && self.mesh_job.is_none()
                 && (self.smoke_load_view.is_none() || self.fe_mesh.is_none());
             if smoke_ready
-                && self.capture_received
+                && self
+                    .capture_received
+                    .load(std::sync::atomic::Ordering::Acquire)
                 && self.frames >= 60
                 && self.started.elapsed() > Duration::from_secs(3)
             {
@@ -7007,7 +7039,8 @@ pub fn run() -> eframe::Result {
     let smoke_soil_editor = args.iter().any(|v| v == "--smoke-soil-editor");
     let smoke_generator = args.iter().any(|v| v == "--smoke-generator");
     let smoke_editing = args.iter().any(|v| v == "--smoke-editing");
-    let smoke_analysis = args.iter().any(|v| v == "--smoke-analysis");
+    let smoke_thickness = args.iter().any(|v| v == "--smoke-thickness");
+    let smoke_analysis = smoke_thickness || args.iter().any(|v| v == "--smoke-analysis");
     let smoke_wind = args.iter().any(|v| v == "--smoke-wind");
     let smoke_space_types = args.iter().any(|v| v == "--smoke-space-types");
     let smoke_spaces = smoke_space_types || args.iter().any(|v| v == "--smoke-spaces");
@@ -7116,7 +7149,6 @@ pub fn run() -> eframe::Result {
         && project_path.is_none()
         && !smoke_views_empty;
     let options = eframe::NativeOptions {
-        vsync: true,
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: 24,
         viewport: egui::ViewportBuilder::default()
@@ -7165,8 +7197,8 @@ pub fn run() -> eframe::Result {
             if smoke_deformation {
                 app.iso_displacements = smoke_deformation_iso;
                 cc.egui_ctx.data_mut(|d| {
-                    d.insert_temp(egui::Id::new("static_deformation"), (true, 30_f64));
-                    d.insert_temp(egui::Id::new("deformation_only"), true);
+                    d.insert_temp(egui::Id::unique("static_deformation"), (true, 30_f64));
+                    d.insert_temp(egui::Id::unique("deformation_only"), true);
                 });
             }
             if let Some(path) = project_path {
@@ -7568,7 +7600,17 @@ pub fn run() -> eframe::Result {
                 );
                 app.fit = true;
             }
-            if smoke_analysis {
+            if smoke_thickness {
+                app.ribbon_tab = RibbonTab::Analysis;
+                app.drawing_visibility.structure_edges = true;
+                app.drawing_visibility.slab_thickness = true;
+                app.drawing_visibility.support_extents = true;
+                app.drawing_visibility.beam_extents = true;
+                app.drawing_visibility.fill = true;
+                app.drawing_visibility.contours = [true; 3];
+                app.show_result_values = true;
+                app.set_schema_analysis_mode(Some(schema_analysis::Mode::Thickness));
+            } else if smoke_analysis {
                 app.ribbon_tab = RibbonTab::Analysis;
                 app.set_schema_analysis_mode(Some(schema_analysis::Mode::Materials));
             }
@@ -8002,15 +8044,16 @@ mod tests {
         let mut time = 0.;
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
             time += 0.04;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     time: Some(time),
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 700.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         app.sketch_toolbar(ui);
                         app.canvas(ui);
                     });
@@ -8401,14 +8444,15 @@ mod tests {
         app.snap_settings.nearest = false;
         app.snap_settings.grid_nodes = false;
         let frame = |app: &mut App, events| {
-            ctx.run(
+            crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.canvas(ui));
                 },
             )
         };
@@ -8471,15 +8515,16 @@ mod tests {
         let mut viewport = Rect::NOTHING;
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
             time += 0.03;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     time: Some(time),
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         viewport = ui.available_rect_before_wrap();
                         app.canvas(ui);
                     });
@@ -8563,21 +8608,21 @@ mod tests {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "parallel-solver")))]
 thread_local! {
     static WEB_RUNNER: std::cell::RefCell<Option<eframe::WebRunner>> = const {
         std::cell::RefCell::new(None)
     };
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "parallel-solver")))]
 pub fn stop_web() {
     if let Some(runner) = WEB_RUNNER.take() {
         runner.destroy();
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "parallel-solver")))]
 pub async fn start_web(webgl2: bool) -> Result<(), wasm_bindgen::JsValue> {
     use eframe::egui_wgpu::{wgpu, WgpuSetupCreateNew};
     use wasm_bindgen::JsCast;
@@ -8590,7 +8635,7 @@ pub async fn start_web(webgl2: bool) -> Result<(), wasm_bindgen::JsValue> {
         .get_element_by_id("canvas")
         .unwrap()
         .dyn_into::<web_sys::HtmlCanvasElement>()?;
-    let mut setup = WgpuSetupCreateNew::default();
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
     let expected = if webgl2 {
         setup.instance_descriptor.backends = wgpu::Backends::GL;
         setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
@@ -8763,11 +8808,11 @@ mod column_joint_regression {
 
 fn compact_sidebars(ctx: &egui::Context) -> bool {
     // Keep compact panel state separate so a resize does not overwrite desktop widths.
-    ctx.screen_rect().width() < 325. + 390. + reserved_canvas_width(ctx)
+    ctx.content_rect().width() < 325. + 390. + reserved_canvas_width(ctx)
 }
 
 fn reserved_canvas_width(ctx: &egui::Context) -> f32 {
-    (ctx.screen_rect().width() * 0.4).min(240.)
+    (ctx.content_rect().width() * 0.4).min(240.)
 }
 
 // ComboBox begins its own layout before its final size is known to the wrapped row.
@@ -8785,7 +8830,7 @@ mod responsive_layout_tests {
     fn expanded_bar_sections_keep_the_side_panel_width() {
         use crate::plan_trace::stiffness::{beam_material, Family};
         let ctx = egui::Context::default();
-        ctx.style_mut(|style| style.animation_time = 0.);
+        ctx.global_style_mut(|style| style.animation_time = 0.);
         let mut app = App::default();
         app.left_open = true;
         let bar_name = "Сечение балки с длинным импортированным названием ".repeat(6);
@@ -8793,26 +8838,24 @@ mod responsive_layout_tests {
         app.stiffnesses.entries.get_mut(&id).unwrap().name = bar_name.clone();
         let mut frame = |events| {
             let mut width = 0.;
-            let output = ctx.run(
+            let output = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440., 900.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    app.sidebar(ctx);
-                    width = ctx.available_rect().left();
+                |root| {
+                    app.sidebar(root);
+                    width = root.available_rect_before_wrap().left();
                 },
             );
             (width, output)
         };
         let _ = frame(vec![]);
         let (before, _) = frame(vec![]);
-        for label in [
-            "Материалы и жёсткости",
-            "Жёсткости стержней",
-            bar_name.as_str(),
-        ] {
+        for label in ["Материалы и сечения", "Сечения стержней", bar_name.as_str()]
+        {
             let (_, output) = frame(vec![]);
             let pos = output
                 .shapes
@@ -8858,23 +8901,29 @@ mod responsive_layout_tests {
         app.left_open = true;
         app.right_open = true;
         let desktop_widths = [("trace_controls", 475.), ("contour_lock_panel", 460.)];
-        ctx.data_mut(|data| {
-            for (id, width) in desktop_widths {
-                let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 720.));
-                data.insert_persisted(egui::Id::new(id), egui::panel::PanelState { rect });
-            }
+        let _ = crate::plan_trace::headless::ui(&ctx, Default::default(), |root| {
+            ctx.data_mut(|data| {
+                for (id, width) in desktop_widths {
+                    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 720.));
+                    data.insert_persisted(
+                        root.make_persistent_id(id),
+                        egui::panel::PanelState { outer_rect: rect },
+                    );
+                }
+            });
         });
         for (width, canvas_width) in [(1440., 505.), (700., 240.), (1440., 505.)] {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 720.))),
                     ..Default::default()
                 },
-                |ctx| {
-                    app.bottom_bar(ctx);
-                    app.sidebar(ctx);
-                    app.right_sidebar(ctx);
-                    assert!((ctx.available_rect().width() - canvas_width).abs() <= 1.);
+                |root| {
+                    app.bottom_bar(root);
+                    app.sidebar(root);
+                    app.right_sidebar(root);
+                    assert!((root.available_rect_before_wrap().width() - canvas_width).abs() <= 1.);
                 },
             );
         }
@@ -8891,12 +8940,13 @@ mod responsive_layout_tests {
         app.input_locked = true;
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(700., 720.));
         let mut frame = || {
-            ctx.run(
+            crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
-                |ctx| app.bottom_bar(ctx),
+                |root| app.bottom_bar(root),
             )
         };
         let _ = frame();
@@ -9068,7 +9118,7 @@ impl App {
             (anchor.x + 10.).min((rect.right() - 120.).max(rect.left())),
             (anchor.y + 8.).min((rect.bottom() - 66.).max(rect.top())),
         );
-        egui::Area::new(egui::Id::new(("restraint_dofs", id)))
+        egui::Area::new(egui::Id::unique(("restraint_dofs", id)))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -9166,7 +9216,7 @@ mod explicit_restraint_regression {
         app.property_apply(
             &[Item::Contour(id)],
             Change::RestraintDof(1, true),
-            egui::Id::new("x"),
+            egui::Id::unique("x"),
         );
         app.sync_building_objects();
         app.sync_stiffness_sources();

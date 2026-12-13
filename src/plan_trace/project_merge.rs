@@ -68,7 +68,7 @@ const TABS: [(&str, &[(Category, &str)]); 5] = [
         "Свойства",
         &[
             (Materials, "Материалы"),
-            (Sections, "Сечения пластин и стержней"),
+            (Sections, "Сечения стержней"),
             (Designs, "Параметры конструирования"),
         ],
     ),
@@ -320,7 +320,7 @@ impl App {
         let mut open = true;
         let mut import = false;
         let ready = self.project_merge_ready();
-        egui::Window::new("Импорт FEM").id(egui::Id::new("merge_fem_project")).open(&mut open)
+        egui::Window::new("Импорт FEM").id(egui::Id::unique("merge_fem_project")).open(&mut open)
             .default_width(620.).resizable(true).show(ctx, |ui| {
                 ui.label(&dialog.name);
                 ui.horizontal_wrapped(|ui| {

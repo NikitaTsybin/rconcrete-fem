@@ -47,13 +47,14 @@ pub(super) enum Layer {
     Ground,
     GroundOpaque,
     StructureEdges,
+    SlabCuts,
     SelectedElements,
     Measurements,
     Auxiliary,
     Hinges,
 }
 impl Layer {
-    const OVERLAYS: [Self; 18] = [
+    const OVERLAYS: [Self; 19] = [
         Self::Underlay,
         Self::Construction,
         Self::Editing,
@@ -68,6 +69,7 @@ impl Layer {
         Self::Ground,
         Self::GroundOpaque,
         Self::StructureEdges,
+        Self::SlabCuts,
         Self::SelectedElements,
         Self::Measurements,
         Self::Auxiliary,
@@ -244,6 +246,7 @@ pub(super) fn clip_shape(mut shape: Vec<(Pos2, f64)>) -> Vec<(Pos2, f64)> {
     }
     shape
 }
+#[cfg(not(all(target_arch = "wasm32", feature = "parallel-solver")))]
 pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     spatial_underlays::install(cc);
     spatial_points::install(cc);
@@ -396,11 +399,11 @@ fn make_gpu(
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 40,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4,2=>Float32x3],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -426,13 +429,13 @@ fn make_gpu(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth24Plus,
-            depth_write_enabled: !translucent,
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_write_enabled: Some(!translucent),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -490,13 +493,17 @@ impl egui_wgpu::CallbackTrait for Draw {
             .as_ref()
             .is_none_or(|owner| !Arc::ptr_eq(owner, &self.vertices))
         {
-            gpu.buffer = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("3D depth vertices"),
-                    contents: bytemuck::cast_slice(self.vertices.as_slice()),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-            );
+            // Screen-space overlays change on every camera move. Keep one
+            // writable buffer per lane instead of allocating one per frame.
+            let bytes = bytemuck::cast_slice(self.vertices.as_slice());
+            let required = bytes.len() as u64;
+            let buffer = gpu
+                .buffer
+                .get_or_insert_with(|| vertex_buffer(device, required));
+            if buffer.size() < required {
+                *buffer = vertex_buffer(device, required);
+            }
+            queue.write_buffer(buffer, 0, bytes);
             gpu.owner = Some(self.vertices.clone());
             #[cfg(test)]
             {
@@ -541,6 +548,17 @@ impl egui_wgpu::CallbackTrait for Draw {
         pass.draw(0..self.vertices.len() as u32, 0..1);
     }
 }
+fn vertex_buffer(device: &wgpu::Device, required: u64) -> wgpu::Buffer {
+    let size = required
+        .next_power_of_two()
+        .min(device.limits().max_buffer_size);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("3D depth vertices"),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 pub(super) fn paint(painter: &egui::Painter, rect: Rect, vertices: Arc<Vec<Vertex>>) {
     paint_transformed(painter, rect, vertices, [1., 1., 0., 0.]);
 }
@@ -576,7 +594,11 @@ pub(super) fn paint_layer(
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             Draw {
-                clips: if matches!(lane, Layer::Underlay | Layer::Measurements) {
+                // The slab cut centerlines are already clipped in world coordinates.
+                // Clipping their expanded strokes again would erase part of the line.
+                clips: if lane == Layer::SlabCuts {
+                    NO_CLIPS
+                } else if matches!(lane, Layer::Underlay | Layer::Measurements) {
                     super::sections::depth_biased_clips(clips(), LINE_DEPTH_BIAS)
                 } else {
                     clips()
@@ -1184,12 +1206,13 @@ mod gpu_tests {
                 }
             }
         }
-        let instance = wgpu::Instance::default();
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .expect("No headless wgpu adapter");
         println!("adapter: {:?}", adapter.get_info());
         let (device, queue) =
-            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("cache render test"),
@@ -1356,6 +1379,26 @@ mod gpu_tests {
             moved.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             assert_eq!(resources.get::<Gpu>().unwrap().uploads, 1);
 
+            let buffer = || resources.get::<Gpu>().unwrap().buffer.clone().unwrap();
+            let before = buffer();
+            let smaller = Draw {
+                vertices: Arc::new(draw.vertices[..3].to_vec()),
+                ..moved
+            };
+            smaller.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            assert_eq!(
+                resources.get::<Gpu>().unwrap().buffer.as_ref(),
+                Some(&before)
+            );
+            let larger = Draw {
+                vertices: Arc::new(draw.vertices.repeat(4)),
+                ..smaller
+            };
+            larger.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            assert_ne!(
+                resources.get::<Gpu>().unwrap().buffer.as_ref(),
+                Some(&before)
+            );
             draw.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             assert!(Arc::ptr_eq(
                 resources.get::<Gpu>().unwrap().owner.as_ref().unwrap(),
@@ -1364,8 +1407,10 @@ mod gpu_tests {
             {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        multiview_mask: None,
                         label: Some("cache test"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            depth_slice: None,
                             view: &view,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -1441,9 +1486,9 @@ mod gpu_tests {
             readback
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
-            let data = readback.slice(..).get_mapped_range();
+            let data = readback.slice(..).get_mapped_range().unwrap();
             assert_eq!(
                 &data[16 * 256 + 48 * 4..16 * 256 + 48 * 4 + 4],
                 &[0, 255, 0, 255],

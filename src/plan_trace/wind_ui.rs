@@ -9,7 +9,7 @@ impl App {
         let (mut calculate, mut apply, mut remove) = (false, false, false);
         let mut show_case = None;
         egui::Window::new("Ветровая нагрузка · средняя составляющая")
-            .id(egui::Id::new("wind_window")).order(egui::Order::Foreground).open(&mut open).default_width(850.).resizable(true).vscroll(true)
+            .id(egui::Id::unique("wind_window")).order(egui::Order::Foreground).open(&mut open).default_width(850.).resizable(true).vscroll(true)
             .show(ctx,|ui| {
                 ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);
                 ui.strong("СП 20.13330.2016, пп. 11.1.3–11.1.6 · изменения 1–6");

@@ -1421,6 +1421,14 @@ impl App {
                     record
                 };
                 section_for.push(record);
+            } else if matches!(s.kind, Kind::Slab | Kind::Support) {
+                let mat = library.plate_material(Material {
+                    e_mpa: s.e,
+                    nu: s.nu,
+                    thickness_mm: s.depth,
+                    ..Default::default()
+                });
+                section_for.push((0, 0., Some(mat)));
             } else {
                 let section = if let Some(&id) = plain_sections.get(&(s.node, s.depth.to_bits())) {
                     id
@@ -1466,6 +1474,9 @@ impl App {
             .collect::<BTreeSet<_>>();
         let mut owned = BTreeMap::new();
         library.assignments.retain(|id, _| !old_ids.contains(id));
+        library
+            .plate_thickness_mm
+            .retain(|id, _| !old_ids.contains(id));
         library
             .contour_materials
             .retain(|id, _| !old_ids.contains(id));
@@ -1528,7 +1539,11 @@ impl App {
             owned.insert(s.key.clone(), id);
             building.contour_floors.insert(id, floor);
             if s.kind != Kind::Hole {
-                library.assignments.insert(id, section_for[spec_index].0);
+                if matches!(s.kind, Kind::Slab | Kind::Support) {
+                    library.plate_thickness_mm.insert(id, s.depth);
+                } else {
+                    library.assignments.insert(id, section_for[spec_index].0);
+                }
                 if let Some(material) = section_for[spec_index].2 {
                     library.contour_materials.insert(id, material);
                 }
@@ -1659,14 +1674,14 @@ impl App {
 
         let mut open = true;
         let mut apply = false;
-        let response=egui::Window::new(format!("Генератор · {}",state.name)).id(egui::Id::new("source_generator")).order(egui::Order::Foreground).open(&mut open).default_size([1120.,730.]).min_size([680.,500.]).resizable(true).show(ctx,|ui|{
+        let response=egui::Window::new(format!("Генератор · {}",state.name)).id(egui::Id::unique("source_generator")).order(egui::Order::Foreground).open(&mut open).default_size([1120.,730.]).min_size([680.,500.]).resizable(true).show(ctx,|ui|{
             ui.set_min_size(ui.available_size());
             values::ribbon(ui,&mut state,&self.underlays,self.building.active);
             ui.horizontal_wrapped(|ui|{
                 ui.menu_button("Шаблоны",|ui|{if ui.button("Стены из DXF/DWG").on_hover_text("Заменить граф цепочкой: импорт DXF/DWG, фильтр слоя, стены, модель FEM. Модель изменится только после применения.").clicked() {
                     state.checkpoint();
                     let source=self.underlays.iter().find(|u|matches!(u.data,underlay::Data::Dxf(_))).map(|u|u.id);
-                    state.data.dxf_template(source,self.building.active);state.select_node(1,egui::Modifiers::NONE);state.editor.cancel_link();state.editor.placement=None;state.editor.reset_view();state.changed();ui.close_menu();
+                    state.data.dxf_template(source,self.building.active);state.select_node(1,egui::Modifiers::NONE);state.editor.cancel_link();state.editor.placement=None;state.editor.reset_view();state.changed();ui.close();
                 }});
                 if ui.button("Предпросмотр").clicked() {state.source_preview=None;state.preview=Some(state.data.evaluate_with(&self.underlays,&self.building));state.message.clear();}
                 let selected_source=state.selected.and_then(|id| {
@@ -1748,7 +1763,7 @@ fn generator_properties(
     floors: &[building::Floor],
 ) {
     let interacting = ui.input(|i| i.pointer.primary_down() || i.pointer.any_pressed())
-        || ui.ctx().wants_keyboard_input();
+        || ui.ctx().egui_wants_keyboard_input();
     if interacting && !state.editor.parameter_editing && state.editor.parameter_before.is_none() {
         state.editor.parameter_before = Some(editor::Snapshot::new(&state.data));
     }
@@ -2006,7 +2021,7 @@ fn layer_selection(ui: &mut egui::Ui, node: &mut Node, available: &BTreeSet<Stri
     };
     egui::ComboBox::from_id_salt(("generator_layers", node.id))
         .width(ui.available_width())
-        .close_behavior(egui::popup::PopupCloseBehavior::CloseOnClickOutside)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text(title)
         .show_ui(ui, |ui| {
             ui.set_min_width(180.);
@@ -2062,7 +2077,7 @@ fn port_color(t: DataType) -> egui::Color32 {
 const INSPECTOR_WIDTH: f32 = 292.;
 
 fn property_width_id() -> egui::Id {
-    egui::Id::new("generator_property_width")
+    egui::Id::unique("generator_property_width")
 }
 
 fn property_width(ui: &egui::Ui) -> f32 {
@@ -2329,12 +2344,7 @@ mod tests {
             assert_eq!(c.kind, Kind::Support);
             let base = app.building.floor(app.building.owner(c.id)).elevation_mm;
             assert_eq!(app.source_heights(c), vec![base - 100., base + 3100.]);
-            assert_eq!(
-                app.stiffnesses.entries[&app.stiffnesses.assignments[&c.id]]
-                    .material
-                    .thickness_mm,
-                250.
-            );
+            assert_eq!(app.stiffnesses.plate_thickness_mm[&c.id], 250.);
         }
         app.apply_generator().unwrap();
         assert_eq!(app.generator.data.owned, owned);
@@ -2374,7 +2384,8 @@ mod tests {
         let ctx = egui::Context::default();
         for id in [1, 2, 3, 4] {
             app.generator.selected = Some(id);
-            let output = ctx.run(
+            let output = crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2388,7 +2399,9 @@ mod tests {
             assert!(app.contours.is_empty());
         }
         app.generator.source_preview = Some(Ok(source_draft(Vec::new())));
-        let _ = ctx.run(Default::default(), |ctx| app.generator_window(ctx));
+        let _ = crate::plan_trace::headless::pass(&ctx, Default::default(), |ctx| {
+            app.generator_window(ctx)
+        });
         assert!(app.contours.is_empty());
     }
     #[test]

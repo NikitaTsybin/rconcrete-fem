@@ -31,8 +31,17 @@ fn straight_span(c: &Contour) -> Option<[Point; 2]> {
     Some(ends)
 }
 
-fn section_for(library: &mut Library, old: u64, family: Family, b: f64, h: f64) -> u64 {
-    let color = library.colors.get(&old).copied();
+fn section_for(
+    library: &mut Library,
+    old: crate::plan_trace::fem::element::Material,
+    family: Family,
+    b: f64,
+    h: f64,
+) -> u64 {
+    let color = library
+        .thickness_colors
+        .get(&old.thickness_mm.to_string())
+        .copied();
     if let Some((&id, _)) = library.entries.iter().find(|(id, e)| {
         e.family == family
             && e.material.thickness_mm == h
@@ -41,7 +50,7 @@ fn section_for(library: &mut Library, old: u64, family: Family, b: f64, h: f64) 
     }) {
         return id;
     }
-    let mut section = library.entries[&old].material;
+    let mut section = old;
     section.thickness_mm = h;
     let id = library.add(family, section);
     library.entries.get_mut(&id).unwrap().width_mm = b;
@@ -109,8 +118,9 @@ impl App {
         for c in contours.iter_mut().filter(|c| {
             c.kind == from && self.operation_target(c.id) && !movement_locked.contains(&c.id)
         }) {
-            let old = stiffness.assignments[&c.id];
-            let section = &stiffness.entries[&old];
+            let section = stiffness
+                .resolved_entry(c.id)
+                .ok_or("Элемент без материала или сечения")?;
             let h = section.material.thickness_mm;
             let (family, b, h) = if from == Kind::Support {
                 let Some([a, b]) = straight_span(c) else {
@@ -150,8 +160,24 @@ impl App {
             c.kind = to;
             c.support_open = true;
             c.curves.clear();
-            let id = section_for(&mut stiffness, old, family, b, h);
-            stiffness.assignments.insert(c.id, id);
+            stiffness.contour_designs.remove(&c.id);
+            if family.is_plate() {
+                if let Some(color) = stiffness
+                    .assignments
+                    .remove(&c.id)
+                    .and_then(|s| stiffness.colors.get(&s).copied())
+                {
+                    stiffness
+                        .thickness_colors
+                        .entry(h.to_string())
+                        .or_insert(color);
+                }
+                stiffness.plate_thickness_mm.insert(c.id, h);
+            } else {
+                stiffness.plate_thickness_mm.remove(&c.id);
+                let id = section_for(&mut stiffness, section.material, family, b, h);
+                stiffness.assignments.insert(c.id, id);
+            }
             converted.push(c.id);
         }
         let converted_ids = converted
@@ -220,9 +246,9 @@ mod tests {
         app.cancel();
         app.sync_stiffness_sources();
         let wall = app.contours[0].clone();
-        let section = app.stiffnesses.assignments[&wall.id];
+
         let material = app.stiffnesses.material_id(wall.id).unwrap();
-        let h = app.stiffnesses.entries[&section].material.thickness_mm;
+        let h = app.stiffnesses.plate_thickness_mm[&wall.id];
         assert_eq!(
             app.convert_vertical(Kind::Support, Kind::Column).unwrap(),
             1
@@ -247,7 +273,7 @@ mod tests {
         assert_eq!(app.stiffnesses.assignments[&wall.id], new);
         app.undo();
         assert_eq!(app.contours[0], wall);
-        assert_eq!(app.stiffnesses.assignments[&wall.id], section);
+        assert_eq!(app.stiffnesses.plate_thickness_mm[&wall.id], h);
         assert_eq!(app.stiffnesses.material_id(wall.id), Some(material));
     }
 }

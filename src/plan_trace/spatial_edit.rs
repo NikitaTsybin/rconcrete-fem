@@ -567,7 +567,7 @@ impl App {
                     .input(|i| i.pointer.press_origin())
                     .map_or(egui::Vec2::ZERO, |press| press - screen);
                 ui.data_mut(|data| {
-                    data.insert_temp(egui::Id::new("free_beam_drag_offset"), offset)
+                    data.insert_temp(egui::Id::unique("free_beam_drag_offset"), offset)
                 });
             }
             self.dwell_polar_anchor = None;
@@ -694,7 +694,9 @@ impl App {
                         let anchor = [drag.anchor[0], drag.anchor[1], self.spatial.edit_plane_z];
                         let offset = ui
                             .data(|data| {
-                                data.get_temp::<egui::Vec2>(egui::Id::new("free_beam_drag_offset"))
+                                data.get_temp::<egui::Vec2>(egui::Id::unique(
+                                    "free_beam_drag_offset",
+                                ))
                             })
                             .unwrap_or_default();
                         let cursor = pointer - offset;
@@ -859,8 +861,8 @@ impl App {
             }
             if self.drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
                 ui.ctx().data_mut(|data| {
-                    data.remove::<(u64, Point, f64)>(egui::Id::new("locked_vertex_direction"));
-                    data.remove::<egui::Vec2>(egui::Id::new("free_beam_drag_offset"));
+                    data.remove::<(u64, Point, f64)>(egui::Id::unique("locked_vertex_direction"));
+                    data.remove::<egui::Vec2>(egui::Id::unique("free_beam_drag_offset"));
                 });
                 let drag = self.drag.take().unwrap();
                 if drag.original.kind == Kind::Column {
@@ -916,14 +918,15 @@ mod tests {
         let at = project([corner[0], corner[1], 0.]).0;
         let ctx = egui::Context::default();
         let frame = |app: &mut App, events| {
-            ctx.run(
+            crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) = ui.allocate_exact_size(
                             ui.available_size(),
                             egui::Sense::click_and_drag(),
@@ -1013,14 +1016,15 @@ mod tests {
             )
         };
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) = ui.allocate_exact_size(
                             ui.available_size(),
                             egui::Sense::click_and_drag(),

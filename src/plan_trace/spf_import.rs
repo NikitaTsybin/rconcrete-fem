@@ -662,6 +662,7 @@ fn recover(raw: &reader::Project, name: &str, options: Options) -> Result<Recove
             id: combinations.len() as u64 + 1,
             name: combination.name.clone(),
             coefficients: factors,
+            fixed_variant: None,
         });
     }
     if combinations.is_empty() {
@@ -809,7 +810,7 @@ impl App {
         }
         let mut open = true;
         let mut apply = false;
-        egui::Window::new("Импорт САПФИР · SPF").id(egui::Id::new("spf_import")).open(&mut open).resizable(true).default_width(650.).default_height(500.).show(ctx,|ui|{
+        egui::Window::new("Импорт САПФИР · SPF").id(egui::Id::unique("spf_import")).open(&mut open).resizable(true).default_width(650.).default_height(500.).show(ctx,|ui|{
             ui.label(&dialog.name);
             if dialog.job.is_some(){ui.horizontal(|ui|{ui.spinner();ui.label("Чтение и подготовка SPF…");});}
             if let Some(raw)=&dialog.raw {
@@ -877,11 +878,21 @@ impl App {
             by_section.entry(r.section).or_default().push(r);
         }
         for c in &self.contours {
-            let Some(&id) = self.stiffnesses.assignments.get(&c.id) else {
-                continue;
-            };
-            let Some(records) = by_section.get(&id) else {
-                continue;
+            let records = if matches!(c.kind, Kind::Slab | Kind::Support) {
+                let Some(record) = source.unresolved.get(&c.id) else {
+                    continue;
+                };
+                vec![record]
+            } else {
+                let Some(records) = self
+                    .stiffnesses
+                    .assignments
+                    .get(&c.id)
+                    .and_then(|s| by_section.get(s))
+                else {
+                    continue;
+                };
+                records.clone()
             };
             let invalid_variant =
                 (0..=usize::from(self.stiffnesses.alternative_enabled)).any(|variant| {
@@ -890,7 +901,7 @@ impl App {
                     };
                     records.iter().any(|r| {
                         (r.dimensions_unknown
-                            && entry.width_mm == r.width_mm
+                            && (entry.family.is_plate() || entry.width_mm == r.width_mm)
                             && entry.material.thickness_mm == r.material.thickness_mm)
                             || (r.material_unknown
                                 && entry.material.e_mpa == r.material.e_mpa
@@ -1482,10 +1493,9 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires MINI_FEM_SPF_FIXTURE"]
     fn opt_in_spf_application_import_uses_no_external_reader() {
-        let Ok(path) = std::env::var("MINI_FEM_SPF_FIXTURE") else {
-            return;
-        };
+        let path = std::env::var("MINI_FEM_SPF_FIXTURE").expect("set MINI_FEM_SPF_FIXTURE");
         let bytes = std::fs::read(path).unwrap();
         let raw = reader::decode(&bytes).unwrap();
         let r = recover(

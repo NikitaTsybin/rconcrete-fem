@@ -32,7 +32,7 @@ fn fixture() -> (
     // Deliberate original offsets: resolved elevations must not apply them twice.
     column.placement.bottom.offset_mm = 123.;
     let all = vec![slab(1), column, slab(3)];
-    let lib = stiffness::Library::default();
+    let lib = stiffness::Library::legacy_fixture();
     let mut bar = lib.entries[&3].clone();
     bar.width_mm = 400.;
     bar.material.thickness_mm = 600.;
@@ -141,7 +141,7 @@ fn plaxis_rigid_common_material_scales_to_largest_physical_section() {
 fn plaxis_wall_rigid_is_opt_in_and_transverse_without_longitudinal_locking() {
     let mut wall = source(2, Kind::Support, vec![[0., 0.], [2000., 0.]]);
     let mut all = vec![slab(1), wall.clone()];
-    let lib = stiffness::Library::default();
+    let lib = stiffness::Library::legacy_fixture();
     let materials = BTreeMap::from([(1, lib.entries[&1].clone()), (2, lib.entries[&2].clone())]);
     let heights = BTreeMap::from([(1, vec![1500.]), (2, vec![0., 3000.])]);
     assert!(RigidExport::build(&all, &heights, &materials, false, 500.)
@@ -169,6 +169,7 @@ fn plaxis_rigid_python_keeps_last_plate_and_all_material_indices_and_weight() {
         gravity: 10.,
         weight_factor: 1.,
         title: "Вес".into(),
+        ..Default::default()
     };
     let txt = encode_with_rigid(&all, &heights, Some(&materials), Some(&loads), &rigid).unwrap();
     let py =

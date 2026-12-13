@@ -136,6 +136,7 @@ pub(super) fn validate_shader(device: &wgpu::Device) {
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
 }
+#[cfg(not(all(target_arch = "wasm32", feature = "parallel-solver")))]
 pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     super::pdf_vector_gpu::install(cc);
     if let Some(s) = &cc.wgpu_render_state {
@@ -206,11 +207,11 @@ impl egui_wgpu::CallbackTrait for Draw {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: 20,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
-                    }],
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -232,13 +233,13 @@ impl egui_wgpu::CallbackTrait for Draw {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth24Plus,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         });

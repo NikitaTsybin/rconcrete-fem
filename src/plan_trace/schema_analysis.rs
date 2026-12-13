@@ -1,12 +1,12 @@
 //! View-only source diagnostics, available before the structural solve.
 use super::*;
 use crate::plan_trace::wall_openings::Patch;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 #[path = "schema_analysis_icons.rs"]
 mod icons;
 
-type ThicknessCenters = BTreeMap<u64, Vec<[f64; 3]>>;
+type SchemaCenters = BTreeMap<u64, Vec<[f64; 3]>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -36,7 +36,7 @@ impl Mode {
             Self::Thickness => "Толщина",
             Self::Modulus => "Модуль E",
             Self::Materials => "Материалы",
-            Self::Stiffness => "Жёсткость",
+            Self::Stiffness => "Сечения",
             Self::Lengths => "Расчёт длин",
             Self::MovementLocks => "Блокировки",
             Self::MeshSize => "Шаг сетки",
@@ -58,7 +58,7 @@ impl Mode {
             Self::Thickness => "Мозаика толщин, мм",
             Self::Modulus => "Мозаика модулей упругости, МПа",
             Self::Materials => "Мозаика материалов",
-            Self::Stiffness => "Мозаика жёсткостей",
+            Self::Stiffness => "Мозаика сечений стержней",
             Self::Lengths => "Вычисление расчётных длин",
             Self::MovementLocks => "Блокировка перемещения",
             Self::MeshSize => "Шаг триангуляции, мм",
@@ -74,8 +74,7 @@ pub(super) struct State {
     scales: [crate::plan_trace::result_scale::Scale; 4],
     inks: BTreeMap<u64, Color32>,
     legend: Vec<(String, Color32)>,
-    show_thickness_values: bool,
-    thickness_centers: std::cell::RefCell<Option<(usize, ThicknessCenters)>>,
+    schema_centers: std::cell::RefCell<Option<(usize, SchemaCenters)>>,
     revision: u64,
     mesh: std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<egui::Mesh>)>>,
 }
@@ -126,11 +125,10 @@ impl App {
             }
         }
     }
-    pub(super) fn thickness_values_visible(&self) -> bool {
-        self.schema_analysis.mode == Some(Mode::Thickness)
-            && self.schema_analysis.show_thickness_values
+    pub(super) fn schema_values_visible(&self) -> bool {
+        self.show_result_values && self.schema_analysis.mode.is_some()
     }
-    fn thickness_centers(&self) -> ThicknessCenters {
+    fn schema_centers(&self) -> SchemaCenters {
         use mini_fem::geo::Centroid;
         let mut holes = BTreeMap::<u64, Vec<&Contour>>::new();
         for hole in self.contours.iter().filter(|c| c.active_hole()) {
@@ -194,25 +192,66 @@ impl App {
                         }
                         centers
                     }
+                    Kind::Column => {
+                        let &[x, y] = c.points.first()?;
+                        let z = self.source_heights(c);
+                        vec![[x, y, (z.first()? + z.last()?) * 0.5]]
+                    }
+                    Kind::Beam => self
+                        .source_beam_path(c)
+                        .windows(2)
+                        .map(|pair| std::array::from_fn(|i| (pair[0][i] + pair[1][i]) * 0.5))
+                        .collect(),
                     _ => return None,
                 };
                 Some((c.id, points))
             })
             .collect()
     }
-    pub(super) fn paint_thickness_values(
+    fn schema_value_text(&self, mode: Mode, v: f64) -> String {
+        match mode {
+            Mode::Stiffness => self
+                .stiffnesses
+                .entries
+                .get(&(v as u64))
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| format!("Жёсткость {v}")),
+            Mode::Lengths => {
+                if v == 0. {
+                    "Выключено".into()
+                } else {
+                    "Включено".into()
+                }
+            }
+            Mode::MovementLocks => movement_status(v != 0.).into(),
+            Mode::Floors => format!("{v:.0}"),
+            Mode::MeshSize if v == 0. => self.display_text.number(self.mesh_size),
+            _ => self.display_text.number(v),
+        }
+    }
+
+    fn schema_caption(&self, id: u64) -> Option<String> {
+        let mode = self.schema_analysis.mode?;
+        if mode == Mode::Materials {
+            let material = self.stiffnesses.material_id(id)?;
+            return Some(self.stiffnesses.elastic.get(&material)?.name.clone());
+        }
+        Some(self.schema_value_text(mode, *self.schema_analysis.values.get(&id)?))
+    }
+
+    pub(super) fn paint_schema_values(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         to_screen: impl Fn([f64; 3]) -> Option<(Pos2, f64)>,
     ) {
-        if !self.thickness_values_visible() {
+        if !self.schema_values_visible() {
             return;
         }
         let revision = self.spatial.source_revision;
-        let mut centers = self.schema_analysis.thickness_centers.borrow_mut();
+        let mut centers = self.schema_analysis.schema_centers.borrow_mut();
         if centers.as_ref().is_none_or(|(rev, _)| *rev != revision) {
-            *centers = Some((revision, self.thickness_centers()));
+            *centers = Some((revision, self.schema_centers()));
         }
         let centers = &centers.as_ref().unwrap().1;
         let mut labels = Vec::new();
@@ -221,22 +260,22 @@ impl App {
             .iter()
             .filter(|c| self.contour_visible(c) && self.schema_ink(c.id).is_some())
         {
-            let (Some(&thickness), Some(points)) =
-                (self.schema_analysis.values.get(&c.id), centers.get(&c.id))
-            else {
+            let Some(points) = centers.get(&c.id) else {
                 continue;
             };
             for &point in points {
                 if let Some((at, depth)) = to_screen(point).filter(|(at, _)| rect.contains(*at)) {
-                    labels.push((at, depth, thickness));
+                    labels.push((at, depth, c.id));
                 }
             }
         }
         labels.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut occupied = BTreeSet::new();
-        for (at, _, thickness) in labels {
-            if occupied.insert(((at.x / 48.) as i32, (at.y / 18.) as i32)) {
-                self.load_caption(painter, at, self.display_text.number(thickness));
+        let mut occupied = HashSet::new();
+        for (at, _, id) in labels {
+            if let Some(text) = self.schema_caption(id) {
+                self.draw_caption_if(painter, at, text, |area| {
+                    rect.contains_rect(area) && mesh_numbers::reserve_label(&mut occupied, area)
+                });
             }
         }
     }
@@ -292,12 +331,6 @@ impl App {
         egui::CollapsingHeader::new("Шкала")
             .default_open(mode == Mode::Thickness)
             .show(ui, |ui| {
-                if mode == Mode::Thickness {
-                    ui.checkbox(
-                        &mut self.schema_analysis.show_thickness_values,
-                        "Значения на объектах",
-                    );
-                }
                 if self.schema_analysis.mode == Some(Mode::MeshSize) && range[0] == 0. {
                     ui.label(format!("0 — проектный размер ({:.0} мм)", self.mesh_size));
                 }
@@ -414,23 +447,7 @@ impl App {
                     palette[i % palette.len()]
                 };
                 let ink = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                let label = match mode {
-                    Mode::Stiffness => self
-                        .stiffnesses
-                        .entries
-                        .get(&(v as u64))
-                        .map(|e| e.name.clone())
-                        .unwrap_or_else(|| format!("Жёсткость {v}")),
-                    Mode::Lengths => {
-                        if v == 0. {
-                            "Выключено".into()
-                        } else {
-                            "Включено".into()
-                        }
-                    }
-                    Mode::MovementLocks => movement_status(v != 0.).into(),
-                    _ => self.display_text.number(v),
-                };
+                let label = self.schema_value_text(mode, v);
                 legend.push((label, ink));
                 (v.to_bits(), ink)
             })
@@ -720,7 +737,6 @@ mod tests {
 
     #[test]
     fn thickness_scale_contains_only_distinct_visible_thicknesses() {
-        use crate::plan_trace::{fem::element::Material, stiffness::Family};
         let mut app = App::default();
         for (i, thickness_mm) in [180., 200., 600., 180.].into_iter().enumerate() {
             let x = 2000. * i as f64;
@@ -729,14 +745,9 @@ mod tests {
             app.sketch_click([x, 0.], false);
             app.sketch_click([x + 1000., 1000.], false);
             app.cancel();
-            let material = Material {
-                thickness_mm,
-                ..Default::default()
-            };
-            let entry = app.stiffnesses.add(Family::Slab, material);
             app.stiffnesses
-                .assignments
-                .insert(app.contours[i].id, entry);
+                .plate_thickness_mm
+                .insert(app.contours[i].id, thickness_mm);
         }
         app.schema_analysis.mode = Some(Mode::Thickness);
         app.schema_refresh();
@@ -750,10 +761,10 @@ mod tests {
         );
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 200.));
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("thickness_legend"),
+                egui::Id::unique("thickness_legend"),
             ));
             app.schema_legend(&painter, rect);
         });
@@ -790,7 +801,47 @@ mod tests {
     }
 
     #[test]
-    fn thickness_centers_follow_plate_openings_and_individual_wall_segments() {
+    fn values_switch_works_before_meshing_and_follows_the_active_mosaic() {
+        let mut app = App::new_project();
+        app.begin(Kind::Slab);
+        app.choose_tool(Tool::Rectangle);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 4000.], false);
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        let id = app.contours[0].id;
+        assert!(app.analysis.is_none() && app.fe_mesh.is_none());
+        app.show_result_values = true;
+        assert!(!app.schema_values_visible());
+        for mode in [
+            Mode::Thickness,
+            Mode::Materials,
+            Mode::Floors,
+            Mode::MeshSize,
+        ] {
+            app.set_schema_analysis_mode(Some(mode));
+            app.schema_refresh();
+            assert!(app.schema_values_visible());
+            let label = app.schema_caption(id).unwrap();
+            match mode {
+                Mode::Thickness => assert_eq!(
+                    label,
+                    app.display_text.number(app.materials[&id].thickness_mm)
+                ),
+                Mode::Materials => assert_eq!(
+                    label,
+                    app.stiffnesses.elastic[&app.stiffnesses.material_id(id).unwrap()].name
+                ),
+                Mode::Floors => assert_eq!(label, "1"),
+                _ => assert_eq!(label, app.display_text.number(app.mesh_size)),
+            }
+        }
+        app.show_result_values = false;
+        assert!(!app.schema_values_visible());
+    }
+
+    #[test]
+    fn schema_centers_follow_plate_openings_and_individual_wall_segments() {
         let mut app = App::default();
         app.begin(Kind::Slab);
         app.choose_tool(Tool::Rectangle);
@@ -816,7 +867,7 @@ mod tests {
         let heights = app.source_heights(&wall);
         let z = (heights[0] + heights[1]) * 0.5;
         app.contours.push(wall.clone());
-        let centers = app.thickness_centers();
+        let centers = app.schema_centers();
         let [point] = centers[&plate.id].as_slice() else {
             panic!("one plate label")
         };
@@ -827,7 +878,7 @@ mod tests {
 
     #[test]
     fn modulus_floors_and_mesh_size_share_discrete_visible_values() {
-        use crate::plan_trace::{fem::element::Material, stiffness::Family};
+        use crate::plan_trace::fem::element::Material;
         let mut app = App::default();
         for (i, (e_mpa, mesh_size_mm)) in [(23500., 0.), (31850., 350.), (50000., 200.)]
             .into_iter()
@@ -841,14 +892,11 @@ mod tests {
             app.cancel();
             let c = &mut app.contours[i];
             c.mesh_size_mm = mesh_size_mm;
-            let entry = app.stiffnesses.add(
-                Family::Slab,
-                Material {
-                    e_mpa,
-                    ..Default::default()
-                },
-            );
-            app.stiffnesses.assignments.insert(c.id, entry);
+            let mat = app.stiffnesses.plate_material(Material {
+                e_mpa,
+                ..Default::default()
+            });
+            app.stiffnesses.contour_materials.insert(c.id, mat);
             let floor_id = (i + 1) as u64;
             app.building.contour_floors.insert(c.id, floor_id);
             if i != 0 {

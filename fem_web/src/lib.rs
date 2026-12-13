@@ -1,9 +1,12 @@
 #[path="../../src/plan_trace/mod.rs"] mod plan_trace;
+// Only the main module owns the renderer. The threaded worker has no canvas.
+#[cfg(not(feature = "parallel-solver"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn start_application(webgl2: bool) -> Result<(), wasm_bindgen::JsValue> {
     plan_trace::start_web(webgl2).await
 }
 
+#[cfg(not(feature = "parallel-solver"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn stop_application() {
     plan_trace::stop_web();

@@ -1,11 +1,9 @@
 use super::object_properties::{Change, Item};
 use super::*;
 use crate::plan_trace::loads::{Direction, ForceUnits, LoadType, Magnitude};
-use std::collections::BTreeSet;
 
-const ROW_HEIGHT: f32 = 25.;
+pub(super) const ROW_HEIGHT: f32 = 25.;
 const RESIZE_HANDLE: f32 = 7.;
-const CASE_HEADERS: [&str; 5] = ["Имя", "Тип", "γf", "γl", "Удалить"];
 const LOAD_TYPES: [(Kind, bool); 5] = [
     (Kind::LoadArea, false),
     (Kind::LoadLine, false),
@@ -13,31 +11,31 @@ const LOAD_TYPES: [(Kind, bool); 5] = [
     (Kind::LoadPoint, true),
     (Kind::LoadHole, false),
 ];
-const COLUMNS: [(&str, f32); 11] = [
-    ("Цвет", 86.),
+const COLUMNS: [(&str, f32); 9] = [
+    ("Цвет", 62.),
     ("Имя", 189.),
     ("Этаж", 108.),
     ("Тип", 105.),
-    ("Интенсивность", 118.),
+    ("Интенсивность", 142.),
     ("Направление", 108.),
     ("Загружение", 205.),
-    ("С учётом коэфф.", 110.),
-    ("Сетка", 56.),
-    ("Удалить", 60.),
-    ("На схеме", 64.),
+    ("С учётом коэфф.", 145.),
+    ("Сетка", 74.),
 ];
 
+#[path = "load_case_editor.rs"]
+mod load_case_editor;
+#[path = "load_editor.rs"]
+mod load_editor;
+
 pub(super) struct State {
+    cases: load_case_editor::Editors,
     pub(super) open: bool,
     cases_open: bool,
     combinations_open: bool,
     kinds: [bool; 4],
     axes: [bool; 3],
-    widths: [f32; COLUMNS.len()],
-    sort: Option<(usize, bool)>,
-    selected: BTreeSet<u64>,
-    anchor: Option<u64>,
-    name: Option<(u64, String)>,
+    loads: load_editor::Grid,
     pub(super) filters: Vec<Filter>,
 }
 
@@ -45,21 +43,24 @@ impl Default for State {
     fn default() -> Self {
         Self {
             open: false,
+            cases: Default::default(),
             cases_open: false,
             combinations_open: false,
             kinds: [true; 4],
             axes: [true; 3],
-            widths: COLUMNS.map(|(_, width)| width),
-            sort: None,
-            selected: BTreeSet::new(),
-            anchor: None,
-            name: None,
+            loads: Default::default(),
             filters: vec![],
         }
     }
 }
 
 impl State {
+    pub(super) fn grid_keyboard(&self) -> bool {
+        self.cases.keyboard || (self.open && self.loads.keyboard)
+    }
+    pub(super) fn begin_case_views(&mut self) {
+        self.cases.keyboard = false;
+    }
     fn filter_rows(&self, rows: &mut Vec<Row>, units: ForceUnits, gravity: f64) {
         rows.retain(|row| row.shown(self));
         for filter in self.filters.iter().filter(|filter| filter.enabled) {
@@ -185,34 +186,9 @@ impl Row {
                 .copied()
                 .unwrap_or(state.axes[0] || state.axes[1])
     }
-    fn name_id(&self) -> egui::Id {
-        egui::Id::new(("load_table_name", self.id))
-    }
 }
 
-enum Action {
-    Edit(u64, Change, egui::Id),
-    Reveal(u64),
-    Delete(u64),
-}
-
-fn edited_rows(rows: &[Row], selected: &BTreeSet<u64>, id: u64, change: &Change) -> Vec<Item> {
-    let batch = selected.contains(&id);
-    rows.iter()
-        .filter(|row| row.id == id || batch && selected.contains(&row.id))
-        .filter(|row| {
-            row.editable
-                && match change {
-                    Change::Name(_) => true,
-                    Change::LoadDirection(Direction::NormalXoy) => row.kind == Kind::LoadLine,
-                    _ => row.kind != Kind::LoadHole,
-                }
-        })
-        .map(|row| Item::Contour(row.id))
-        .collect()
-}
-
-fn filter_value<T: Copy + PartialEq>(
+pub(super) fn filter_value<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     current: &mut T,
     values: impl IntoIterator<Item = (T, String)>,
@@ -232,7 +208,7 @@ fn filter_value<T: Copy + PartialEq>(
         });
 }
 
-fn cell(
+pub(super) fn cell(
     ui: &mut egui::Ui,
     column: usize,
     width: f32,
@@ -251,7 +227,7 @@ fn cell(
     rect
 }
 
-fn resized_width(ui: &egui::Ui, column: usize, rect: egui::Rect) -> Option<f32> {
+pub(super) fn resized_width(ui: &egui::Ui, column: usize, rect: egui::Rect) -> Option<f32> {
     let x = rect.right();
     let handle = egui::Rect::from_min_size(
         egui::pos2(x - RESIZE_HANDLE, rect.top()),
@@ -260,7 +236,7 @@ fn resized_width(ui: &egui::Ui, column: usize, rect: egui::Rect) -> Option<f32> 
     let divider = ui
         .interact(
             handle,
-            ui.id().with(("column_width", column)),
+            ui.scope_id().with(("column_width", column)),
             egui::Sense::drag(),
         )
         .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
@@ -279,7 +255,19 @@ fn resized_width(ui: &egui::Ui, column: usize, rect: egui::Rect) -> Option<f32> 
         .then(|| (rect.width() + divider.drag_delta().x).clamp(54., 640.))
 }
 
-fn sort_header(ui: &mut egui::Ui, label: &str, descending: Option<bool>) -> bool {
+pub(super) fn reveal_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(31., 20.), egui::Sense::click());
+    let style = ui.style().interact(&response);
+    ui.painter().rect_filled(rect, 3., style.bg_fill);
+    ui.painter().arrow(
+        rect.center() - egui::vec2(8., 0.),
+        egui::vec2(16., 0.),
+        egui::Stroke::new(1.6_f32, style.fg_stroke.color),
+    );
+    response.on_hover_text("Выделить на схеме")
+}
+
+pub(super) fn sort_header(ui: &mut egui::Ui, label: &str, descending: Option<bool>) -> bool {
     const ARROW_WIDTH: f32 = 15.;
     if descending.is_some() {
         ui.set_max_width((ui.available_width() - ARROW_WIDTH).max(1.));
@@ -373,18 +361,17 @@ impl App {
     pub(super) fn load_manager_windows(&mut self, ctx: &egui::Context) {
         let mut cases_open = self.load_table.cases_open;
         egui::Window::new("Загружения")
-            .id(egui::Id::new("load_cases_window"))
+            .id(egui::Id::unique("load_cases_window"))
             .default_size([640., 375.])
             .min_size([360., 180.])
             .open(&mut cases_open)
             .show(ctx, |ui| {
-                let name_width = (ui.available_width() * 0.47).clamp(160., 440.);
-                self.load_case_table(ui, name_width, 150., true);
+                self.load_case_table(ui, false);
             });
         self.load_table.cases_open = cases_open;
         let mut combinations_open = self.load_table.combinations_open;
         egui::Window::new("Сочетания нагрузок")
-            .id(egui::Id::new("load_combinations_window"))
+            .id(egui::Id::unique("load_combinations_window"))
             .default_size([840., 420.])
             .min_size([360., 200.])
             .open(&mut combinations_open)
@@ -394,153 +381,10 @@ impl App {
         self.load_table.combinations_open = combinations_open;
     }
 
-    pub(super) fn load_case_table(
-        &mut self,
-        ui: &mut egui::Ui,
-        name_width: f32,
-        type_width: f32,
-        scroll_rows: bool,
-    ) {
-        if ui
-            .add_enabled(!self.input_locked, egui::Button::new("Добавить загружение"))
-            .clicked()
-        {
-            self.load_cases
-                .push(crate::plan_trace::loads::LoadCase::new(self.next_load));
-            self.next_load += 1;
-        }
-        let mut remove_case = None;
-        let can_remove = self.load_cases.len() > 1;
-        let occupied = self
-            .contours
-            .iter()
-            .filter_map(|c| c.load.as_ref().map(|l| l.case_id))
-            .collect::<BTreeSet<_>>();
-        let id = ui.make_persistent_id("load_case_widths");
-        let mut adjusted = ui
-            .data(|d| d.get_temp::<[Option<f32>; CASE_HEADERS.len()]>(id))
-            .unwrap_or_default();
-        let defaults = [name_width, type_width, 56., 56., 61.];
-        let widths: [f32; CASE_HEADERS.len()] =
-            std::array::from_fn(|i| adjusted[i].unwrap_or(defaults[i]));
-        egui::ScrollArea::horizontal()
-            .id_salt("load_case_scroll")
-            .show(ui, |ui| {
-                let width = widths.iter().sum::<f32>()
-                    + ui.spacing().item_spacing.x * (widths.len() - 1) as f32;
-                ui.set_min_width(width);
-                ui.horizontal(|ui| {
-                    for (i, label) in CASE_HEADERS.into_iter().enumerate() {
-                        let rect = cell(ui, i, widths[i], |ui| {
-                            let response = ui.add(egui::Label::new(label).truncate());
-                            match i {
-                                2 => {
-                                    response.on_hover_text("Коэффициент надёжности по нагрузке");
-                                }
-                                3 => {
-                                    response.on_hover_text("Коэффициент длительности");
-                                }
-                                _ => {}
-                            }
-                        });
-                        if let Some(width) = resized_width(ui, i, rect) {
-                            adjusted[i] = Some(width);
-                        }
-                    }
-                });
-                ui.separator();
-                let mut draw_rows = |ui: &mut egui::Ui| {
-                    if self.input_locked {
-                        ui.disable();
-                    }
-                    for (index, case) in self.load_cases.iter_mut().enumerate() {
-                        ui.push_id(case.id, |ui| {
-                            if index % 2 != 0 {
-                                let rect = Rect::from_min_size(
-                                    ui.next_widget_position(),
-                                    egui::vec2(width, ROW_HEIGHT),
-                                );
-                                ui.painter()
-                                    .rect_filled(rect, 0., ui.visuals().faint_bg_color);
-                            }
-                            ui.horizontal(|ui| {
-                                cell(ui, 0, widths[0], |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut case.name)
-                                            .desired_width((ui.available_width() - 8.).max(12.)),
-                                    );
-                                });
-                                cell(ui, 1, widths[1], |ui| {
-                                    egui::ComboBox::from_id_salt("load_type")
-                                        .width(ui.available_width())
-                                        .truncate()
-                                        .selected_text(case.kind.label())
-                                        .show_ui(ui, |ui| {
-                                            for kind in LoadType::ALL {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut case.kind,
-                                                        kind,
-                                                        kind.label(),
-                                                    )
-                                                    .changed()
-                                                    && kind == LoadType::SelfWeight
-                                                {
-                                                    case.gamma_l = 1.;
-                                                }
-                                            }
-                                        });
-                                });
-                                for (i, coefficient) in [&mut case.gamma_f, &mut case.gamma_l]
-                                    .into_iter()
-                                    .enumerate()
-                                {
-                                    cell(ui, i + 2, widths[i + 2], |ui| {
-                                        ui.add_sized(
-                                            [ui.available_width(), 20.],
-                                            egui::DragValue::new(coefficient)
-                                                .range(0.0..=100.)
-                                                .speed(0.05)
-                                                .max_decimals(3),
-                                        );
-                                    });
-                                }
-                                cell(ui, 4, widths[4], |ui| {
-                                    let protected =
-                                        self.loads_locked && occupied.contains(&case.id);
-                                    if ui
-                                        .add_enabled(
-                                            can_remove && !protected,
-                                            egui::Button::new("−"),
-                                        )
-                                        .on_hover_text(if !can_remove {
-                                            "Должно остаться хотя бы одно загружение"
-                                        } else if protected {
-                                            "Снимите блокировку нагрузок"
-                                        } else {
-                                            "Удалить загружение"
-                                        })
-                                        .clicked()
-                                    {
-                                        remove_case = Some(case.id);
-                                    }
-                                });
-                            });
-                        });
-                    }
-                };
-                if scroll_rows {
-                    egui::ScrollArea::vertical()
-                        .id_salt("load_case_rows")
-                        .show(ui, draw_rows);
-                } else {
-                    draw_rows(ui);
-                }
-            });
-        ui.data_mut(|d| d.insert_temp(id, adjusted));
-        if let Some(id) = remove_case {
-            self.request_delete_load_case(id);
-        }
+    pub(super) fn load_case_table(&mut self, ui: &mut egui::Ui, sidebar: bool) {
+        let mut cases = std::mem::take(&mut self.load_table.cases);
+        cases.show(self, ui, sidebar);
+        self.load_table.cases = cases;
     }
 
     fn load_table_rows(&self, cases: &BTreeMap<u64, f64>) -> Vec<Row> {
@@ -624,7 +468,7 @@ impl App {
                         enabled: true,
                         rule,
                     });
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -765,9 +609,9 @@ impl App {
             )])
         };
         let mut rows = self.load_table_rows(&cases);
-        let mut actions = Vec::new();
+        state.loads.keyboard = false;
         egui::Window::new("Таблица нагрузок")
-            .id(egui::Id::new("load_table"))
+            .id(egui::Id::unique("load_table"))
             .default_size([1300., 470.])
             .min_width(430.)
             .min_height(180.)
@@ -805,14 +649,8 @@ impl App {
                 });
                 self.load_filter_rows(ui, &mut state.filters);
                 state.filter_rows(&mut rows, self.load_units, self.gravity);
-                self.sort_load_table(&mut rows, state.sort);
-                let ids = rows.iter().map(|row| row.id).collect::<BTreeSet<_>>();
-                state.selected.retain(|id| ids.contains(id));
-                ui.label(format!(
-                    "Нагрузок {} · выделено {}",
-                    rows.len(),
-                    state.selected.len()
-                ));
+                self.sort_load_table(&mut rows, state.loads.sort());
+                state.loads.summary(ui, &rows);
                 if self
                     .load_cases
                     .iter()
@@ -821,108 +659,9 @@ impl App {
                     ui.small("Собственный вес задаётся материалами и сечениями.");
                 }
                 ui.separator();
-                egui::ScrollArea::horizontal()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let widths = state.widths;
-                        let width = widths.iter().sum::<f32>()
-                            + ui.spacing().item_spacing.x * (COLUMNS.len() - 1) as f32;
-                        ui.set_min_width(width);
-                        ui.horizontal(|ui| {
-                            for (column, (label, _)) in COLUMNS.into_iter().enumerate() {
-                                let rect = cell(ui, column, widths[column], |ui| {
-                                    if column == 0 {
-                                        let mut all =
-                                            !ids.is_empty() && state.selected.len() == ids.len();
-                                        if ui
-                                            .checkbox(&mut all, "")
-                                            .on_hover_text("Выделить все строки")
-                                            .changed()
-                                        {
-                                            state.selected =
-                                                if all { ids.clone() } else { BTreeSet::new() };
-                                        }
-                                    }
-                                    if column >= 9 {
-                                        ui.add(egui::Label::new(label).truncate());
-                                        return;
-                                    }
-                                    let descending = state
-                                        .sort
-                                        .filter(|(index, _)| *index == column)
-                                        .map(|(_, descending)| descending);
-                                    if sort_header(ui, label, descending) {
-                                        state.sort = Some((column, descending == Some(false)));
-                                    }
-                                });
-                                if let Some(width) = resized_width(ui, column, rect) {
-                                    state.widths[column] = width;
-                                }
-                            }
-                        });
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                                for index in range {
-                                    let row = &rows[index];
-                                    ui.push_id(row.id, |ui| {
-                                        let r = egui::Rect::from_min_size(
-                                            ui.next_widget_position(),
-                                            egui::vec2(width, ROW_HEIGHT),
-                                        );
-                                        if state.selected.contains(&row.id) {
-                                            ui.painter().rect_filled(
-                                                r,
-                                                2.,
-                                                ui.visuals().selection.bg_fill.gamma_multiply(0.32),
-                                            );
-                                        } else if index % 2 != 0 {
-                                            ui.painter().rect_filled(
-                                                r,
-                                                0.,
-                                                ui.visuals().faint_bg_color,
-                                            );
-                                        }
-                                        self.load_table_row(
-                                            ui,
-                                            row,
-                                            &rows,
-                                            index,
-                                            &widths,
-                                            &mut state,
-                                            &mut actions,
-                                        );
-                                    });
-                                }
-                            });
-                    });
+                state.loads.show(self, ui, &rows);
             });
-        if let Some((id, name)) = state.name.take() {
-            let widget = egui::Id::new(("load_table_name", id));
-            if open && ctx.memory(|m| m.has_focus(widget)) {
-                state.name = Some((id, name));
-            } else {
-                actions.push(Action::Edit(id, Change::Name(name), widget));
-            }
-        }
         state.open = open;
-        for action in actions {
-            match action {
-                Action::Reveal(id) => self.select_load_tree(vec![id]),
-                Action::Delete(id) => {
-                    self.select_load_tree(vec![id]);
-                    if self.is_selected(id) {
-                        self.remove();
-                    }
-                    state.selected.remove(&id);
-                }
-                Action::Edit(id, change, widget) => {
-                    let items = edited_rows(&rows, &state.selected, id, &change);
-                    self.property_apply(&items, change, widget);
-                }
-            }
-        }
         self.load_table = state;
     }
 
@@ -950,270 +689,6 @@ impl App {
             (if descending { order.reverse() } else { order }).then_with(|| a.id.cmp(&b.id))
         });
     }
-
-    fn load_table_row(
-        &self,
-        ui: &mut egui::Ui,
-        row: &Row,
-        rows: &[Row],
-        index: usize,
-        widths: &[f32; COLUMNS.len()],
-        state: &mut State,
-        actions: &mut Vec<Action>,
-    ) {
-        let updatable = row.editable && row.kind != Kind::LoadHole;
-        ui.horizontal(|ui| {
-            cell(ui, 0, widths[0], |ui| {
-                let mut selected = state.selected.contains(&row.id);
-                if ui
-                    .checkbox(&mut selected, "")
-                    .on_hover_text("Выделить строку · Shift для диапазона")
-                    .changed()
-                {
-                    let anchor = state
-                        .anchor
-                        .and_then(|id| rows.iter().position(|r| r.id == id));
-                    if let Some(first) = anchor.filter(|_| ui.input(|i| i.modifiers.shift)) {
-                        state.selected.extend(
-                            rows[first.min(index)..=first.max(index)]
-                                .iter()
-                                .map(|r| r.id),
-                        );
-                    } else if selected {
-                        state.selected.insert(row.id);
-                    } else {
-                        state.selected.remove(&row.id);
-                    }
-                    state.anchor = Some(row.id);
-                }
-                if row.kind == Kind::LoadHole {
-                    ui.label("—");
-                    return;
-                }
-                let mut color = row.color;
-                let response = ui
-                    .add_enabled_ui(updatable, |ui| ui.color_edit_button_srgb(&mut color))
-                    .inner
-                    .on_hover_text(if row.custom_color {
-                        "Индивидуальный цвет · ПКМ для сброса"
-                    } else {
-                        "Цвет по умолчанию · нажмите для изменения"
-                    });
-                if response.changed() {
-                    actions.push(Action::Edit(
-                        row.id,
-                        Change::LoadColor(Some(color)),
-                        response.id,
-                    ));
-                }
-                response.context_menu(|ui| {
-                    if ui.button("Цвет по умолчанию").clicked() {
-                        actions.push(Action::Edit(row.id, Change::LoadColor(None), response.id));
-                        ui.close_menu();
-                    }
-                });
-            });
-            cell(ui, 1, widths[1], |ui| {
-                let widget = row.name_id();
-                let mut name = state
-                    .name
-                    .as_ref()
-                    .filter(|(id, _)| *id == row.id)
-                    .map_or_else(|| row.name.clone(), |(_, name)| name.clone());
-                let r = ui.add_enabled(
-                    row.editable,
-                    egui::TextEdit::singleline(&mut name)
-                        .id(widget)
-                        .desired_width((ui.available_width() - 8.).max(12.))
-                        .char_limit(256),
-                );
-                if r.changed() {
-                    if let Some((id, old)) = state.name.replace((row.id, name)) {
-                        if id != row.id {
-                            actions.push(Action::Edit(
-                                id,
-                                Change::Name(old),
-                                egui::Id::new(("load_table_name", id)),
-                            ));
-                        }
-                    }
-                }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    r.surrender_focus();
-                }
-                r.on_hover_text(&row.name);
-            });
-            cell(ui, 2, widths[2], |ui| {
-                if !self.building.enabled {
-                    ui.label("—");
-                    return;
-                }
-                let mut floor = row.floor;
-                let response = ui
-                    .add_enabled_ui(updatable, |ui| {
-                        egui::ComboBox::from_id_salt("floor")
-                            .width(ui.available_width())
-                            .truncate()
-                            .selected_text(&self.building.floor(floor).name)
-                            .show_ui(ui, |ui| {
-                                for f in &self.building.floors {
-                                    ui.selectable_value(&mut floor, f.id, &f.name);
-                                }
-                            })
-                            .response
-                    })
-                    .inner;
-                if floor != row.floor {
-                    actions.push(Action::Edit(row.id, Change::Floor(floor), response.id));
-                }
-            });
-            cell(ui, 3, widths[3], |ui| {
-                ui.add(egui::Label::new(row.type_name()).truncate());
-            });
-            cell(ui, 4, widths[4], |ui| {
-                if row.kind == Kind::LoadHole {
-                    ui.label("—");
-                    return;
-                }
-                let mut value = row.magnitude;
-                let units = self.load_units;
-                let dim = if row.moment {
-                    3
-                } else {
-                    row.kind.load_dimension()
-                };
-                let response = ui
-                    .add_enabled(
-                        updatable,
-                        egui::DragValue::new(&mut value)
-                            .speed(0.1)
-                            .update_while_editing(false)
-                            .suffix(format!(" {}", units.intensity_label(dim))),
-                    )
-                    .on_hover_text(format!(
-                        "Значение с коэффициентом · {} {}",
-                        self.display_text.number(row.magnitude * row.factor),
-                        units.intensity_label(dim)
-                    ));
-                if response.changed() {
-                    actions.push(Action::Edit(
-                        row.id,
-                        Change::LoadMagnitude(Magnitude { value, units }),
-                        response.id,
-                    ));
-                }
-            });
-            cell(ui, 5, widths[5], |ui| {
-                if row.kind == Kind::LoadHole {
-                    ui.label("—");
-                    return;
-                }
-                let mut direction = row.direction;
-                let response = ui
-                    .add_enabled_ui(updatable, |ui| {
-                        egui::ComboBox::from_id_salt("direction")
-                            .width(ui.available_width())
-                            .truncate()
-                            .selected_text(direction.label(row.moment))
-                            .show_ui(ui, |ui| {
-                                for axis in [
-                                    Direction::X,
-                                    Direction::Y,
-                                    Direction::Z,
-                                    Direction::NormalXoy,
-                                ] {
-                                    if axis != Direction::NormalXoy || row.kind == Kind::LoadLine {
-                                        ui.selectable_value(
-                                            &mut direction,
-                                            axis,
-                                            axis.label(row.moment),
-                                        );
-                                    }
-                                }
-                            })
-                            .response
-                    })
-                    .inner;
-                if direction != row.direction {
-                    actions.push(Action::Edit(
-                        row.id,
-                        Change::LoadDirection(direction),
-                        response.id,
-                    ));
-                }
-            });
-            cell(ui, 6, widths[6], |ui| {
-                let mut case = row.case;
-                let name = self
-                    .load_cases
-                    .iter()
-                    .find(|c| c.id == case)
-                    .map_or_else(|| format!("№{case}"), |c| c.display_name());
-                let response = ui
-                    .add_enabled_ui(updatable, |ui| {
-                        egui::ComboBox::from_id_salt("case")
-                            .width(ui.available_width())
-                            .truncate()
-                            .selected_text(&name)
-                            .show_ui(ui, |ui| {
-                                for c in &self.load_cases {
-                                    ui.selectable_value(&mut case, c.id, c.display_name());
-                                }
-                            })
-                            .response
-                    })
-                    .inner
-                    .on_hover_text(name);
-                if case != row.case {
-                    actions.push(Action::Edit(row.id, Change::LoadCase(case), response.id));
-                }
-            });
-            cell(ui, 7, widths[7], |ui| {
-                if row.kind == Kind::LoadHole {
-                    ui.label("—");
-                } else {
-                    ui.label(self.display_text.number(row.magnitude * row.factor))
-                        .on_hover_text(format!("Коэффициент {:.4}", row.factor));
-                }
-            });
-            cell(ui, 8, widths[8], |ui| {
-                let mut mesh = row.mesh;
-                let response = ui
-                    .add_enabled(updatable, egui::Checkbox::without_text(&mut mesh))
-                    .on_hover_text(crate::plan_trace::loads::MESH_CONSTRAINT_HELP);
-                if response.changed() {
-                    actions.push(Action::Edit(
-                        row.id,
-                        Change::LoadMeshConstraint(mesh),
-                        response.id,
-                    ));
-                }
-            });
-            cell(ui, 9, widths[9], |ui| {
-                if ui
-                    .add_enabled(row.removable, egui::Button::new("×"))
-                    .on_hover_text("Удалить нагрузку")
-                    .clicked()
-                {
-                    actions.push(Action::Delete(row.id));
-                }
-            });
-            cell(ui, 10, widths[10], |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(31., 20.), egui::Sense::click());
-                let style = ui.style().interact(&response);
-                ui.painter().rect_filled(rect, 3., style.bg_fill);
-                ui.painter().arrow(
-                    rect.center() - egui::vec2(8., 0.),
-                    egui::vec2(16., 0.),
-                    egui::Stroke::new(1.6_f32, style.fg_stroke.color),
-                );
-                if response.on_hover_text("Выделить на схеме").clicked() {
-                    actions.push(Action::Reveal(row.id));
-                }
-            });
-        });
-    }
 }
 
 #[cfg(test)]
@@ -1225,14 +700,15 @@ mod tests {
         events: Vec<egui::Event>,
         mut draw: impl FnMut(&mut egui::Ui),
     ) -> egui::FullOutput {
-        ctx.run(
+        crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760., 360.))),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, &mut draw);
+            |root| {
+                egui::CentralPanel::default().show(root, &mut draw);
             },
         )
     }
@@ -1242,25 +718,20 @@ mod tests {
         let mut app = App::default();
         let case = serde_json::to_value(&app.load_cases[0]).unwrap();
         let ctx = egui::Context::default();
-        let mut id = egui::Id::NULL;
-        let mut draw = |ui: &mut egui::Ui| {
-            id = ui.make_persistent_id("load_case_widths");
-            app.load_case_table(ui, 190., 150., true);
+        let mut draw = |ui: &mut egui::Ui| app.load_case_table(ui, false);
+        let divider = |out: egui::FullOutput| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Тип" => {
+                        Some(t.pos + egui::vec2(-4., t.galley.size().y * 0.5))
+                    }
+                    _ => None,
+                })
+                .expect("type column header")
         };
-        let output = frame(&ctx, vec![], &mut draw);
-        let handle = output
-            .shapes
-            .iter()
-            .filter_map(|item| match &item.shape {
-                egui::Shape::LineSegment { points: [a, b], .. }
-                    if a.x == b.x && ((b.y - a.y) - (ROW_HEIGHT - 8.)).abs() < 0.01 =>
-                {
-                    Some(a.lerp(*b, 0.5))
-                }
-                _ => None,
-            })
-            .min_by(|a, b| a.x.total_cmp(&b.x))
-            .expect("first column divider");
+        frame(&ctx, vec![], &mut draw);
+        let handle = divider(frame(&ctx, vec![], &mut draw));
         let click = |pos, pressed| egui::Event::PointerButton {
             pos,
             pressed,
@@ -1274,12 +745,9 @@ mod tests {
         );
         let end = handle + egui::vec2(72., 0.);
         frame(&ctx, vec![egui::Event::PointerMoved(end)], &mut draw);
-        frame(&ctx, vec![click(end, false)], draw);
-        let widths = ctx
-            .data(|data| data.get_temp::<[Option<f32>; CASE_HEADERS.len()]>(id))
-            .unwrap();
-        assert!((widths[0].unwrap() - 262.).abs() < 0.1, "{widths:?}");
-        assert!(widths[1..].iter().all(Option::is_none));
+        frame(&ctx, vec![click(end, false)], &mut draw);
+        let moved = divider(frame(&ctx, vec![], draw));
+        assert!(moved.x > handle.x + 60., "{handle:?} -> {moved:?}");
         assert_eq!(serde_json::to_value(&app.load_cases[0]).unwrap(), case);
     }
 
@@ -1417,13 +885,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 1, 2]
         );
-        let selected = BTreeSet::from([source[0].id, source[2].id]);
-        let change = Change::LoadMagnitude(Magnitude {
-            value: 7.5,
-            units: app.load_units,
-        });
-        let items = edited_rows(&rows, &selected, source[0].id, &change);
-        app.property_apply(&items, change, egui::Id::new("test-load-intensity"));
+        let mut grid = load_editor::Grid::default();
+        grid.mark(source[0].id);
+        grid.mark(source[2].id);
+        grid.edit(&mut app, &rows, source[0].id, 4, "7.5").unwrap();
         assert_eq!(app.contours[0].load.as_ref().unwrap().magnitude.value, 7.5);
         assert_eq!(app.contours[2].load.as_ref().unwrap().magnitude.value, 7.5);
         assert_eq!(app.contours[1], source[1]);
@@ -1431,9 +896,8 @@ mod tests {
         assert_eq!(app.contours, source);
 
         let color = [31, 184, 113];
-        let change = Change::LoadColor(Some(color));
-        let items = edited_rows(&rows, &selected, source[0].id, &change);
-        app.property_apply(&items, change, egui::Id::new("test-load-color"));
+        grid.edit(&mut app, &rows, source[0].id, 0, "#1FB871")
+            .unwrap();
         for &index in &[0, 2] {
             let c = &app.contours[index];
             assert_eq!(c.placement.load_color, Some(color));

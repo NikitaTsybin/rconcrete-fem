@@ -71,12 +71,7 @@ println!("{} plates; {} bars", asp.summary.plates, asp.summary.bars);
 
 ## Контрольные файлы
 
-Файлы пользователя в архив НЕ включены. Их пути на исходном компьютере:
-
-```text
-C:\Users\nikit\Downloads\Telegram Desktop\vtr_stlb_эксплуатац и кран_2026-10-09.lir
-C:\Users\nikit\Downloads\vtr_stlb_эксплуатац и кран_2026-10-09.asp
-```
+Контрольные файлы пользователя в репозиторий не входят.
 
 | Файл | Размер, байт | SHA-256 |
 |---|---:|---|

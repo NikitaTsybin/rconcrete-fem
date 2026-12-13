@@ -285,7 +285,7 @@ impl App {
         let mut open = state.open;
         let mut run = false;
         egui::Window::new("Подбор арматуры колонн · тест")
-            .id(egui::Id::new("column_reinforcement"))
+            .id(egui::Id::unique("column_reinforcement"))
             .open(&mut open)
             .default_size([740., 440.])
             .resizable(true)

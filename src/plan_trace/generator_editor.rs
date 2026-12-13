@@ -546,11 +546,11 @@ pub(super) fn toolbar(ui: &mut egui::Ui, state: &mut State) {
     ui.menu_button("Правка", |ui| {
         if ui.button("Дублировать · Ctrl+D").clicked() {
             state.duplicate_nodes();
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Удалить выбранное · Delete").clicked() {
             state.delete_selection();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .add_enabled(
@@ -560,7 +560,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, state: &mut State) {
             .clicked()
         {
             state.undo_graph(false);
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .add_enabled(
@@ -570,7 +570,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, state: &mut State) {
             .clicked()
         {
             state.undo_graph(true);
-            ui.close_menu();
+            ui.close();
         }
     });
     let center = if state.editor.canvas_rect.is_finite() {
@@ -687,7 +687,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
         pointer.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
     if above {
         let (scroll, pinch) = ui.input_mut(|i| {
-            let v = (i.raw_scroll_delta.y, i.zoom_delta());
+            let v = (i.smooth_scroll_delta.y, i.zoom_delta());
             i.smooth_scroll_delta = egui::Vec2::ZERO;
             v
         });
@@ -809,7 +809,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
         );
         let body = ui.interact(
             r.intersect(rect),
-            egui::Id::new(("graph_body", n.id)),
+            egui::Id::unique(("graph_body", n.id)),
             sense(egui::Sense::click()),
         );
         if body.clicked() {
@@ -833,15 +833,15 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
                     .clicked()
             {
                 toggle_node = Some(n.id);
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("Копировать").clicked() {
                 menu_copy = true;
-                ui.close_menu();
+                ui.close();
             }
             if n.kind != NodeKind::Output && ui.button("Удалить узел").clicked() {
                 menu_delete = true;
-                ui.close_menu();
+                ui.close();
             }
         });
         icon(
@@ -862,7 +862,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
         let header = ui
             .interact(
                 egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 32. * zoom)).intersect(rect),
-                egui::Id::new(("graph_node", n.id)),
+                egui::Id::unique(("graph_node", n.id)),
                 sense(egui::Sense::click_and_drag()),
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
@@ -936,7 +936,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
                 .interact(
                     egui::Rect::from_center_size(p, egui::Vec2::splat((22. * zoom).max(14.)))
                         .intersect(rect),
-                    egui::Id::new(("graph_in", n.id, input)),
+                    egui::Id::unique(("graph_in", n.id, input)),
                     egui::Sense::click_and_drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -953,7 +953,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
             .context_menu(|ui| {
                 if ui.button("Отсоединить").clicked() {
                     disconnect = Some((n.id, input));
-                    ui.close_menu();
+                    ui.close();
                 }
             });
         }
@@ -990,7 +990,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
                 .interact(
                     egui::Rect::from_center_size(p, egui::Vec2::splat((22. * zoom).max(14.)))
                         .intersect(rect),
-                    egui::Id::new(("graph_out", n.id, output)),
+                    egui::Id::unique(("graph_out", n.id, output)),
                     egui::Sense::click_and_drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1132,7 +1132,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
             if let Err(e) = state.paste_nodes(anchor) {
                 state.message = e;
             }
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .add_enabled(
@@ -1142,7 +1142,7 @@ pub(super) fn canvas(ui: &mut egui::Ui, state: &mut State, size: egui::Vec2) {
             .clicked()
         {
             state.delete_selection();
-            ui.close_menu();
+            ui.close();
         }
     });
     if let Some(port) = start_drag {
@@ -1506,14 +1506,16 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
-        let output = ctx.run(
+        let output = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1600., 1200.),
                 )),
-                events,
-                modifiers,
+                events: std::iter::once(egui::Event::ModifiersChanged(modifiers))
+                    .chain(events)
+                    .collect(),
                 ..Default::default()
             },
             |ctx| app.generator_window(ctx),
@@ -1585,7 +1587,8 @@ mod tests {
         let mut frame = |events| {
             let mut split = egui::Pos2::ZERO;
             let mut value_x = 0.;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1594,8 +1597,8 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         ui.set_width(292.);
                         split = ui.next_widget_position()
                             + egui::vec2(
@@ -1746,6 +1749,8 @@ mod tests {
             vec![
                 egui::Event::PointerMoved(p),
                 egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0., 100.),
                     modifiers: egui::Modifiers::NONE,

@@ -46,7 +46,10 @@ pub(super) fn vertex(p: [f64; 3], ink: Color32, center: [f64; 3], extent: f64) -
         offset: [0.; 3],
     }
 }
+type SlabCut = ([[f64; 3]; 2], Color32);
+
 pub(super) struct Geometry {
+    pub slab_cuts: Vec<SlabCut>,
     pub faces: Arc<Vec<Vertex>>,
     pub edges: Arc<Vec<[Vertex; 4]>>,
     pub direction_labels: Vec<([f64; 3], f64)>,
@@ -86,11 +89,10 @@ pub(super) fn prism_faces(a: [[f64; 3]; 4], b: [[f64; 3]; 4]) -> [[[f64; 3]; 4];
     ]
 }
 
-fn slab_solids_active(app: &App) -> bool {
+pub(super) fn slab_solids_active(app: &App) -> bool {
     app.drawing_visibility.slab_thickness
         && app.drawing_visibility.fill
         && !(app.show_results && (app.selected_result().is_some() || app.punching_view.is_some()))
-        && app.schema_analysis.mode.is_none()
         && !app.fe_fragment_active()
         && !app.fe_isolated()
 }
@@ -135,6 +137,7 @@ fn append_slab_solids(
     extent: f64,
     out: &mut Vec<Vertex>,
     edges: &mut Vec<[Vertex; 4]>,
+    slab_cuts: &mut Vec<SlabCut>,
 ) {
     let mut holes: BTreeMap<u64, Vec<&Contour>> = BTreeMap::new();
     for hole in app.contours.iter().filter(|c| c.active_hole()) {
@@ -146,6 +149,8 @@ fn append_slab_solids(
         c.kind == Kind::Slab && !app.object_hidden_without_sections(c) && app.on_view_floor(c)
     }) {
         let [lo, hi] = slab_z_extent(app, slab);
+        let cut_ink = (app.sections.active() && app.drawing_visibility.contours[0])
+            .then(|| app.object_ink(slab.id, Kind::Slab));
         let material =
             model::slab_material(slab, holes.get(&slab.id).into_iter().flatten().copied());
         let [r, g, b] = app.slab_color;
@@ -165,7 +170,15 @@ fn append_slab_solids(
             }
             for triangle in triangles {
                 for z in [lo, hi] {
-                    out.extend(triangle.map(|[x, y]| vertex([x, y, z], fill, center, extent)));
+                    let face = triangle.map(|[x, y]| [x, y, z]);
+                    out.extend(face.map(|p| vertex(p, fill, center, extent)));
+                    if let Some(ink) = cut_ink {
+                        slab_cuts.extend(
+                            section_edges(&face, &app.sections)
+                                .into_iter()
+                                .map(|edge| (edge, ink)),
+                        );
+                    }
                 }
             }
             let outline = app
@@ -188,6 +201,13 @@ fn append_slab_solids(
                         out.extend(
                             triangle
                                 .map(|i| vertex(face[i], fill.gamma_multiply(0.9), center, extent)),
+                        );
+                    }
+                    if let Some(ink) = cut_ink {
+                        slab_cuts.extend(
+                            section_edges(&face, &app.sections)
+                                .into_iter()
+                                .map(|edge| (edge, ink)),
                         );
                     }
                     if let Some(ink) = outline {
@@ -321,6 +341,14 @@ fn source_boundary_parts(
     result
 }
 
+pub(super) fn outline_ink(app: &App, c: &Contour) -> Color32 {
+    if app.drawing_visibility.structure_edges && matches!(c.kind, Kind::Slab | Kind::Hole) {
+        STRUCTURE_EDGE_INK
+    } else {
+        app.object_ink(c.id, c.kind)
+    }
+}
+
 fn append_source_ribbons(
     app: &App,
     scene: &shell::Scene,
@@ -333,11 +361,11 @@ fn append_source_ribbons(
     let style = app.drawing_visibility;
     let solid_slabs = slab_solids_active(app);
     for c in app.contours.iter().filter(|c| app.contour_visible(c)) {
-        if c.kind == Kind::Slab && solid_slabs {
+        if solid_slabs && (c.kind == Kind::Slab || c.active_hole()) {
             continue;
         }
-        if source_outline_kind(c.kind) && style.border(c.kind) {
-            let ink = app.object_ink(c.id, c.kind);
+        if source_outline_kind(c.kind) && style.spatial_border(c.kind) {
+            let ink = outline_ink(app, c);
             if c.kind == Kind::Support {
                 if let Ok(geometry) = app.wall_geometry(c) {
                     for &edge in &geometry.edges {
@@ -404,19 +432,8 @@ fn wall_fill_ink(app: &App, surface: &shell::Surface) -> Color32 {
         .unwrap_or(Color32::from_rgb(80, 135, 168))
 }
 
-pub(super) fn surface_fill_ink(
-    app: &App,
-    surface: &shell::Surface,
-    xyz: &[[f64; 3]],
-) -> Option<Color32> {
-    if surface.support.is_some() {
-        return Some(wall_fill_ink(app, surface));
-    }
-    if !app.drawing_visibility.fill {
-        return None;
-    }
-    let owner = if app.drawing_visibility.stiffness_colors || app.drawing_visibility.material_colors
-    {
+fn slab_surface_owner(app: &App, surface: &shell::Surface, xyz: &[[f64; 3]]) -> Option<u64> {
+    if app.drawing_visibility.stiffness_colors || app.drawing_visibility.material_colors {
         if let Some(&i) = surface.display.first() {
             if let Some(data) = app.fe_mesh.as_ref().and_then(|mesh| mesh.building.as_ref()) {
                 data.element_slabs.get(i).copied()
@@ -441,7 +458,21 @@ pub(super) fn surface_fill_ink(
         }
     } else {
         None
-    };
+    }
+}
+
+pub(super) fn surface_fill_ink(
+    app: &App,
+    surface: &shell::Surface,
+    xyz: &[[f64; 3]],
+) -> Option<Color32> {
+    if surface.support.is_some() {
+        return Some(wall_fill_ink(app, surface));
+    }
+    if !app.drawing_visibility.fill {
+        return None;
+    }
+    let owner = slab_surface_owner(app, surface, xyz);
     let [r, g, b] = app.slab_color;
     Some(
         owner
@@ -466,6 +497,8 @@ pub(super) fn geometry(
     }
     let mut out = vec![];
     let slab_solids = slab_solids_active(app);
+    let mut slab_cuts = Vec::new();
+    let cut_slabs = app.sections.active() && app.drawing_visibility.contours[0];
     let lengths = app.length_world_colors();
     let draw = app.spatial_draw_list(scene);
     let distributed_loads = range
@@ -479,6 +512,21 @@ pub(super) fn geometry(
         let surface = &scene.surfaces[index];
         if slab_solids && surface.support.is_none() {
             continue;
+        }
+        let xyz = surface
+            .nodes
+            .iter()
+            .map(|&n| scene.xyz[n])
+            .collect::<Vec<_>>();
+        if cut_slabs && surface.support.is_none() {
+            let cuts = section_edges(&xyz, &app.sections);
+            if !cuts.is_empty() {
+                let ink = slab_surface_owner(app, surface, &scene.xyz).map_or_else(
+                    || app.contour_color(Kind::Slab),
+                    |id| app.object_ink(id, Kind::Slab),
+                );
+                slab_cuts.extend(cuts.into_iter().map(|edge| (edge, ink)));
+            }
         }
         let schema_ink = app.schema_surface_ink(scene, surface);
         if let (None, None, Some((case, element_count, range))) =
@@ -504,11 +552,6 @@ pub(super) fn geometry(
             }
         }
         let surface_start = out.len();
-        let xyz = surface
-            .nodes
-            .iter()
-            .map(|&n| scene.xyz[n])
-            .collect::<Vec<_>>();
         let wall_ink = || {
             surface
                 .support
@@ -655,7 +698,7 @@ pub(super) fn geometry(
     }
     let mut edges = Vec::new();
     if slab_solids {
-        append_slab_solids(app, center, extent, &mut out, &mut edges);
+        append_slab_solids(app, center, extent, &mut out, &mut edges, &mut slab_cuts);
     }
     if app.fe_mesh.is_some() && app.show_mesh {
         let mut seen =
@@ -805,6 +848,7 @@ pub(super) fn geometry(
         faces: Arc::new(out),
         edges: Arc::new(edges),
         direction_labels,
+        slab_cuts,
     });
     *app.spatial.world_cache.borrow_mut() = Some((key, out.clone()));
     out
@@ -1203,6 +1247,54 @@ mod tests {
     }
 
     #[test]
+    fn slab_section_lines_use_the_contour_color_and_stop_at_holes_and_other_planes() {
+        let mut app = App::new_project();
+        app.spatial.enabled = true;
+        app.contour_colors[0] = [19, 200, 72];
+        for (kind, a, b) in [
+            (Kind::Slab, [0., 0.], [4000., 4000.]),
+            (Kind::Hole, [1000., 1000.], [3000., 3000.]),
+        ] {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click(a, false);
+            app.sketch_click(b, false);
+        }
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        let scene =
+            spatial_ui::building_source_scene(&app.contours, &app.support_height, &app.building)
+                .unwrap();
+        let render =
+            |app: &App| geometry(app, &scene, [0.; 3], 4000., None, app.view_key().to_vec());
+        assert!(render(&app).slab_cuts.is_empty());
+        app.sections.planes[1].enabled = true;
+        app.sections.planes[1].offset_mm = 2000.;
+        app.section_geometry_changed();
+        let cut = render(&app);
+        let mut length = 0.;
+        for &([a, b], ink) in &cut.slab_cuts {
+            assert_eq!(ink, Color32::from_rgb(19, 200, 72));
+            assert_eq!([a[1], b[1]], [2000.; 2]);
+            assert!(a[0].max(b[0]) <= 1000. || a[0].min(b[0]) >= 3000.);
+            length += (b[0] - a[0]).abs();
+        }
+        assert!((length - 2000.).abs() < 1e-6);
+        app.sections.planes[2].enabled = true;
+        app.sections.planes[2].offset_mm = 3500.;
+        app.section_geometry_changed();
+        let cut = render(&app);
+        assert!(!cut.slab_cuts.is_empty());
+        assert!(cut
+            .slab_cuts
+            .iter()
+            .all(|(edge, _)| edge.iter().all(|&p| app.sections.contains(p))));
+        app.drawing_visibility.contours[0] = false;
+        app.spatial.visibility_reset();
+        assert!(render(&app).slab_cuts.is_empty());
+    }
+
+    #[test]
     fn slab_solid_has_physical_thickness_and_an_open_shaft() {
         let mut app = App::default();
         for (kind, a, b) in [
@@ -1227,7 +1319,20 @@ mod tests {
         assert!(slab_solids_active(&app));
         let mut faces = vec![];
         let mut edges = vec![];
-        append_slab_solids(&app, [0.; 3], 1., &mut faces, &mut edges);
+        app.sections.planes[1].enabled = true;
+        app.sections.planes[1].offset_mm = 2000.;
+        app.drawing_visibility.structure_edges = true;
+        let mut cuts = Vec::new();
+        append_slab_solids(&app, [0.; 3], 1., &mut faces, &mut edges, &mut cuts);
+        let mut perimeter = 0.;
+        for ([a, b], ink) in cuts {
+            assert_eq!(ink, app.contour_color(Kind::Slab));
+            assert_eq!([a[1], b[1]], [2000.; 2]);
+            assert!(a[0].max(b[0]) <= 1000. || a[0].min(b[0]) >= 3000.);
+            perimeter += (b[0] - a[0]).hypot(b[2] - a[2]);
+        }
+        // Two independent 1000 x 400 mm cross sections on either side of the shaft.
+        assert!((perimeter - 5600.).abs() < 1e-6);
         let upper_area = faces
             .chunks_exact(3)
             .filter(|t| t.iter().all(|v| v.position[2] == 250.))
@@ -1246,6 +1351,74 @@ mod tests {
             .chunks_exact(3)
             .any(|t| t.iter().all(|v| v.position[0] == 1000.)
                 && t.iter().any(|v| v.position[2] == -150.)));
+    }
+
+    #[test]
+    fn analysis_keeps_slab_faces_and_both_rims_without_midplane_lines() {
+        let mut app = App::new_project();
+        app.spatial.enabled = true;
+        for (kind, a, b) in [
+            (Kind::Slab, [0., 0.], [4000., 4000.]),
+            (Kind::Hole, [1000., 1000.], [3000., 3000.]),
+        ] {
+            app.begin(kind);
+            app.choose_tool(Tool::Rectangle);
+            app.sketch_click(a, false);
+            app.sketch_click(b, false);
+        }
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        app.slab_opacity = 1.;
+        app.drawing_visibility.fill = true;
+        app.drawing_visibility.structure_edges = true;
+        app.drawing_visibility.slab_thickness = true;
+        let scene =
+            spatial_ui::building_source_scene(&app.contours, &app.support_height, &app.building)
+                .unwrap();
+        let id = app.contours[0].id;
+        let [lo, hi] = slab_z_extent(&app, &app.contours[0]).map(|z| z as f32);
+        assert!(lo < hi);
+        let color = |ink| vertex([0.; 3], ink, [0.; 3], 1.).color;
+        let render = |app: &App| {
+            geometry(
+                app,
+                &scene,
+                [0.; 3],
+                1.,
+                None,
+                vec![app.spatial_style_key()],
+            )
+        };
+        use schema_analysis::Mode;
+        for mode in [Mode::Thickness, Mode::Materials, Mode::Floors] {
+            app.set_schema_analysis_mode(Some(mode));
+            app.schema_refresh();
+            let world = render(&app);
+            let ink = color(app.schema_ink(id).unwrap());
+            for z in [lo, hi] {
+                assert!(world
+                    .faces
+                    .chunks_exact(3)
+                    .any(|tri| tri.iter().all(|v| v.position[2] == z && v.color == ink)));
+            }
+            assert_eq!(world.edges.len(), 24);
+            assert!(
+                world
+                    .edges
+                    .iter()
+                    .flatten()
+                    .all(|v| v.color == color(STRUCTURE_EDGE_INK)
+                        && [lo, hi].contains(&v.position[2]))
+            );
+        }
+        app.drawing_visibility.slab_thickness = false;
+        let flat = render(&app);
+        assert_eq!(flat.edges.len(), 8);
+        assert!(flat
+            .edges
+            .iter()
+            .flatten()
+            .all(|v| v.color == color(STRUCTURE_EDGE_INK)));
     }
 
     #[test]
@@ -1318,7 +1491,18 @@ mod tests {
         let scene =
             spatial_ui::building_source_scene(&app.contours, &app.support_height, &app.building)
                 .unwrap();
-        let shown = geometry(&app, &scene, [0.; 3], 4000., None, vec![0]);
+        app.contour_colors[2] = [17, 81, 147];
+        let render = |app: &App| {
+            geometry(
+                app,
+                &scene,
+                [0.; 3],
+                4000.,
+                None,
+                vec![app.spatial_style_key()],
+            )
+        };
+        let shown = render(&app);
         assert_eq!(shown.edges.len(), 10); // four plate, four wall, beam and column
         let wall = vertex([0.; 3], app.contour_color(Kind::Support), [0.; 3], 4000.).color;
         assert_eq!(
@@ -1329,13 +1513,16 @@ mod tests {
                 .count(),
             2
         );
-        assert!(Arc::ptr_eq(
-            &shown,
-            &geometry(&app, &scene, [0.; 3], 4000., None, vec![0])
-        ));
+        assert!(Arc::ptr_eq(&shown, &render(&app)));
 
         app.drawing_visibility.structure_edges = true;
-        let with_edges = geometry(&app, &scene, [0.; 3], 4000., None, vec![99]);
+        let with_edges = render(&app);
+        assert_eq!(
+            with_edges.edges.len(),
+            11,
+            "the four black wall edges replace the four colored lines"
+        );
+        assert!(with_edges.edges.iter().all(|edge| edge[0].color != wall));
         let black = vertex([0.; 3], STRUCTURE_EDGE_INK, [0.; 3], 4000.).color;
         assert_eq!(
             with_edges
@@ -1343,19 +1530,29 @@ mod tests {
                 .iter()
                 .filter(|e| e[0].color == black)
                 .count(),
-            5,
-            "only four wall edges and the column axis, without plate/beam outlines"
+            9,
+            "four slab edges, four wall edges and the column axis"
         );
         app.drawing_visibility.structure_edges = false;
+        let restored = render(&app);
+        assert_eq!(restored.edges.len(), shown.edges.len());
+        assert_eq!(
+            restored
+                .edges
+                .iter()
+                .filter(|edge| edge[0].color == wall)
+                .count(),
+            4
+        );
 
         app.drawing_visibility.contours[2] = false;
         app.drawing_visibility.beam = false;
         app.view_visibility.contours.insert(app.contours[3].id);
         app.view_visibility_changed();
-        let hidden = geometry(&app, &scene, [0.; 3], 4000., None, vec![1]);
+        let hidden = render(&app);
         assert_eq!(hidden.edges.len(), 4);
         app.drawing_visibility.structure_edges = true;
-        let outlined = geometry(&app, &scene, [0.; 3], 4000., None, vec![2]);
+        let outlined = render(&app);
         let black = vertex([0.; 3], STRUCTURE_EDGE_INK, [0.; 3], 4000.).color;
         assert_eq!(
             outlined
@@ -1363,8 +1560,8 @@ mod tests {
                 .iter()
                 .filter(|e| e[0].color == black)
                 .count(),
-            0,
-            "hidden walls must not retain their structure edges"
+            4,
+            "only the four slab edges remain when walls are hidden"
         );
         assert!(outlined.edges.iter().all(|e| e[0].color != wall));
     }

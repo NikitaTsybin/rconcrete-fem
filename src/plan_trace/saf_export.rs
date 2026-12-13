@@ -1373,10 +1373,9 @@ mod tests {
         assert_eq!(storey_order(&[-3000., 0., 3000.]), (vec![0, 1, 2], false));
     }
     #[test]
+    #[ignore = "requires MINI_FEM_SAF_INPUT"]
     fn opt_in_saf_actual_project() {
-        let Some(input) = std::env::var_os("MINI_FEM_SAF_INPUT") else {
-            return;
-        };
+        let input = std::env::var_os("MINI_FEM_SAF_INPUT").expect("set MINI_FEM_SAF_INPUT");
         let mut app = App::default();
         app.load_project_path(input.into()).unwrap();
         let prepared = prepare(&app).unwrap();

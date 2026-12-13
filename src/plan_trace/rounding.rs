@@ -293,7 +293,7 @@ impl App {
             let enabled = self.rounding_ready();
             let button = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE)));
             button.widget_info(|| egui::WidgetInfo::labeled(
-                egui::WidgetType::Button, enabled, "Удалить промежуточные вершины",
+                egui::Role::Button, enabled, "Удалить промежуточные вершины",
             ));
             let center = button.rect.center();
             let at = |x, y| center + egui::vec2(x, y);

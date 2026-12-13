@@ -41,16 +41,18 @@ mod tests {
         let ctx = egui::Context::default();
         let at = Pos2::new(160., 200.);
         let project = |[x, y, z]: [f64; 3]| (Pos2::new(x as f32, y as f32), z);
-        let frame = |app: &mut App, modifiers, events| {
-            let _ = ctx.run(
+        let frame = |app: &mut App, modifiers, events: Vec<egui::Event>| {
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(rect),
-                    modifiers,
-                    events,
+                    events: std::iter::once(egui::Event::ModifiersChanged(modifiers))
+                        .chain(events)
+                        .collect(),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) = ui.allocate_exact_size(
                             ui.available_size(),
                             egui::Sense::click_and_drag(),
@@ -293,7 +295,7 @@ impl App {
             return;
         };
         if !input.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Tab,pressed:true,modifiers,..}if !modifiers.ctrl&&!modifiers.alt&&!modifiers.command)){return;}
-        self.update_contour_hover(Some(p), rect, input.modifiers.ctrl);
+        self.update_contour_hover(Some(p), rect, false);
         if self.hover_pick.ids.len() < 2 {
             return;
         }
@@ -342,45 +344,55 @@ impl App {
                         .is_some_and(|(_, layer)| painter.ctx().layer_id_at(*p) == Some(layer))
             }) {
                 let _ = pointer;
-                egui::show_tooltip_at_pointer(
-                    painter.ctx(),
-                    egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("source_2d_tooltip")),
-                    egui::Id::new(("source_2d_object", c.id)),
-                    |ui| {
-                        ui.label(format!("{} · {}", c.kind.label(), c.id));
-                        if let Some(value) = self.schema_hover(c.id) {
-                            ui.label(value);
-                        }
-                        if !c.name.is_empty() {
-                            ui.label(&c.name);
-                        }
-                        if self.building.enabled {
-                            let floor = self.building.floor(self.building.owner(c.id));
-                            ui.label(format!(
-                                "Этаж: {} · Z={} мм",
-                                floor.name,
-                                self.display_text.number(floor.elevation_mm)
-                            ));
-                        }
-                        if let Some(entry) = self
+                egui::Tooltip::always_open(
+                    painter.ctx().clone(),
+                    painter.layer_id(),
+                    egui::Id::unique(("source_2d_object", c.id)),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(format!("{} · {}", c.kind.label(), c.id));
+                    if let Some(value) = self.schema_hover(c.id) {
+                        ui.label(value);
+                    }
+                    if !c.name.is_empty() {
+                        ui.label(&c.name);
+                    }
+                    if self.building.enabled {
+                        let floor = self.building.floor(self.building.owner(c.id));
+                        ui.label(format!(
+                            "Этаж: {} · Z={} мм",
+                            floor.name,
+                            self.display_text.number(floor.elevation_mm)
+                        ));
+                    }
+                    if let Some(entry) = self
+                        .stiffnesses
+                        .assignments
+                        .get(&c.id)
+                        .and_then(|id| self.stiffnesses.entries.get(id))
+                    {
+                        ui.label(format!("Сечение · {}", entry.name));
+                    } else if let Some(h) = self.stiffnesses.plate_thickness_mm.get(&c.id) {
+                        ui.label(format!("Толщина · {h} мм"));
+                        if let Some(m) = self
                             .stiffnesses
-                            .assignments
-                            .get(&c.id)
-                            .and_then(|id| self.stiffnesses.entries.get(id))
+                            .material_id(c.id)
+                            .and_then(|i| self.stiffnesses.elastic.get(&i))
                         {
-                            ui.label(format!("Жёсткость: {}", entry.name));
+                            ui.label(&m.name);
                         }
-                        let count = self.hover_pick.ids.len();
-                        if count > 1 {
-                            ui.weak(format!(
-                                "{} / {} · ещё {} · Tab / Shift+Tab",
-                                self.hover_pick.index + 1,
-                                count,
-                                count - 1
-                            ));
-                        }
-                    },
-                );
+                    }
+                    let count = self.hover_pick.ids.len();
+                    if count > 1 {
+                        ui.weak(format!(
+                            "{} / {} · ещё {} · Tab / Shift+Tab",
+                            self.hover_pick.index + 1,
+                            count,
+                            count - 1
+                        ));
+                    }
+                });
             }
         }
         self.paint_source_contour_outline(

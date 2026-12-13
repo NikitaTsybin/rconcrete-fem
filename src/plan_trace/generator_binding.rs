@@ -230,7 +230,7 @@ impl App {
             .changed_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
             || ctx.input(|i| i.pointer.any_down())
-            || ctx.wants_keyboard_input()
+            || ctx.egui_wants_keyboard_input()
             || self.mesh_job.is_some()
             || self.analysis_job.is_some()
             || self.alternative_job.is_some()
@@ -332,12 +332,12 @@ mod tests {
         app.property_apply(
             &[object_properties::Item::Contour(id)],
             object_properties::Change::Name("manual".into()),
-            egui::Id::new("readonly-name"),
+            egui::Id::unique("readonly-name"),
         );
         app.property_apply(
             &[object_properties::Item::Contour(id)],
             object_properties::Change::Offset(0, 123.),
-            egui::Id::new("readonly-z"),
+            egui::Id::unique("readonly-z"),
         );
         assert_eq!(app.contours, before);
         app.select_only(None);

@@ -132,10 +132,7 @@ impl Order {
                     list.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
                         buckets[kind as usize].push(std::mem::replace(
                             shape,
-                            egui::epaint::ClippedShape {
-                                clip_rect: Rect::NOTHING,
-                                shape: egui::Shape::Noop,
-                            },
+                            egui::epaint::ClippedShape::new(Rect::NOTHING, egui::Shape::Noop),
                         ));
                     });
                 }

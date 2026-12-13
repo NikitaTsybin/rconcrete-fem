@@ -8,6 +8,14 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 mod lira;
 
+// Exercise both parser implementations with one shared set of cases.
+// The FEM test binary also imports lira.rs to read its own exports.
+#[cfg(test)]
+mod lira_contract {
+    use super::lira::parse;
+    include!("../extra/lira_txt_parser/src/contract_tests.rs");
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Slab,
@@ -112,11 +120,11 @@ fn pipeline(
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 28,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -135,13 +143,13 @@ fn pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth24Plus,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -1018,7 +1026,8 @@ fn apply_selection(
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         self.poll_import(ctx);
         let update_started = std::time::Instant::now();
         self.performance.frames += 1;
@@ -1104,7 +1113,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.refresh_visibility();
-        egui::SidePanel::left("tools").resizable(false).default_width(240.).show(ctx,|ui| {
+        egui::Panel::left("tools").resizable(false).default_size(240.).show(root,|ui| {
             ui.heading("MINI FEM"); ui.label(&self.import.title); ui.separator();
             if ui.add_enabled(self.import.pending.is_none(),egui::Button::new("Импорт геометрии TXT ЛИРА")).clicked() {self.start_import();}
             if self.import.pending.is_some() {ui.spinner();ui.label("Чтение геометрии…");}
@@ -1137,7 +1146,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.display.background))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 let primary = egui::PointerButton::Primary;
@@ -1510,7 +1519,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         self.restore_visibility();
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .add_enabled(
@@ -1520,7 +1529,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         self.hide_selected();
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .add_enabled(
@@ -1530,7 +1539,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         self.fragment_selected();
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .add_enabled(
@@ -1540,7 +1549,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         self.restore_previous_selection();
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             });

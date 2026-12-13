@@ -34,7 +34,7 @@ fn fixture() -> App {
         anchor: LevelAnchor::Top,
         offset_mm: -500.,
     };
-    a.stiffnesses.assignments.insert(1, 1);
+    a.stiffnesses.plate_thickness_mm.insert(1, 240.);
     a.next_id = 100;
     a.sync_building_objects();
     a
@@ -74,7 +74,7 @@ fn depressed_slab_and_mixed_loads_change_owner_not_world_position_or_properties(
     let before = a.contours.clone();
     let world = heights(&a);
     let owners = a.building.contour_floors.clone();
-    let assignments = a.stiffnesses.assignments.clone();
+    let assignments = a.stiffnesses.plate_thickness_mm.clone();
     let ids: Vec<_> = a.contours.iter().map(|c| c.id).collect();
     let depth = a.history.len();
     a.transfer_to_floor(&ids, &[], 2).unwrap();
@@ -90,7 +90,7 @@ fn depressed_slab_and_mixed_loads_change_owner_not_world_position_or_properties(
         assert_eq!(old.curves, new.curves);
         assert_eq!(old.load, new.load);
     }
-    assert_eq!(a.stiffnesses.assignments, assignments);
+    assert_eq!(a.stiffnesses.plate_thickness_mm, assignments);
     assert_eq!(a.history.len(), depth + 1);
     a.building.active = 2;
     a.transfer_to_floor(&ids, &[], 2).unwrap();

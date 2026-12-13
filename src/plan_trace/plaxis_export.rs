@@ -1,10 +1,14 @@
 //! Append-only PLAXIS Input commands; latest-object references avoid generated names.
+#[path = "plaxis_cut.rs"]
+mod cut;
 #[path = "plaxis_line_loads.rs"]
 mod line_loads;
 #[path = "plaxis_python.rs"]
 mod python;
 #[path = "plaxis_rigid.rs"]
 mod rigid;
+#[path = "plaxis_transfer.rs"]
+mod transfer;
 use super::*;
 #[cfg(target_arch = "wasm32")]
 use crate::plan_trace::platform::dialog as rfd;
@@ -151,7 +155,7 @@ fn surface_command(
     text: &mut String,
     part: &Polygon<f64>,
     z: f64,
-    intensity: Option<f64>,
+    intensity: Option<[f64; 3]>,
 ) -> Result<(), String> {
     let vertices = |ring| {
         points(ring)
@@ -162,7 +166,7 @@ fn surface_command(
     if part.interiors().is_empty() {
         let outer = vertices(part.exterior());
         return match intensity {
-            Some(q) => load_command(text, "_surface", &outer, q),
+            Some(q) => load_command(text, "_surface", &outer, q, [0.; 3]),
             None => command(text, "_surface", &outer),
         };
     }
@@ -221,16 +225,35 @@ fn command(text: &mut String, name: &str, p: &[[f64; 3]]) -> Result<(), String> 
     text.push('\n');
     Ok(())
 }
-fn load_command(text: &mut String, geometry: &str, p: &[[f64; 3]], q: f64) -> Result<(), String> {
+fn load_properties(text: &mut String, names: [&str; 3], values: [f64; 3], explicit_z: bool) {
+    for (i, (name, value)) in names.into_iter().zip(values).enumerate() {
+        if value != 0. || i == 2 && explicit_z {
+            write!(text, " \"{name}\" {value:.9}").unwrap();
+        }
+    }
+}
+
+fn line_properties(text: &mut String, force: [f64; 3]) {
+    load_properties(text, ["qx_start", "qy_start", "qz_start"], force, true);
+    load_properties(text, ["qx_end", "qy_end", "qz_end"], force, true);
+}
+
+fn load_command(
+    text: &mut String,
+    geometry: &str,
+    p: &[[f64; 3]],
+    force: [f64; 3],
+    moment: [f64; 3],
+) -> Result<(), String> {
     // Native feature constructors accept coordinates and properties together.
     // Keep validation/plane ordering identical to standalone geometry commands,
     // but avoid extra round trips and a temporarily default load intensity.
     let mut coordinates = String::new();
     command(&mut coordinates, geometry, p)?;
-    let (feature, property) = match geometry {
-        "_surface" => ("_surfload", "sigz"),
-        "_line" => ("_lineload", "qz_start"),
-        "_point" => ("_pointload", "Fz"),
+    let feature = match geometry {
+        "_surface" => "_surfload",
+        "_line" => "_lineload",
+        "_point" => "_pointload",
         _ => unreachable!(),
     };
     text.push_str(feature);
@@ -238,9 +261,14 @@ fn load_command(text: &mut String, geometry: &str, p: &[[f64; 3]], q: f64) -> Re
     for xyz in numbers.chunks_exact(3) {
         write!(text, " ({} {} {})", xyz[0], xyz[1], xyz[2]).unwrap();
     }
-    write!(text, " \"{property}\" {q:.9}").unwrap();
-    if geometry == "_line" {
-        write!(text, " \"qz_end\" {q:.9}").unwrap();
+    match geometry {
+        "_surface" => load_properties(text, ["sigx", "sigy", "sigz"], force, true),
+        "_line" => line_properties(text, force),
+        "_point" => {
+            load_properties(text, ["Fx", "Fy", "Fz"], force, true);
+            load_properties(text, ["Mx", "My", "Mz"], moment, false);
+        }
+        _ => unreachable!(),
     }
     text.push('\n');
     Ok(())
@@ -363,11 +391,61 @@ fn assign_latest(text: &mut String, surface: bool, material_index: i64) {
     )
     .unwrap();
 }
+#[derive(Default)]
 struct LoadExport {
     factors: BTreeMap<u64, f64>,
     gravity: f64,
     weight_factor: f64,
     title: String,
+    cut_actions: BTreeMap<[i64; 3], PointAction>,
+}
+
+#[derive(Clone, Copy)]
+struct PointAction {
+    xyz: [f64; 3],
+    force: [f64; 3],
+    moment: [f64; 3],
+}
+
+fn nonzero(values: [f64; 3]) -> bool {
+    values.iter().any(|v| v.abs() >= 0.5e-9)
+}
+
+fn add_point_action(
+    points: &mut BTreeMap<[i64; 3], PointAction>,
+    xyz: [f64; 3],
+    force: [f64; 3],
+    moment: [f64; 3],
+) -> Result<(), String> {
+    if xyz.iter().any(|v| !v.is_finite() || v.abs() > 1e12) {
+        return Err("Некорректные координаты точечной нагрузки PLAXIS".into());
+    }
+    let key = xyz.map(|v| (v * 1000.).round() as i64);
+    let point = points.entry(key).or_insert(PointAction {
+        xyz,
+        force: [0.; 3],
+        moment: [0.; 3],
+    });
+    for i in 0..3 {
+        point.force[i] += force[i];
+        point.moment[i] += moment[i];
+    }
+    // If coincident coordinates differ at rounding precision, preserve the
+    // moment of the applied force about the chosen export point.
+    let [dx, dy, dz] = std::array::from_fn(|i| (xyz[i] - point.xyz[i]) / 1000.);
+    let [fx, fy, fz] = force;
+    point.moment[0] += dy * fz - dz * fy;
+    point.moment[1] += dz * fx - dx * fz;
+    point.moment[2] += dx * fy - dy * fx;
+    if point
+        .force
+        .iter()
+        .chain(&point.moment)
+        .any(|v| !v.is_finite())
+    {
+        return Err("Нечисловая сумма точечных нагрузок PLAXIS".into());
+    }
+    Ok(())
 }
 fn load_intensity(
     id: u64,
@@ -375,7 +453,7 @@ fn load_intensity(
     gravity: f64,
     factor: f64,
 ) -> Result<f64, String> {
-    let q = -load
+    let q = load
         .magnitude
         .in_units(loads::ForceUnits::KiloNewton, gravity)
         * factor;
@@ -393,9 +471,9 @@ fn snap_load_boundaries(area: MultiPolygon<f64>) -> MultiPolygon<f64> {
 }
 
 fn add_pressure(
-    zones: &mut Vec<(MultiPolygon<f64>, f64)>,
+    zones: &mut Vec<(MultiPolygon<f64>, [f64; 3])>,
     area: MultiPolygon<f64>,
-    q: f64,
+    q: [f64; 3],
 ) -> Result<(), String> {
     let Some(bounds) = area.bounding_rect() else {
         return Ok(());
@@ -412,8 +490,8 @@ fn add_pressure(
         }
         *zone = snap_load_boundaries(zone.difference(&area));
         remainder = snap_load_boundaries(remainder.difference(&overlap));
-        let combined = *pressure + q;
-        if !combined.is_finite() {
+        let combined = std::array::from_fn(|i| pressure[i] + q[i]);
+        if combined.iter().any(|v| !v.is_finite()) {
             return Err("Нечисловая сумма площадных нагрузок PLAXIS".into());
         }
         split.push((overlap, combined));
@@ -428,7 +506,7 @@ fn add_pressure(
 
 struct PressurePlane {
     z_mm: f64,
-    zones: Vec<(MultiPolygon<f64>, f64)>,
+    zones: Vec<(MultiPolygon<f64>, [f64; 3])>,
 }
 
 fn surface_load_zones(
@@ -461,7 +539,7 @@ fn surface_load_zones(
                     .in_units(loads::ForceUnits::KiloNewton, loads.gravity),
             )
     });
-    let mut covered = BTreeMap::<(u64, i64), MultiPolygon<f64>>::new();
+    let mut covered = BTreeMap::<(u64, i64, usize), MultiPolygon<f64>>::new();
     let mut planes = BTreeMap::<i64, PressurePlane>::new();
     for c in areas {
         let l = c.load.as_ref().unwrap();
@@ -488,7 +566,7 @@ fn surface_load_zones(
             area
         } else {
             let prior = covered
-                .entry((l.case_id, level))
+                .entry((l.case_id, level, l.direction.index()))
                 .or_insert_with(|| MultiPolygon(vec![]));
             let selected = snap_load_boundaries(area.difference(prior));
             *prior = snap_load_boundaries(prior.union(&area));
@@ -500,7 +578,7 @@ fn surface_load_zones(
                 z_mm: z,
                 zones: vec![],
             });
-            add_pressure(&mut plane.zones, selected, q)?;
+            add_pressure(&mut plane.zones, selected, l.direction.force(q))?;
         }
     }
     Ok(planes)
@@ -522,24 +600,26 @@ fn export_loads(
     .unwrap();
     if all.iter().any(|c| {
         c.load.as_ref().is_some_and(|l| {
-            (l.moment || l.direction != loads::Direction::Z)
+            (l.moment && c.kind != Kind::LoadPoint
+                || l.direction == loads::Direction::NormalXoy
+                    && (c.kind != Kind::LoadLine || l.moment))
                 && loads.factors.get(&l.case_id).is_some_and(|f| *f != 0.)
         })
     }) {
         return Err(
-            "Экспорт PLAXIS пока поддерживает только нагрузки по Z без сосредоточенных моментов"
-                .into(),
+            "Экспорт PLAXIS: моменты должны быть сосредоточенными, n(XOY) — линейной силой".into(),
         );
     }
     let mut count = 0;
     for plane in surface_load_zones(all, heights, loads)?.into_values() {
-        for (zone, q) in plane.zones.into_iter().filter(|(_, q)| q.abs() >= 0.5e-9) {
+        for (zone, q) in plane.zones.into_iter().filter(|(_, q)| nonzero(*q)) {
             for part in surface_parts(zone, 0, encoding)? {
                 surface_command(text, &part, plane.z_mm, Some(q))?;
                 count += 1;
             }
         }
     }
+    let mut points = BTreeMap::<[i64; 3], PointAction>::new();
     for c in all.iter().filter(|c| c.kind == Kind::LoadPoint) {
         let Some(l) = &c.load else {
             continue;
@@ -550,9 +630,24 @@ fn export_loads(
         model::validate_candidate(all, c).map_err(|e| format!("Нагрузка {}: {e}", c.id))?;
         let q = load_intensity(c.id, l, loads.gravity, factor)?;
         let z = heights[&c.id][0];
-        writeln!(text, "## FEM load {} case {}", c.id, l.case_id).unwrap();
-        let p = c.points[0];
-        load_command(text, "_point", &[[p[0], p[1], z]], q)?;
+        let [x, y] = c.points[0];
+        let (force, moment) = if l.moment {
+            let mut moment = [0.; 3];
+            moment[l.direction.index()] = q;
+            ([0.; 3], moment)
+        } else {
+            (l.direction.force(q), [0.; 3])
+        };
+        add_point_action(&mut points, [x, y, z], force, moment)?;
+    }
+    for p in loads.cut_actions.values() {
+        add_point_action(&mut points, p.xyz, p.force, p.moment)?;
+    }
+    for p in points
+        .into_values()
+        .filter(|p| nonzero(p.force) || nonzero(p.moment))
+    {
+        load_command(text, "_point", &[p.xyz], p.force, p.moment)?;
         count += 1;
     }
     Ok(count + line_loads.append_free(text)?)
@@ -723,8 +818,62 @@ _gotostructures
     })
 }
 impl App {
+    pub(super) fn plaxis_export_options(&mut self, ui: &mut egui::Ui) {
+        self.plaxis_cut_controls(ui);
+    }
+
+    pub(super) fn paint_plaxis_cut(
+        &self,
+        painter: &egui::Painter,
+        project: impl Fn([f64; 3]) -> (egui::Pos2, f64),
+        center: [f64; 3],
+        extent: f64,
+    ) {
+        let Ok(Some(z)) = self.plaxis_cut_level() else {
+            return;
+        };
+        let reach = extent * 0.5;
+        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]
+            .map(|[x, y]| project([center[0] + x * reach, center[1] + y * reach, z]).0);
+        let color = egui::Color32::from_rgb(87, 202, 238);
+        painter.add(egui::Shape::closed_line(
+            corners.to_vec(),
+            egui::Stroke::new(1.5_f32, color),
+        ));
+        if let Some(corner) = corners
+            .iter()
+            .filter(|&&pos| painter.clip_rect().contains(pos))
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+        {
+            painter.text(
+                *corner + egui::vec2(5., -4.),
+                egui::Align2::LEFT_BOTTOM,
+                format!("Подрезка PLAXIS · {:.3} м", z / 1000.),
+                egui::FontId::proportional(13.),
+                color,
+            );
+        }
+    }
+
     fn encode_plaxis_view(&self, target: ExportTarget) -> Result<Export, String> {
-        let heights = self
+        self.encode_plaxis_sources(target, false)
+    }
+
+    pub(super) fn has_plaxis_structure_selection(&self) -> bool {
+        self.contours.iter().any(|c| {
+            matches!(
+                c.kind,
+                Kind::Slab | Kind::Support | Kind::Beam | Kind::Column
+            ) && self.is_selected(c.id)
+        })
+    }
+
+    fn encode_plaxis_sources(
+        &self,
+        target: ExportTarget,
+        selected: bool,
+    ) -> Result<Export, String> {
+        let mut heights = self
             .contours
             .iter()
             .map(|c| (c.id, self.source_heights(c)))
@@ -741,11 +890,8 @@ impl App {
             })
             .filter_map(|c| library.resolved_entry(c.id).map(|entry| (c.id, entry)))
             .collect();
-        let factors = self
-            .load_cases
-            .iter()
-            .filter_map(|c| self.displayed_load_factor(c.id).map(|f| (c.id, f)))
-            .collect::<BTreeMap<_, _>>();
+        let weights = self.view_weights()?;
+        let factors = weights.iter().copied().collect::<BTreeMap<_, _>>();
         let weight_factor = self
             .load_cases
             .iter()
@@ -765,27 +911,70 @@ impl App {
                 .map(|c| c.name.clone())
                 .unwrap_or_default()
         };
+        let cut_level = if selected {
+            None
+        } else {
+            self.plaxis_cut_level()?
+        };
+        let cut_actions = cut_level
+            .map(|z| self.plaxis_cut_actions(z, &weights))
+            .transpose()?
+            .unwrap_or_default();
         let loads = LoadExport {
             factors,
             gravity: self.gravity,
             weight_factor,
-            title: format!("{} / {}", title, self.combination_variant.label()),
+            title: format!(
+                "{} / {}",
+                title,
+                self.displayed_combination_variant().label()
+            ),
+            cut_actions,
         };
-        let rigid = RigidExport::build(
-            &self.contours,
+        let scope;
+        let sources = if selected {
+            if !self.has_plaxis_structure_selection() {
+                return Err("Выделите плиты, стены, балки или колонны для экспорта".into());
+            }
+            scope = self
+                .contours
+                .iter()
+                .filter(|c| match c.kind {
+                    Kind::Hole | Kind::LoadHole | Kind::WallOpening => {
+                        c.parent.is_some_and(|id| self.is_selected(id))
+                    }
+                    _ => self.is_selected(c.id),
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            scope.as_slice()
+        } else {
+            &self.contours
+        };
+        let mut rigid = RigidExport::build(
+            sources,
             &heights,
             &materials,
             self.support_height.rigid_columns,
             self.mesh_size,
         )?;
+        let retained;
+        let contours = if let Some(z) = cut_level {
+            retained = cut::geometry(sources, &mut heights, z)?;
+            rigid.segments.retain(|segment| {
+                segment
+                    .iter()
+                    .all(|p| p[2] <= z + crate::plan_trace::building_mesh::WELD_TOLERANCE_MM)
+            });
+            if rigid.segments.is_empty() {
+                rigid.material = None;
+            }
+            retained.as_slice()
+        } else {
+            sources
+        };
         if matches!(target, ExportTarget::Python) {
-            python::encode_with_rigid(
-                &self.contours,
-                &heights,
-                Some(&materials),
-                Some(&loads),
-                &rigid,
-            )
+            python::encode_with_rigid(contours, &heights, Some(&materials), Some(&loads), &rigid)
         } else {
             let encoding = if matches!(target, ExportTarget::Project) {
                 SurfaceEncoding::Project
@@ -793,7 +982,7 @@ impl App {
                 SurfaceEncoding::Commands
             };
             encode_with_surfaces(
-                &self.contours,
+                contours,
                 &heights,
                 Some(&materials),
                 Some(&loads),
@@ -802,7 +991,7 @@ impl App {
             )
         }
     }
-    pub(super) fn export_plaxis_project(&mut self) {
+    pub(super) fn export_plaxis_project(&mut self, selected: bool) {
         use plaxis_offline_writer::project;
         use std::io::{Cursor, Write};
 
@@ -820,7 +1009,7 @@ impl App {
                 .filter(|s| !s.is_empty() && *s != "." && *s != "..")
                 .ok_or("Нужно имя проекта PLAXIS")?
                 .replace('.', "_");
-            let source = self.encode_plaxis_view(ExportTarget::Project)?;
+            let source = self.encode_plaxis_sources(ExportTarget::Project, selected)?;
             let native = project::encode(&source.text, &project_name)?;
             let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
             let options = zip::write::SimpleFileOptions::default()
@@ -881,6 +1070,9 @@ impl App {
 }
 
 #[cfg(test)]
+#[path = "plaxis_cut_tests.rs"]
+mod cut_tests;
+#[cfg(test)]
 #[path = "plaxis_material_tests.rs"]
 mod material_tests;
 #[cfg(test)]
@@ -933,14 +1125,17 @@ mod tests {
             gravity: 10.,
             weight_factor: 0.,
             title: String::new(),
+            ..Default::default()
         };
         let actual = surface_load_zones(&all, &heights, &loads).unwrap();
         let plane = &actual[&890000];
         assert_eq!(plane.z_mm, 8900.);
         assert_eq!(plane.zones.len(), 3);
         for (i, (zone, q)) in plane.zones.iter().enumerate() {
-            assert!((zone.unsigned_area() / 1e6 - if *q == -10. { 12. } else { 1.5 }).abs() < 1e-8);
-            assert!(matches!(*q, -10. | -30. | -35.));
+            assert!(
+                (zone.unsigned_area() / 1e6 - if q[2] == -10. { 12. } else { 1.5 }).abs() < 1e-8
+            );
+            assert!(matches!(*q, [0., 0., -10. | -30. | -35.]));
             assert!(zone.intersection(&polygon(&all[1].points)).unsigned_area() <= 1e-6);
             assert!(plane.zones[..i]
                 .iter()
@@ -949,7 +1144,7 @@ mod tests {
         let resultant = plane
             .zones
             .iter()
-            .map(|(zone, q)| q * zone.unsigned_area() / 1e6)
+            .map(|(zone, q)| q[2] * zone.unsigned_area() / 1e6)
             .sum::<f64>();
         assert!((resultant + 217.5).abs() < 1e-8);
     }
@@ -1047,6 +1242,7 @@ mod tests {
             gravity: 10.,
             weight_factor: 0.,
             title: "test".into(),
+            ..Default::default()
         };
         let mut text = String::new();
         let line_loads = LineLoads::collect(&all, &heights, Some(&loads)).unwrap();
@@ -1095,7 +1291,7 @@ mod tests {
             .sum::<f64>();
         assert!((area_sum - 12.).abs() < 1e-7);
 
-        let entry = stiffness::Library::default().entries[&1].clone();
+        let entry = stiffness::Library::legacy_fixture().entries[&1].clone();
         let materials = BTreeMap::from([(1, entry)]);
         let native = encode_with_surfaces(
             &all,
@@ -1114,14 +1310,14 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("_surfload_rings "))
             .unwrap();
-        let (rings, intensity): (Vec<Vec<[f64; 3]>>, f64) =
+        let (rings, intensity): (Vec<Vec<[f64; 3]>>, [f64; 3]) =
             serde_json::from_str(load_payload).unwrap();
         assert_eq!(rings.len(), 2);
         let projected =
             |ring: &[[f64; 3]]| polygon(&ring.iter().map(|[x, y, _]| [*x, *y]).collect::<Vec<_>>());
         assert!((projected(&rings[0]).unsigned_area() - 16.).abs() < 1e-7);
         assert!((projected(&rings[1]).unsigned_area() - 4.).abs() < 1e-7);
-        assert_eq!(intensity, -30.);
+        assert_eq!(intensity, [0., 0., -30.]);
 
         let mut skipped = String::new();
         let other = LoadExport {

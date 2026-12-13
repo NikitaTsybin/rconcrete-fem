@@ -66,7 +66,7 @@ impl App {
                     for f in floors {
                         if ui.button(format!("{} · {} мм", f.name, self.display_text.number(f.elevation_mm))).clicked() {
                             target = Some(f.id);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 });

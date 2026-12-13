@@ -37,6 +37,7 @@ struct Output { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32>
  return vec4<f32>(select(high,low,v.color.rgb<vec3<f32>(0.04045)),v.color.a);
 }
 "#;
+#[cfg(not(all(target_arch = "wasm32", feature = "parallel-solver")))]
 pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     let Some(state) = &cc.wgpu_render_state else {
         return;
@@ -59,11 +60,11 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 28,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -85,13 +86,13 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth24Plus,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -266,9 +267,10 @@ mod tests {
                 }
             }
         }
-        let instance = wgpu::Instance::default();
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut resources = egui_wgpu::CallbackResources::default();
         resources.insert(new_gpu(&device, format));
@@ -333,8 +335,10 @@ mod tests {
             {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        multiview_mask: None,
                         label: None,
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            depth_slice: None,
                             view: &view,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -393,9 +397,9 @@ mod tests {
             readback
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = readback.slice(..).get_mapped_range();
+            let bytes = readback.slice(..).get_mapped_range().unwrap();
             let at = |x: usize, y: usize| &bytes[y * 256 + x * 4..y * 256 + x * 4 + 4];
             assert_eq!(at(32, 32), [255, 0, 0, 255]);
             assert_eq!(at(24, 24), [0, 0, 0, 255]);

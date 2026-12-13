@@ -167,6 +167,18 @@ mod tests {
     }
 }
 impl App {
+    fn fixed_combination_variant(&self) -> Option<Variant> {
+        self.combinations
+            .iter()
+            .find(|c| self.result_by_combinations && c.id == self.active_combination)
+            .and_then(|c| c.fixed_variant)
+    }
+
+    pub(super) fn displayed_combination_variant(&self) -> Variant {
+        self.fixed_combination_variant()
+            .unwrap_or(self.combination_variant)
+    }
+
     fn active_combination_name(&self) -> String {
         self.combinations
             .iter()
@@ -246,7 +258,7 @@ impl App {
                             egui::Label::new("Загружение").halign(egui::Align::LEFT),
                         );
                         for combo in &mut self.combinations {
-                            let id = ui.id().with(("combination_name", combo.id));
+                            let id = ui.scope_id().with(("combination_name", combo.id));
                             let mut name =
                                 if combo.name.is_empty() && !ui.memory(|m| m.has_focus(id)) {
                                     combo.id.to_string()
@@ -305,7 +317,7 @@ impl App {
     pub(super) fn result_context_controls(&mut self, ui: &mut egui::Ui) {
         self.stiffness_variant_controls(ui);
         let previous_load = self.active_load;
-        let previous_variant = self.combination_variant;
+        let previous_variant = self.displayed_combination_variant();
         let caption = if self.result_by_combinations {
             format!("Сочетание: {}", self.active_combination_name())
         } else {
@@ -349,16 +361,25 @@ impl App {
                 }
             });
         bottom_selector_wrap(ui, 150.);
-        egui::ComboBox::from_id_salt("result_combo_variant")
-            .width(129.5)
-            .truncate()
-            .selected_text(self.combination_variant.label())
-            .show_ui(ui, |ui| {
-                for variant in Variant::ALL {
-                    ui.selectable_value(&mut self.combination_variant, variant, variant.label());
-                }
-            });
-        if previous_variant != self.combination_variant {
+        let fixed = self.fixed_combination_variant();
+        ui.add_enabled_ui(fixed.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("result_combo_variant")
+                .width(129.5)
+                .truncate()
+                .selected_text(self.displayed_combination_variant().label())
+                .show_ui(ui, |ui| {
+                    for variant in Variant::ALL {
+                        ui.selectable_value(
+                            &mut self.combination_variant,
+                            variant,
+                            variant.label(),
+                        );
+                    }
+                });
+        })
+        .response
+        .on_disabled_hover_text("Вариант, по которому получены переданные усилия");
+        if previous_variant != self.displayed_combination_variant() {
             self.variant_scale_pending = [true; crate::plan_trace::fem::FIELD_COUNT];
         }
         if previous_load != self.active_load && self.mode.is_some_and(|k| k.is_load()) {
@@ -387,20 +408,27 @@ impl App {
     }
     pub(super) fn displayed_load_factor(&self, case_id: u64) -> Option<f64> {
         let case = self.load_cases.iter().find(|c| c.id == case_id)?;
-        let coefficient = if self.result_by_combinations {
-            *self
+        let (coefficient, variant) = if self.result_by_combinations {
+            let combination = self
                 .combinations
                 .iter()
-                .find(|c| c.id == self.active_combination)?
-                .coefficients
-                .get(&case_id)
-                .unwrap_or(&1.)
+                .find(|c| c.id == self.active_combination)?;
+            (
+                combination
+                    .coefficients
+                    .get(&case_id)
+                    .copied()
+                    .unwrap_or(1.),
+                combination
+                    .fixed_variant
+                    .unwrap_or(self.combination_variant),
+            )
         } else if case_id == self.active_load {
-            1.
+            (1., self.combination_variant)
         } else {
             return None;
         };
-        let factor = self.combination_variant.weight(case, coefficient).ok()?;
+        let factor = variant.weight(case, coefficient).ok()?;
         (factor != 0.).then_some(factor)
     }
     pub(super) fn displayed_load_value(&self, c: &Contour) -> Option<f64> {
@@ -559,7 +587,7 @@ impl App {
             };
             return format!(
                 "{context} · {} · Расчётная схема",
-                self.combination_variant.label()
+                self.displayed_combination_variant().label()
             );
         }
         if let Some(field) = self.punching_view {
@@ -570,7 +598,7 @@ impl App {
             };
             return format!(
                 "{context} · {} · Суммирование нагрузок · {} · {} · {}",
-                self.combination_variant.label(),
+                self.displayed_combination_variant().label(),
                 self.summation_method.label(),
                 ["F", "Mx", "My", "F | Mx | My", "Fi"][field],
                 if field == 0 || field == 4 {
@@ -606,14 +634,14 @@ impl App {
             format!(
                 "Сочетание: {} · {} · {}",
                 self.active_combination_name(),
-                self.combination_variant.label(),
+                self.displayed_combination_variant().label(),
                 self.result_field_label(self.result_field)
             )
         } else {
             format!(
                 "{} · {} · {}",
                 self.active_load_name(),
-                self.combination_variant.label(),
+                self.displayed_combination_variant().label(),
                 self.result_field_label(self.result_field)
             )
         };

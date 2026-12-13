@@ -116,7 +116,7 @@ fn matched_building_gpu_paths() {
     let adapter =
         block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
     let (device, queue) =
-        block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None)).unwrap();
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let size = wgpu::Extent3d {
         width: 1400,
@@ -177,8 +177,8 @@ fn matched_building_gpu_paths() {
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = |wire: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -187,11 +187,11 @@ fn matched_building_gpu_paths() {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 24,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3],
-                }],
+                })],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -218,12 +218,12 @@ fn matched_building_gpu_paths() {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: !wire,
-                depth_compare: if wire {
+                depth_write_enabled: Some(!wire),
+                depth_compare: Some(if wire {
                     wgpu::CompareFunction::LessEqual
                 } else {
                     wgpu::CompareFunction::Less
-                },
+                }),
                 stencil: Default::default(),
                 bias: if wire {
                     wgpu::DepthBiasState {
@@ -236,7 +236,7 @@ fn matched_building_gpu_paths() {
                 },
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         })
     };
@@ -316,8 +316,10 @@ fn matched_building_gpu_paths() {
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: None,
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
                         view: &color,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -350,7 +352,7 @@ fn matched_building_gpu_paths() {
             }
         }
         queue.submit([encoder.finish()]);
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         t.elapsed().as_secs_f64() * 1000.
     };
     for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {

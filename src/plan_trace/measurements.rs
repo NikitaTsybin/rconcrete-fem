@@ -285,12 +285,12 @@ impl App {
         let mut remove = None;
         let mut select = None;
         egui::Window::new("Измерения")
-            .id(egui::Id::new("measurement_window"))
+            .id(egui::Id::unique("measurement_window"))
             .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .default_width(340.)
-            .default_pos(ctx.screen_rect().center() + egui::vec2(100., -150.))
+            .default_pos(ctx.content_rect().center() + egui::vec2(100., -150.))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if self.measurements.active {
@@ -1142,10 +1142,10 @@ mod tests {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         let layout = a.dimension_layout(&a.measurements.items[0], rect).unwrap();
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("dimension"),
+                egui::Id::unique("dimension"),
             ));
             a.draw_measurements(&painter, rect);
             assert_eq!(a.measurement_hit(&painter, layout.center, rect), Some(1));
@@ -1205,14 +1205,15 @@ mod tests {
     fn measurement_clicks_snap_without_editing_sources_selection_history_or_results() {
         fn frame(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) -> Rect {
             let mut rect = Rect::NOTHING;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         rect = ui.available_rect_before_wrap();
                         a.canvas(ui);
                     });
@@ -1299,14 +1300,15 @@ mod tests {
             b: [100., 0.],
         }];
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
-        let out = ctx.run(
+        let out = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 ..Default::default()
             },
-            |ctx| {
+            |root| {
                 egui::CentralPanel::default()
-                    .show(ctx, |ui| a.draw_measurements(ui.painter(), rect));
+                    .show(root, |ui| a.draw_measurements(ui.painter(), rect));
             },
         );
         assert!(out
@@ -1315,14 +1317,15 @@ mod tests {
             .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "200.00 мм")));
         assert_eq!(a.bounds(), Some([-100., 0., 100., 0.]));
         a.measurements.show = false;
-        let out = ctx.run(
+        let out = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 ..Default::default()
             },
-            |ctx| {
+            |root| {
                 egui::CentralPanel::default()
-                    .show(ctx, |ui| a.draw_measurements(ui.painter(), rect));
+                    .show(root, |ui| a.draw_measurements(ui.painter(), rect));
             },
         );
         assert!(!out.shapes.iter().any(
@@ -1376,13 +1379,14 @@ mod spatial_dimension_regression {
             app.extend_measurement_depth(&mut depth_points, &project);
             assert_eq!(depth_points.len(), 8);
             let ctx = egui::Context::default();
-            let out = ctx.run(
+            let out = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) =
                             ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
                         app.spatial_measurements(

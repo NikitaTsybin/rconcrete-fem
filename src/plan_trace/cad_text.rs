@@ -46,16 +46,18 @@ pub(super) fn paint(
     // atlas may still grow when later labels introduce new glyphs.
     let mut drawn = (*galley).clone();
     drawn.mesh_bounds = Rect::NOTHING;
-    for row in &mut drawn.rows {
+    for placed in &mut drawn.rows {
+        let offset = placed.pos.to_vec2();
+        placed.pos = egui::Pos2::ZERO;
+        let row = std::sync::Arc::make_mut(&mut placed.row);
         let mut bounds = Rect::NOTHING;
         for vertex in &mut row.visuals.mesh.vertices {
-            let local = vertex.pos.to_vec2() - pivot;
+            let local = vertex.pos.to_vec2() + offset - pivot;
             vertex.pos = (screen_x * (local.x / EM) - screen_y * (local.y / EM)).to_pos2();
             vertex.color = color;
             bounds.extend_with(vertex.pos);
         }
         row.visuals.mesh_bounds = bounds;
-        row.rect = bounds;
         drawn.mesh_bounds = drawn.mesh_bounds.union(bounds);
     }
     drawn.rect = drawn.mesh_bounds;
@@ -84,13 +86,14 @@ mod tests {
             axes: Some([[-80., 20.], [20., 40.]]),
             wrap_em: Some(5.),
         };
-        let output = ctx.run(
+        let output = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     paint(
                         ui.painter(),
                         ui.max_rect(),

@@ -89,14 +89,15 @@ fn sample() -> App {
 }
 fn frame(ctx: &egui::Context, a: &mut App, events: Vec<egui::Event>) -> Rect {
     let mut rect = Rect::NOTHING;
-    let _ = ctx.run(
+    let _ = crate::plan_trace::headless::ui(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.))),
             events,
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| {
                 rect = ui.available_rect_before_wrap();
                 a.canvas(ui);
             });
@@ -119,12 +120,19 @@ fn whole_slab_hole_open_and_closed_support_drag_commits_once_and_undoes() {
         (1, [5000., 3000.]),
         (1, [4000., 0.]),
         (2, [2250., 1250.]),
-        (3, [2000., 2500.]),
+        (3, [1600., 2500.]), // The midpoint handle edits an edge.
         (4, [4000., 1000.]),
     ] {
         let ctx = egui::Context::default();
         let mut a = sample();
-        a.selected = Some(id);
+        // Isolate translation from hit cycling (an unselected slab has
+        // priority over its selected supports) and snapping.
+        a.drawing_visibility.fill = true;
+        a.selection_filter[0] = id == 1;
+        a.snap_settings.nearest = false;
+        a.snap_settings.geometry_nodes = false;
+        a.snap_settings.grid_nodes = false;
+        a.select_only(Some(id));
         let before = a.contours.clone();
         let history = a.history.len();
         let rect = frame(&ctx, &mut a, vec![]);
@@ -137,7 +145,11 @@ fn whole_slab_hole_open_and_closed_support_drag_commits_once_and_undoes() {
             &mut a,
             vec![egui::Event::PointerMoved(start), button(start, true)],
         );
-        assert_eq!(a.drag.as_ref().unwrap().vertex, None);
+        let drag = a
+            .drag
+            .as_ref()
+            .unwrap_or_else(|| panic!("whole drag not started for contour {id} at {anchor:?}"));
+        assert_eq!((drag.id, drag.vertex, drag.edge), (id, None, None));
         frame(&ctx, &mut a, vec![egui::Event::PointerMoved(middle)]);
         frame(&ctx, &mut a, vec![egui::Event::PointerMoved(end)]);
         assert_eq!(a.history.len(), history);

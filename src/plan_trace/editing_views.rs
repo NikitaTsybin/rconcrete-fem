@@ -572,15 +572,15 @@ impl App {
                     r.context_menu(|ui| {
                         if ui.button("Открыть вид").clicked() {
                             open = Some(v.id);
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Свойства").clicked() {
                             edit = Some(v.id);
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Удалить вид").clicked() {
                             remove = Some(v.id);
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }
@@ -628,7 +628,7 @@ impl App {
         let mut activate = false;
         let mut underlay_changes = vec![];
         egui::Window::new("Свойства вида")
-            .id(egui::Id::new("editing_view_properties"))
+            .id(egui::Id::unique("editing_view_properties"))
             .open(&mut opened)
             .resizable(false)
             .order(egui::Order::Foreground)

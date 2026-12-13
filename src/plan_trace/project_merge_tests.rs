@@ -48,15 +48,7 @@ fn project_merge_matches_ordinal_and_remaps_slab_hole_and_properties() {
     incoming.contours = vec![plate, hole];
     incoming.building.contour_floors = BTreeMap::from([(1, 7), (2, 7)]);
     incoming.sync_stiffness_sources();
-    let property = incoming.stiffnesses.assignments[&1];
-    incoming
-        .stiffnesses
-        .entries
-        .get_mut(&property)
-        .unwrap()
-        .material
-        .thickness_mm = 450.;
-
+    incoming.stiffnesses.plate_thickness_mm.insert(1, 450.);
     let mut current = App::new_project();
     current.project_path = Some("current.slab.zip".into());
     current.building.floors = vec![floor(3, 5000.), floor(1, 0.)];
@@ -144,6 +136,7 @@ fn project_merge_remaps_cases_in_loads_and_combinations_as_one_undo() {
         id: 1,
         name: "Ветер РСН".into(),
         coefficients: BTreeMap::from([(1, 0.8)]),
+        fixed_variant: None,
     }];
     let mut load = slab(1, "Ветер X");
     load.kind = Kind::LoadArea;

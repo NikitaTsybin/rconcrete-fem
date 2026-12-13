@@ -314,10 +314,10 @@ impl App {
         let mut open = true;
         let mut action = 0;
         egui::Window::new("Сетка осей")
-            .id(egui::Id::new("axis_grid_window"))
+            .id(egui::Id::unique("axis_grid_window"))
             .open(&mut open)
             .default_width(640.)
-            .default_pos(ctx.screen_rect().center() - egui::vec2(320., 250.))
+            .default_pos(ctx.content_rect().center() - egui::vec2(320., 250.))
             .collapsible(false)
             .resizable(true)
             .vscroll(true)

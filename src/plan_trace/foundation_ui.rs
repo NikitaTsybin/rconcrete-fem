@@ -27,7 +27,7 @@ impl App {
                 self.foundation_point_target = Some(id);
                 self.selected = Some(id);
                 self.status = "Укажите точку внутри основания. Esc — отменить".into();
-                ui.close_menu();
+                ui.close();
             }
         }
     }
@@ -420,7 +420,8 @@ mod integration_tests {
         let ctx = egui::Context::default();
         for show in [false, true] {
             app.show_load_values = show;
-            let out = ctx.run(
+            let out = crate::plan_trace::headless::pass(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(rect),
                     ..Default::default()
@@ -782,7 +783,7 @@ impl App {
         for hit in hits.iter().filter(|h| h.internal) {
             let response = ui.interact(
                 Rect::from_center_size(hit.at, egui::vec2(16., 16.)),
-                egui::Id::new(("foundation_internal_point", hit.id, hit.index)),
+                egui::Id::unique(("foundation_internal_point", hit.id, hit.index)),
                 egui::Sense::click(),
             );
             menu_busy |= response
@@ -796,7 +797,7 @@ impl App {
                         .clicked()
                     {
                         remove = Some((hit.id, hit.index));
-                        ui.close_menu();
+                        ui.close();
                     }
                 })
                 .is_some();
@@ -913,7 +914,7 @@ impl App {
         let mut accept = false;
         let mut cancel = false;
         egui::Window::new("Коэффициент постели C1")
-            .id(egui::Id::new("foundation_value_editor"))
+            .id(egui::Id::unique("foundation_value_editor"))
             .default_pos(edit.at)
             .collapsible(false)
             .resizable(false)

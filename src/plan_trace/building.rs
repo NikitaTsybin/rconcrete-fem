@@ -874,6 +874,15 @@ impl App {
         self.stiffnesses
             .assignments
             .retain(|cid, _| !ids.contains(cid));
+        self.stiffnesses
+            .plate_thickness_mm
+            .retain(|cid, _| !ids.contains(cid));
+        self.stiffnesses
+            .contour_materials
+            .retain(|cid, _| !ids.contains(cid));
+        self.stiffnesses
+            .contour_designs
+            .retain(|cid, _| !ids.contains(cid));
         self.building.floors.retain(|f| f.id != id);
         self.building.renumber_auto_names();
         self.building.hidden_floors.remove(&id);
@@ -993,15 +1002,15 @@ impl App {
                                 row.context_menu(|ui| {
                                     if ui.button("Сделать активным").clicked() {
                                         chosen = f.id;
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui.button("Показать").clicked() {
                                         floor_visibility_action = Some((f.id, true));
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui.button("Скрыть").clicked() {
                                         floor_visibility_action = Some((f.id, false));
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 });
                                 let name = ui.add_enabled(
@@ -1011,15 +1020,15 @@ impl App {
                                 name.context_menu(|ui| {
                                     if ui.button("Сделать активным").clicked() {
                                         chosen = f.id;
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui.button("Показать").clicked() {
                                         floor_visibility_action = Some((f.id, true));
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui.button("Скрыть").clicked() {
                                         floor_visibility_action = Some((f.id, false));
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 });
                             });
@@ -1733,48 +1742,58 @@ impl App {
                     && (self.selected_result().is_some() || self.punching_view.is_some()))
         }) {
             if let Some(c) = self.view_contour(id) {
-                egui::show_tooltip_at_pointer(
-                    ui.ctx(),
-                    egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("source_3d_tooltip")),
-                    egui::Id::new(("source_3d_object", id)),
-                    |ui| {
-                        ui.label(format!("{} · {}", c.kind.label(), c.id));
-                        if c.kind == Kind::Axis {
-                            ui.label(format!(
-                                "Общие оси проекта · Z={} мм",
-                                self.display_text.number(self.source_heights(c)[0])
-                            ));
-                        } else if self.building.enabled {
-                            let floor = self.building.floor(self.building.owner(c.id));
-                            ui.label(format!(
-                                "Этаж: {} · Z={} мм",
-                                floor.name,
-                                self.display_text.number(floor.elevation_mm)
-                            ));
-                        }
-                        if !c.name.is_empty() {
-                            ui.label(&c.name);
-                        }
-                        if let Some(entry) = self
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    egui::Id::unique(("source_3d_object", id)),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(format!("{} · {}", c.kind.label(), c.id));
+                    if c.kind == Kind::Axis {
+                        ui.label(format!(
+                            "Общие оси проекта · Z={} мм",
+                            self.display_text.number(self.source_heights(c)[0])
+                        ));
+                    } else if self.building.enabled {
+                        let floor = self.building.floor(self.building.owner(c.id));
+                        ui.label(format!(
+                            "Этаж: {} · Z={} мм",
+                            floor.name,
+                            self.display_text.number(floor.elevation_mm)
+                        ));
+                    }
+                    if !c.name.is_empty() {
+                        ui.label(&c.name);
+                    }
+                    if let Some(entry) = self
+                        .stiffnesses
+                        .assignments
+                        .get(&id)
+                        .and_then(|id| self.stiffnesses.entries.get(id))
+                    {
+                        ui.label(format!("Сечение · {}", entry.name));
+                    } else if let Some(h) = self.stiffnesses.plate_thickness_mm.get(&c.id) {
+                        ui.label(format!("Толщина · {h} мм"));
+                        if let Some(m) = self
                             .stiffnesses
-                            .assignments
-                            .get(&id)
-                            .and_then(|id| self.stiffnesses.entries.get(id))
+                            .material_id(c.id)
+                            .and_then(|i| self.stiffnesses.elastic.get(&i))
                         {
-                            ui.label(format!("Жёсткость: {}", entry.name));
-                            if let Some(value) = self.schema_hover(c.id) {
-                                ui.label(value);
-                            }
+                            ui.label(&m.name);
                         }
-                        if candidates.len() > 1 {
-                            ui.weak(format!(
-                                "{} / {} · Tab / Shift+Tab",
-                                self.spatial.hover_index + 1,
-                                candidates.len()
-                            ));
-                        }
-                    },
-                );
+                    }
+                    if let Some(value) = self.schema_hover(c.id) {
+                        ui.label(value);
+                    }
+                    if candidates.len() > 1 {
+                        ui.weak(format!(
+                            "{} / {} · Tab / Shift+Tab",
+                            self.spatial.hover_index + 1,
+                            candidates.len()
+                        ));
+                    }
+                });
             }
         }
         let hover = underlay_hit.map(|h| h.0);
@@ -1950,6 +1969,7 @@ mod tests {
                 faces: Default::default(),
                 edges: Default::default(),
                 direction_labels: vec![],
+                slab_cuts: vec![],
             }),
         ));
         app.history.push(originals.clone());
@@ -2063,14 +2083,15 @@ mod tests {
         }
         let ctx = egui::Context::default();
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         let (rect, response) = ui.allocate_exact_size(
                             ui.available_size(),
                             egui::Sense::click_and_drag(),

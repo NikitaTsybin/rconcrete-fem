@@ -69,12 +69,16 @@ pub(super) struct State {
     columns: [Option<Rect>; 2],
     below: [Option<Rect>; 2],
     split_ratios: [[Option<f32>; 2]; 2],
-    pub(super) column_reserve: f32,
+    column_widths: [f32; 2],
     headers: [Option<Header>; 2],
     grab: Option<Grab>,
     drag: Option<Drag>,
 }
 impl State {
+    pub(super) fn column_reserve(&self) -> f32 {
+        self.column_widths.iter().sum()
+    }
+
     pub(super) fn docked(&self, inspector: Inspector) -> bool {
         self.locations[inspector as usize] != Location::Floating
     }
@@ -254,12 +258,12 @@ impl State {
             }
             ctx.request_repaint();
         } else if let Some((_, rect)) = target {
-            let rect = rect.intersect(ctx.screen_rect()).shrink(2.);
+            let rect = rect.intersect(ctx.content_rect()).shrink(2.);
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Tooltip,
-                egui::Id::new("inspector_dock_target"),
+                egui::Id::unique("inspector_dock_target"),
             ));
-            let color = ctx.style().visuals.selection.stroke.color;
+            let color = ctx.global_style().visuals.selection.stroke.color;
             painter.rect_filled(rect, 3., color.gamma_multiply(0.22));
             painter.rect_stroke(
                 rect,
@@ -270,14 +274,14 @@ impl State {
         } else if self.docked(drag.inspector) {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Tooltip,
-                egui::Id::new("inspector_dock_drag"),
+                egui::Id::unique("inspector_dock_drag"),
             ));
             painter.text(
                 drag.point + egui::vec2(12., 12.),
                 egui::Align2::LEFT_TOP,
                 drag.inspector.title(),
-                egui::TextStyle::Button.resolve(&ctx.style()),
-                ctx.style().visuals.text_color(),
+                egui::TextStyle::Button.resolve(&ctx.global_style()),
+                ctx.global_style().visuals.text_color(),
             );
         }
     }
@@ -333,43 +337,66 @@ impl App {
             })
             .collect()
     }
-    pub(super) fn prepare_inspector_docks(&mut self, ctx: &egui::Context) {
+    pub(super) fn prepare_inspector_docks(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
         self.inspector_dock.track_drag(ctx);
         self.inspector_dock.sidebars = [None; 2];
         self.inspector_dock.columns = [None; 2];
         self.inspector_dock.below = [None; 2];
-        let columns = Side::ALL
-            .into_iter()
-            .filter(|&side| {
-                side.open(self) && !self.inspectors_at(Location::Beside(side)).is_empty()
-            })
-            .count();
-        let requested = MIN_COLUMN_WIDTH * columns as f32;
+        // A collapsed sidebar has no lower pane. Keep its inspectors in a
+        // separate column without changing their saved docking locations.
+        let required = Side::ALL.map(|side| {
+            !side.open(self)
+                && (!self.inspectors_at(Location::Beside(side)).is_empty()
+                    || !self.inspectors_at(Location::Below(side)).is_empty())
+        });
+        let beside = Side::ALL
+            .map(|side| side.open(self) && !self.inspectors_at(Location::Beside(side)).is_empty());
+        let count = required.iter().filter(|&&v| v).count() as f32;
         let main =
             (if self.left_open { 280. } else { 36. }) + if self.right_open { 340. } else { 36. };
-        let spare = ctx.available_rect().width() - main - reserved_canvas_width(ctx);
-        self.inspector_dock.column_reserve = if requested <= spare { requested } else { 0. };
+        let space = root.available_rect_before_wrap().width() - reserved_canvas_width(ctx);
+        let fit_beside = space - main
+            >= MIN_COLUMN_WIDTH * (count + beside.iter().filter(|&&v| v).count() as f32);
+        let width = ((space - 72.) / count.max(1.)).clamp(0., MIN_COLUMN_WIDTH);
+        self.inspector_dock.column_widths = std::array::from_fn(|i| {
+            if required[i] || (beside[i] && fit_beside) {
+                width
+            } else {
+                0.
+            }
+        });
     }
-    pub(super) fn inspector_columns(&mut self, ctx: &egui::Context) {
-        if self.inspector_dock.column_reserve == 0. {
-            return;
-        }
-        let mut unallocated = self.inspector_dock.column_reserve;
+    pub(super) fn inspector_columns(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
+        let mut unallocated = self.inspector_dock.column_reserve();
         for side in Side::ALL {
-            let inspectors = self.inspectors_at(Location::Beside(side));
-            if inspectors.is_empty() || !side.open(self) {
+            let min_width = self.inspector_dock.column_widths[side as usize];
+            if min_width == 0. {
                 continue;
             }
-            unallocated -= MIN_COLUMN_WIDTH;
+            unallocated -= min_width;
+            let mut inspectors = self.inspectors_at(Location::Beside(side));
+            let below = inspectors.is_empty();
+            if !side.open(self) {
+                inspectors.extend(self.inspectors_at(Location::Below(side)));
+            }
+            if inspectors.is_empty() {
+                continue;
+            }
             let panel = match side {
-                Side::Left => egui::SidePanel::left("left_inspector_dock"),
-                Side::Right => egui::SidePanel::right("right_inspector_dock"),
+                Side::Left => egui::Panel::left("left_inspector_dock"),
+                Side::Right => egui::Panel::right("right_inspector_dock"),
             };
-            let available = ctx.available_rect().width() - reserved_canvas_width(ctx) - unallocated;
+            let available = root.available_rect_before_wrap().width()
+                - reserved_canvas_width(ctx)
+                - unallocated;
             let rect = panel
-                .default_width(305.)
-                .width_range(MIN_COLUMN_WIDTH..=available.max(MIN_COLUMN_WIDTH))
-                .show(ctx, |ui| self.inspector_stack(ui, &inspectors, side, false))
+                .default_size(305.)
+                .size_range(min_width..=available.max(min_width))
+                .show(root, |ui| {
+                    self.inspector_stack(ui, &inspectors, side, below)
+                })
                 .response
                 .rect;
             self.inspector_dock.columns[side as usize] = Some(rect);
@@ -377,7 +404,7 @@ impl App {
     }
     pub(super) fn below_inspectors(&mut self, ui: &mut egui::Ui, side: Side) {
         let mut inspectors = self.inspectors_at(Location::Below(side));
-        if self.inspector_dock.column_reserve == 0. {
+        if self.inspector_dock.column_widths[side as usize] == 0. {
             inspectors.extend(self.inspectors_at(Location::Beside(side)));
         }
         if inspectors.is_empty() {
@@ -392,11 +419,11 @@ impl App {
         } else {
             "right_inspectors_below"
         };
-        let rect = egui::TopBottomPanel::bottom(id)
+        let rect = egui::Panel::bottom(id)
             .resizable(true)
-            .default_height(available * 0.38)
-            .height_range(65. ..=(available * 0.7).max(65.))
-            .show_inside(ui, |ui| self.inspector_stack(ui, &inspectors, side, true))
+            .default_size(available * 0.38)
+            .size_range(65. ..=(available * 0.7).max(65.))
+            .show(ui, |ui| self.inspector_stack(ui, &inspectors, side, true))
             .response
             .rect;
         self.inspector_dock.below[side as usize] = Some(rect);
@@ -442,7 +469,7 @@ impl App {
                         }
                     }
                     if ui.small_button("Отцепить").clicked() {
-                        let pos = ui.ctx().screen_rect().center() - egui::vec2(180., 140.);
+                        let pos = ui.ctx().content_rect().center() - egui::vec2(180., 140.);
                         self.inspector_dock.detach(inspector, pos);
                         ui.ctx().request_repaint();
                     }
@@ -482,6 +509,81 @@ mod tests {
         }
     }
 
+    fn layout(app: &mut App, ctx: &egui::Context, width: f32) -> egui::FullOutput {
+        let mut raw = input(vec![]);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 900.)));
+        crate::plan_trace::headless::ui(&ctx, raw, |root| {
+            let ctx = &root.ctx().clone();
+            app.prepare_inspector_docks(root);
+            app.sidebar(root);
+            app.right_sidebar(root);
+            app.inspector_columns(root);
+            assert!(root.available_rect_before_wrap().width() >= reserved_canvas_width(ctx) - 1.);
+        })
+    }
+
+    #[test]
+    fn collapsing_either_sidebar_keeps_both_inspectors_and_restores_their_slots() {
+        for side in Side::ALL {
+            let beside = Location::Beside(side);
+            let below = Location::Below(side);
+            for slots in [[beside, beside], [below, below], [beside, below]] {
+                let ctx = egui::Context::default();
+                let mut app = App::new_project();
+                app.properties.open = true;
+                app.drawing_flags_open = true;
+                app.inspector_dock.locations = slots;
+                let i = side as usize;
+                for open in [true, false, true] {
+                    app.left_open = side != Side::Left || open;
+                    app.right_open = side != Side::Right || open;
+                    layout(&mut app, &ctx, 1500.);
+                    let frame = layout(&mut app, &ctx, 1500.);
+                    assert!(app.inspector_dock.locations == slots);
+                    assert_eq!(
+                        app.inspector_dock.columns[i].is_some(),
+                        !open || slots.contains(&beside)
+                    );
+                    assert_eq!(
+                        app.inspector_dock.below[i].is_some(),
+                        open && slots.contains(&below)
+                    );
+                    assert_eq!(
+                        frame
+                            .shapes
+                            .iter()
+                            .filter(|s| matches!(&s.shape,
+                                egui::Shape::Text(t) if t.galley.text()=="Отцепить"
+                            ))
+                            .count(),
+                        2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_view_keeps_a_collapsed_sides_dock_and_wraps_the_opposite_column() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_project();
+        app.properties.open = true;
+        app.drawing_flags_open = true;
+        app.inspector_dock.locations = [Location::Below(Side::Left), Location::Beside(Side::Right)];
+        app.left_open = false;
+        app.right_open = true;
+        layout(&mut app, &ctx, 820.);
+        assert!(app.inspector_dock.columns[0].is_some());
+        assert!(app.inspector_dock.below[1].is_some());
+        app.right_open = false;
+        layout(&mut app, &ctx, 820.);
+        assert!(app.inspector_dock.columns.iter().all(Option::is_some));
+        app.properties.open = false;
+        layout(&mut app, &ctx, 820.);
+        assert!(app.inspector_dock.columns[0].is_none());
+        assert!(app.inspector_dock.columns[1].is_some());
+    }
+
     #[test]
     fn docked_headers_drag_out_of_both_kinds_of_dock() {
         for (inspector, location) in [
@@ -494,17 +596,18 @@ mod tests {
             state.locations[index] = location;
             let mut frame = |events| {
                 let mut header = Rect::NOTHING;
-                let _ = ctx.run(input(events), |ctx| {
+                let _ = crate::plan_trace::headless::ui(&ctx, input(events), |root| {
+                    let ctx = &root.ctx().clone();
                     state.track_drag(ctx);
                     let side = match location {
                         Location::Below(side) | Location::Beside(side) => side,
                         Location::Floating => unreachable!(),
                     };
                     let sidebar = match side {
-                        Side::Left => egui::SidePanel::left("test_sidebar"),
-                        Side::Right => egui::SidePanel::right("test_sidebar"),
+                        Side::Left => egui::Panel::left("test_sidebar"),
+                        Side::Right => egui::Panel::right("test_sidebar"),
                     };
-                    let sidebar = sidebar.exact_width(260.).show(ctx, |ui| {
+                    let sidebar = sidebar.exact_size(260.).show(root, |ui| {
                         let mut add_header = |ui: &mut egui::Ui| {
                             let label = ui.add(
                                 egui::Label::new(inspector.title()).sense(egui::Sense::drag()),
@@ -513,15 +616,15 @@ mod tests {
                             state.docked_header(inspector, &label);
                         };
                         if matches!(location, Location::Below(_)) {
-                            egui::TopBottomPanel::bottom("test_lower")
-                                .exact_height(260.)
-                                .show_inside(ui, add_header);
+                            egui::Panel::bottom("test_lower")
+                                .exact_size(260.)
+                                .show(ui, add_header);
                         } else {
                             add_header(ui);
                         }
                     });
                     state.sidebar(side, sidebar.response.rect);
-                    egui::CentralPanel::default().show(ctx, |_| {});
+                    egui::CentralPanel::default().show(root, |_| {});
                     state.finish(ctx);
                 });
                 header.center()
@@ -549,8 +652,8 @@ mod tests {
         let mut saved_ratio = None;
         let mut frame = |events| {
             let mut rects = [Rect::NOTHING; 2];
-            let _ = ctx.run(input(events), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::plan_trace::headless::ui(&ctx, input(events), |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     rects = split_inspector_stack(
                         ui,
                         ui.available_rect_before_wrap(),
@@ -584,11 +687,11 @@ mod tests {
         app.drawing_flags_open = true;
         app.inspector_dock.locations = [Location::Beside(Side::Left); 2];
         let mut frame = |events| {
-            ctx.run(input(events), |ctx| {
+            crate::plan_trace::headless::ui(&ctx, input(events), |root| {
                 let inspectors = app.inspectors_at(Location::Beside(Side::Left));
-                egui::SidePanel::left("test_inspectors")
-                    .exact_width(MIN_COLUMN_WIDTH)
-                    .show(ctx, |ui| {
+                egui::Panel::left("test_inspectors")
+                    .exact_size(MIN_COLUMN_WIDTH)
+                    .show(root, |ui| {
                         app.inspector_stack(ui, &inspectors, Side::Left, false);
                     });
             })

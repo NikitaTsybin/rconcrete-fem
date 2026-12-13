@@ -3,6 +3,8 @@ use crate::plan_trace::stiffness::{Family, Library};
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Choice {
+    #[serde(default)]
+    thickness_mm: Option<f64>,
     section: Option<u64>,
     material: Option<u64>,
 }
@@ -11,6 +13,14 @@ struct Choice {
 pub(super) struct Choices([Choice; 4]);
 
 impl Choices {
+    pub(super) fn migrate_plates(&mut self, library: &Library) {
+        for family in [Family::Slab, Family::Wall] {
+            let c = &mut self.0[family as usize];
+            if let Some(entry) = c.section.take().and_then(|id| library.entries.get(&id)) {
+                c.thickness_mm = Some(entry.material.thickness_mm);
+            }
+        }
+    }
     fn resolve(&mut self, family: Family, library: &Library) -> &mut Choice {
         let saved = &mut self.0[family as usize];
         let sections = || {
@@ -19,7 +29,15 @@ impl Choices {
                 .iter()
                 .filter(|(_, e)| e.family.section_family() == family.section_family())
         };
-        if saved.section.is_none() {
+        if family.is_plate() {
+            saved.section = None;
+            saved.thickness_mm = Some(
+                saved
+                    .thickness_mm
+                    .filter(|x| x.is_finite() && *x > 0.)
+                    .unwrap_or(200.),
+            );
+        } else if saved.section.is_none() {
             saved.section = sections()
                 .find(|(_, e)| e.family == family)
                 .or_else(|| sections().next())
@@ -55,7 +73,12 @@ impl App {
                 self.material_combo(ui, ("sketch_material", family as usize), &mut material);
                 choice.material = Some(material);
             } else {
-                ui.weak("По сечению");
+                ui.weak("По умолчанию");
+            }
+            if let Some(h) = &mut choice.thickness_mm {
+                ui.label("Толщина, мм");
+                ui.add(egui::DragValue::new(h).range(0.001..=f64::MAX).speed(1.));
+                return;
             }
             ui.label("Сечение");
             egui::ComboBox::from_id_salt(("sketch_section", family as usize))
@@ -81,7 +104,9 @@ impl App {
             return;
         };
         let choice = *self.sketch_sections.resolve(family, &self.stiffnesses);
-        if let Some(section) = choice.section {
+        if let Some(h) = choice.thickness_mm {
+            self.stiffnesses.plate_thickness_mm.insert(id, h);
+        } else if let Some(section) = choice.section {
             self.stiffnesses.assignments.insert(id, section);
         }
         if let Some(material) = choice.material {
@@ -106,15 +131,17 @@ mod tests {
             .unwrap()
             .primary
             .e_mpa = 17_000.;
-        let chosen_section = app.stiffnesses.add_default_section(false);
-        let temporary_section = app.stiffnesses.add_default_section(true);
+        let chosen_section = app.stiffnesses.add_bar_section();
+        let temporary_section = app.stiffnesses.add_bar_section();
         let temporary_material = app.stiffnesses.add_material(None);
         app.sketch_sections.0[Family::Column as usize] = Choice {
+            thickness_mm: None,
             section: Some(chosen_section),
             material: Some(alternate),
         };
         app.sketch_sections.0[Family::Wall as usize] = Choice {
-            section: Some(temporary_section),
+            thickness_mm: Some(270.),
+            section: None,
             material: Some(temporary_material),
         };
         app.stiffnesses.entries.remove(&temporary_section);
@@ -136,7 +163,7 @@ mod tests {
         app.sketch_click([3000., 1000.], false);
         app.finish();
         let wall = app.contours[1].id;
-        assert_eq!(app.stiffnesses.assignments[&wall], 1);
+        assert_eq!(app.stiffnesses.plate_thickness_mm[&wall], 270.);
         assert_eq!(app.stiffnesses.material_id(wall), Some(first_material));
         let project = app.project_snapshot();
         let mut restored = App::new_project();

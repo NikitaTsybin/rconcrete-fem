@@ -2,14 +2,14 @@
 use super::*;
 
 fn choice_id() -> egui::Id {
-    egui::Id::new("mobile_view_choice")
+    egui::Id::unique("mobile_view_choice")
 }
 pub(super) fn choose(ctx: &egui::Context, value: bool) {
     ctx.data_mut(|d| d.insert_temp(choice_id(), value));
     ctx.request_repaint();
 }
 fn device(ctx: &egui::Context) -> bool {
-    let key = egui::Id::new("mobile_touch_device");
+    let key = egui::Id::unique("mobile_touch_device");
     if let Some(value) = ctx.data(|d| d.get_temp::<bool>(key)) {
         return value;
     }
@@ -27,7 +27,7 @@ fn device(ctx: &egui::Context) -> bool {
 pub(super) fn compact(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(choice_id()))
         .unwrap_or_else(|| {
-            let size = ctx.screen_rect().size();
+            let size = ctx.content_rect().size();
             (size.x <= 900. || size.x <= 1400. && size.y <= 600.)
                 && (device(ctx) || ctx.input(|i| i.has_touch_screen()))
         })
@@ -40,18 +40,20 @@ mod tests {
     fn compact_view_fits_portrait_landscape_and_keeps_choice_when_reopening_project() {
         for size in [egui::vec2(390., 844.), egui::vec2(844., 390.)] {
             let ctx = egui::Context::default();
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("mobile_touch_device"), true));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mobile_touch_device"), true));
             let mut app = App::new_project();
             app.status = "Очень длинное сообщение состояния ".repeat(25);
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     ..Default::default()
                 },
-                |ctx| {
+                |root| {
+                    let ctx = &root.ctx().clone();
                     assert!(app.prepare_mobile_view(ctx));
-                    app.mobile_view_bar(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    app.mobile_view_bar(root);
+                    egui::CentralPanel::default().show(root, |ui| {
                         let r = ui.available_rect_before_wrap();
                         assert!(r.width() >= size.x - 20.);
                         assert!(r.height() >= size.y - 160.);
@@ -67,7 +69,8 @@ mod tests {
             );
         }
         let ctx = egui::Context::default();
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440., 900.))),
                 ..Default::default()
@@ -79,7 +82,7 @@ mod tests {
 impl App {
     pub(super) fn prepare_mobile_view(&mut self, ctx: &egui::Context) -> bool {
         let compact = compact(ctx);
-        let key = egui::Id::new("mobile_view_entered");
+        let key = egui::Id::unique("mobile_view_entered");
         let before = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
         if compact && !before {
             self.cancel();
@@ -99,8 +102,9 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(key, compact));
         compact
     }
-    pub(super) fn mobile_view_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("mobile_view_bar").show(ctx, |ui| {
+    pub(super) fn mobile_view_bar(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
+        egui::Panel::top("mobile_view_bar").show(root, |ui| {
             ui.spacing_mut().interact_size.y = 36.;
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -120,7 +124,7 @@ impl App {
                     ui.separator();
                     if ui.button("Флаги рисования").clicked() {
                         self.drawing_flags_open = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.checkbox(&mut self.show_loads, "Нагрузки").changed() {
                         self.invalidate_scene_buffers();

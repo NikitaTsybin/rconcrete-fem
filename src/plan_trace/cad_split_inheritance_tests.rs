@@ -52,9 +52,11 @@ fn fixture(kind: Kind, free: bool) -> App {
         });
     }
     if kind != Kind::LoadLine {
-        app.stiffnesses
-            .assignments
-            .insert(1, if kind == Kind::Beam { 3 } else { 2 });
+        if kind == Kind::Beam {
+            app.stiffnesses.assignments.insert(1, 3);
+        } else {
+            app.stiffnesses.plate_thickness_mm.insert(1, 275.);
+        }
         app.sync_stiffness_sources();
         let mut material = app.stiffnesses.elastic.values().next().unwrap().clone();
         material.name = "Особый материал".into();
@@ -151,6 +153,10 @@ fn split_inherits_all_object_properties_assignments_and_three_storeys_without_du
             }
             assert_eq!(c, &inherited, "{kind:?}, free={free}");
             if kind != Kind::LoadLine {
+                assert_eq!(
+                    app.stiffnesses.plate_thickness_mm.get(&c.id),
+                    library.plate_thickness_mm.get(&source.id)
+                );
                 assert_eq!(
                     app.stiffnesses.assignments.get(&c.id),
                     library.assignments.get(&source.id)

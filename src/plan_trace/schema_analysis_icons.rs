@@ -20,7 +20,7 @@ pub(super) fn button(ui: &mut egui::Ui, mode: Option<Mode>, selected: bool) -> b
                     .selected(selected),
             );
             response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
+                egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
             });
             paint(ui, response.rect, mode);
             ui.label(label);

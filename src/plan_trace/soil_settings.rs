@@ -213,7 +213,7 @@ impl App {
                     .context_menu(|ui| {
                         if ui.button("Редактировать").clicked() {
                             action = Some(EditorExit::Switch(i));
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 });

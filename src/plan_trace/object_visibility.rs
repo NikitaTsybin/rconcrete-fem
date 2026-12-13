@@ -581,7 +581,7 @@ impl App {
             if ui.button("Изолировать выделенное").clicked() {
                 if selected_fe {
                     self.fragment_selected_fe(true);
-                    ui.close_menu();
+                    ui.close();
                     return;
                 }
                 self.view_visibility.contours.extend(
@@ -615,20 +615,20 @@ impl App {
                     }
                 }
                 self.view_visibility_changed();
-                ui.close_menu();
+                ui.close();
                 return;
             }
             if ui.button("Скрыть выделенное").clicked() {
                 if selected_fe {
                     self.fragment_selected_fe(false);
-                    ui.close_menu();
+                    ui.close();
                     return;
                 }
                 self.view_visibility.contours.extend(selected);
                 self.view_visibility.underlays.extend(underlays);
                 self.view_visibility.dimensions.extend(dimensions);
                 self.view_visibility_changed();
-                ui.close_menu();
+                ui.close();
                 return;
             }
         }
@@ -644,7 +644,7 @@ impl App {
                     ..State::default()
                 };
                 self.view_visibility_changed();
-                ui.close_menu();
+                ui.close();
             }
         }
         ui.separator();

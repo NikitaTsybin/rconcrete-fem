@@ -72,7 +72,8 @@ fn plan_load_glyphs_distinguish_axial_forces_and_all_moment_axes() {
     let ctx = egui::Context::default();
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
     let frame = |app: &App| {
-        ctx.run(
+        crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(rect),
                 ..Default::default()
@@ -80,7 +81,7 @@ fn plan_load_glyphs_distinguish_axial_forces_and_all_moment_axes() {
             |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Middle,
-                    egui::Id::new("plan_load_glyphs"),
+                    egui::Id::unique("plan_load_glyphs"),
                 ));
                 app.draw_loads(&painter, app.camera, rect);
             },
@@ -935,17 +936,18 @@ fn expanded_materials_do_not_grow_the_sidebar_across_frames() {
         ctx.memory_mut(|m| m.set_everything_is_visible(true));
         let mut widths = Vec::new();
         for i in 0..30 {
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200., 800.))),
                     time: Some(i as f64 / 60.),
                     ..Default::default()
                 },
-                |ctx| {
-                    let panel = egui::SidePanel::left("qa_material_panel")
-                        .default_width(300.)
-                        .max_width(700.)
-                        .show(ctx, |ui| app.stiffness_controls(ui));
+                |root| {
+                    let panel = egui::Panel::left("qa_material_panel")
+                        .default_size(300.)
+                        .max_size(700.)
+                        .show(root, |ui| app.stiffness_controls(ui));
                     widths.push(panel.response.rect.width());
                 },
             );

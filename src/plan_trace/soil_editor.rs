@@ -764,11 +764,11 @@ impl App {
         }
     }
 
-    pub(in crate::plan_trace) fn soil_editor_sidebars(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("soil_editor_left")
-            .default_width(325.)
-            .min_width(260.)
-            .show(ctx, |ui| {
+    pub(in crate::plan_trace) fn soil_editor_sidebars(&mut self, root: &mut egui::Ui) {
+        egui::Panel::left("soil_editor_left")
+            .default_size(325.)
+            .min_size(260.)
+            .show(root, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if ui
                         .add_enabled(
@@ -784,10 +784,10 @@ impl App {
                     }
                 });
             });
-        egui::SidePanel::right("soil_editor_right")
-            .default_width(325.)
-            .min_width(250.)
-            .show(ctx, |ui| {
+        egui::Panel::right("soil_editor_right")
+            .default_size(325.)
+            .min_size(250.)
+            .show(root, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let Some(editor) = &mut self.soil_view.editor else {
                         return;
@@ -934,7 +934,7 @@ impl App {
         let Some(action) = self.soil_view.editor_prompt else {
             return;
         };
-        egui::Modal::new(egui::Id::new("close_ground_editor")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("close_ground_editor")).show(ctx, |ui| {
             ui.heading("Сохранить изменения модели грунта?");
             ui.horizontal(|ui| {
                 if ui.button("Сохранить в проект").clicked() && self.save_ground_editor()

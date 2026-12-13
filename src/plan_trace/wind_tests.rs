@@ -295,7 +295,7 @@ fn receiver_property_is_persistent_opt_in_and_linked_without_invalidating_the_me
     app.property_apply(
         &[PropertyItem::Contour(1)],
         Change::ReceivesWind(true),
-        egui::Id::new("receives_wind"),
+        egui::Id::unique("receives_wind"),
     );
     app.sync_building_objects();
     assert!(app.contours.iter().all(|c| c.placement.receives_wind));

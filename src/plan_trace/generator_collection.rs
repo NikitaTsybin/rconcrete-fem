@@ -227,7 +227,7 @@ impl App {
                             }
                             let _ = self.generator.activate(id);
                             self.cancel();
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }

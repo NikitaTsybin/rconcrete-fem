@@ -108,7 +108,7 @@ mod wall_opening_project_tests {
         app.property_apply(
             &[object_properties::Item::Contour(id)],
             object_properties::Change::WallOpeningBottom(300.),
-            egui::Id::new("bottom"),
+            egui::Id::unique("bottom"),
         );
         app.selection_filter[14] = false;
         let mut project = app.project_snapshot();
@@ -152,7 +152,7 @@ pub(super) fn contour_tree_menu(
             .clicked()
         {
             *selection = Some(ids.collect());
-            ui.close_menu();
+            ui.close();
         }
     });
 }
@@ -253,6 +253,8 @@ struct Settings {
     load_units: ForceUnits,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     load_table_filters: Vec<load_table::Filter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stiffness_table_filters: Vec<stiffness_table::Filter>,
     gravity: f64,
     new_load: Magnitude,
     active_load: u64,
@@ -383,7 +385,7 @@ impl Project {
         }) {
             return Err("Родительский и вложенный объекты находятся на разных этажах".into());
         }
-        if self.format != "mini-fem-slab-project" || self.version != 1 {
+        if self.format != "mini-fem-slab-project" || !matches!(self.version, 1 | 2) {
             return Err("Неподдерживаемый формат или версия проекта".into());
         }
         if self.saved_scales.len() > 100000 {
@@ -598,10 +600,41 @@ impl Project {
         if self.materials.keys().any(|id| !slab_ids.contains(id)) {
             return Err("Материал ссылается на отсутствующую плиту".into());
         }
+        if self.version == 2 && self.stiffnesses.is_none() {
+            return Err("В проекте отсутствуют назначения материалов и толщин".into());
+        }
+        if self.version == 1 && self.stiffnesses.is_none() {
+            for c in self
+                .contours
+                .iter()
+                .filter(|c| matches!(c.kind, Kind::Slab | Kind::Support))
+            {
+                let m = if c.kind == Kind::Slab {
+                    &self.materials
+                } else {
+                    &self.settings.support_height.materials
+                };
+                if !m.contains_key(&c.id) {
+                    return Err(format!(
+                        "{} {} — в архиве отсутствует толщина",
+                        c.kind.label(),
+                        c.id
+                    ));
+                }
+            }
+        }
         for id in slab_ids {
             self.materials.entry(id).or_default().validate()?;
         }
-        if let Some(library) = &self.stiffnesses {
+        if let Some(library) = &mut self.stiffnesses {
+            if self.version == 1 {
+                library.validate(&self.contours)?;
+                self.settings.sketch_sections.migrate_plates(library);
+                library.split_legacy_entries();
+            }
+            if library.entries.values().any(|e| e.family.is_plate()) {
+                return Err("Используйте толщину плиты или стены в свойствах объекта".into());
+            }
             library.validate(&self.contours)?;
         }
         if !(6..=crate::plan_trace::fem::FIELD_COUNT).contains(&self.scales.len()) {
@@ -776,7 +809,7 @@ impl Project {
     fn write(&mut self, path: &Path) -> Result<(), String> {
         crate::plan_trace::platform::write(path, self.write_archive()?).map_err(|e| e.to_string())
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32"))]
     fn write_archive(&mut self) -> Result<Vec<u8>, String> {
         self.validate_source()?;
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
@@ -1000,29 +1033,123 @@ mod tests {
         assert_eq!(b.support_height.columns[&b.contours[0].id].width_mm, 250.);
     }
     #[test]
+    #[ignore = "FEM_LEGACY_PROJECT points to a v1 archive"]
+    fn check_legacy_plate_assignments_after_roundtrip() {
+        let path = PathBuf::from(std::env::var_os("FEM_LEGACY_PROJECT").unwrap());
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let original: Project =
+            serde_json::from_reader(archive.by_name("project.json").unwrap()).unwrap();
+        assert_eq!(original.version, 1);
+        let old = original.stiffnesses.unwrap();
+        let mut app = App::default();
+        app.load_project_path(path.clone()).unwrap();
+        let mut snapshot = app.project_snapshot();
+        assert_eq!(snapshot.version, 2);
+        let mut restored = App::default();
+        restored
+            .apply_project(
+                Project::read_archive(snapshot.write_archive().unwrap()).unwrap(),
+                path,
+            )
+            .unwrap();
+        let lib = &restored.stiffnesses;
+        assert!(lib.entries.values().all(|e| !e.family.is_plate()));
+        let mut count = 0;
+        for c in original
+            .contours
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Slab | Kind::Support))
+        {
+            let id = c.id;
+            assert_eq!(
+                lib.plate_thickness_mm[&id],
+                old.entries[&old.assignments[&id]].material.thickness_mm
+            );
+            assert_eq!(lib.material_id(id), old.material_id(id), "material {id}");
+            assert_eq!(lib.design_id(id), old.design_id(id), "design {id}");
+            for variant in 0..=1 {
+                let a = old.resolved_entry_for(id, variant).unwrap();
+                let b = lib.resolved_entry_for(id, variant).unwrap();
+                assert_eq!(a.material, b.material, "material {id}");
+                assert_eq!(a.reinforcement, b.reinforcement, "design {id}");
+            }
+            count += 1;
+        }
+        assert_eq!(lib.plate_thickness_mm.len(), count);
+        println!("Checked {count} plate and wall assignments in both variants");
+    }
+    #[test]
+    fn legacy_plate_section_migrates_to_independent_thickness_and_keeps_fe_solution() {
+        use crate::plan_trace::{fem, meshing, stiffness::Library};
+        let mut app = App::default();
+        app.begin(Kind::Slab);
+        app.choose_tool(Tool::Rectangle);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 4000.], false);
+        for x in [0., 4000.] {
+            app.begin(Kind::Support);
+            app.choose_tool(Tool::Line);
+            app.sketch_click([x, 0.], false);
+            app.sketch_click([x, 4000.], false);
+            app.finish();
+        }
+        app.begin(Kind::LoadPoint);
+        app.sketch_click([2000., 2000.], false);
+        let mut p = app.project_snapshot();
+        p.version = 1;
+        let mut old = Library::legacy_fixture();
+        old.entries.get_mut(&1).unwrap().material.thickness_mm = 245.;
+        old.colors.insert(1, [10, 20, 30]);
+        for c in &p.contours {
+            if matches!(c.kind, Kind::Slab | Kind::Support) {
+                old.assignments
+                    .insert(c.id, if c.kind == Kind::Slab { 1 } else { 2 });
+            }
+        }
+        let mesh = meshing::generate(&p.contours, 500.).unwrap();
+        let solve = |app: &App, m: &BTreeMap<u64, Material>| {
+            let mut supports = app.support_height.clone();
+            supports.enabled = false;
+            fem::solve_with_support_height(
+                &mesh,
+                &app.contours,
+                m,
+                &app.load_cases,
+                app.gravity,
+                500.,
+                app.element_type,
+                &supports,
+            )
+            .unwrap()
+            .cases
+            .remove(0)
+        };
+        let before = solve(&app, &old.resolve(&p.contours, Kind::Slab));
+        p.stiffnesses = Some(old);
+        let mut reopened = App::default();
+        reopened.apply_project(p, "v1.slab.zip".into()).unwrap();
+        assert_eq!(reopened.stiffnesses.thickness_colors["245"], [10, 20, 30]);
+        let after = solve(&reopened, &reopened.materials);
+        assert!(before.w_mm.iter().any(|x| x.abs() > 1e-9));
+        assert_eq!(before.w_mm, after.w_mm);
+        assert_eq!(before.reaction_kn, after.reaction_kn);
+        assert_eq!(before.moments, after.moments);
+        let mut bad = reopened.project_snapshot();
+        bad.stiffnesses.as_mut().unwrap().plate_thickness_mm.clear();
+        assert!(bad.validate().is_err());
+    }
+    #[test]
     fn named_stiffnesses_migrate_legacy_and_roundtrip_shared_properties() {
         let mut a = sample();
         let mut legacy = a.project_snapshot();
+        legacy.version = 1;
         legacy.stiffnesses = None;
         let mut restored = App::default();
         restored
             .apply_project(legacy, PathBuf::from("legacy.slab.zip"))
             .unwrap();
         assert_eq!(restored.materials[&1].thickness_mm, 220.);
-        let slab_property = restored.stiffnesses.assignments[&1];
-        restored
-            .stiffnesses
-            .entries
-            .get_mut(&slab_property)
-            .unwrap()
-            .name = "Перекрытие".into();
-        restored
-            .stiffnesses
-            .entries
-            .get_mut(&slab_property)
-            .unwrap()
-            .material
-            .thickness_mm = 310.;
+        restored.stiffnesses.plate_thickness_mm.insert(1, 310.);
         restored.sync_stiffness_sources();
         assert_eq!(restored.materials[&1].thickness_mm, 310.);
         let wall_weights = restored
@@ -1039,11 +1166,7 @@ mod tests {
                 PathBuf::from("shared.slab.zip"),
             )
             .unwrap();
-        assert_eq!(reopened.stiffnesses.assignments[&1], slab_property);
-        assert_eq!(
-            reopened.stiffnesses.entries[&slab_property].name,
-            "Перекрытие"
-        );
+        assert_eq!(reopened.stiffnesses.plate_thickness_mm[&1], 310.);
         assert_eq!(reopened.materials[&1].thickness_mm, 310.);
         assert_eq!(
             reopened
@@ -1082,7 +1205,7 @@ mod tests {
                 .unwrap()
                 .events
                 .push(egui::ViewportEvent::Close);
-            ctx.run(input, |ctx| app.project_close_guard(ctx))
+            crate::plan_trace::headless::pass(&ctx, input, |ctx| app.project_close_guard(ctx))
         }
         let mut app = App::default();
         app.saved_project_state = app.project_state_bytes();
@@ -1451,10 +1574,12 @@ mod tests {
         use crate::plan_trace::loads::LoadType;
         let mut a = sample();
         a.load_cases[0].kind = LoadType::SelfWeight;
-        a.materials.get_mut(&1).unwrap().weight = Magnitude {
+        let mat = a.stiffnesses.material_id(1).unwrap();
+        a.stiffnesses.elastic.get_mut(&mat).unwrap().primary.rho = Magnitude {
             value: 24.,
             units: ForceUnits::KiloNewton,
         };
+        a.sync_stiffness_sources();
         let mut data = serde_json::to_value(a.project_snapshot()).unwrap();
         let mut b = App::default();
         b.apply_project(
@@ -1470,6 +1595,7 @@ mod tests {
             .remove("weight");
         // A genuinely old project has no shared property library to override
         // this legacy material default.
+        data["version"] = serde_json::json!(1);
         data.as_object_mut().unwrap().remove("stiffnesses");
         b.apply_project(
             serde_json::from_value(data).unwrap(),
@@ -1699,13 +1825,8 @@ mod tests {
         a.sketch_click([5000., 500.], false);
         a.finish();
         a.combinations[0].coefficients.insert(2, -0.5);
-        a.materials.insert(
-            1,
-            Material {
-                thickness_mm: 220.,
-                ..Default::default()
-            },
-        );
+        a.stiffnesses.plate_thickness_mm.insert(1, 220.);
+        a.sync_stiffness_sources();
         a.element_type = ElementType::MindlinCr;
         a.construction_grid = Grid {
             enabled: true,
@@ -1896,7 +2017,7 @@ impl App {
             building: self.building.snapshot(&self.contours, &self.underlays),
             stiffnesses: Some(library),
             format: "mini-fem-slab-project".into(),
-            version: 1,
+            version: 2,
             underlays: self.underlays.clone(),
             drawing: if self.underlays.is_empty() {
                 self.drawing.clone()
@@ -1942,6 +2063,7 @@ impl App {
                 fit: self.fit,
                 load_units: self.load_units,
                 load_table_filters: self.load_table.filters.clone(),
+                stiffness_table_filters: self.stiffness_table.filters.clone(),
                 gravity: self.gravity,
                 new_load: self.new_load,
                 active_load: self.active_load,
@@ -2193,6 +2315,7 @@ impl App {
         };
         next.measurements.selectable = s.select_measurements;
         next.load_table.filters = s.load_table_filters;
+        next.stiffness_table.filters = s.stiffness_table_filters;
         next.next_id = s.counters[0].max(next.contours.iter().map(|c| c.id).max().unwrap_or(0) + 1);
         next.next_id = next
             .next_id
@@ -2376,7 +2499,7 @@ impl App {
         if !self.close_confirm {
             return;
         }
-        egui::Modal::new(egui::Id::new("save_before_close")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("save_before_close")).show(ctx, |ui| {
             ui.heading("Сохранить изменения проекта?");
             ui.label("В проекте есть несохранённые изменения.");
             if self.mode.is_some() { ui.label("Незавершённый объект не входит в файл. Отмените закрытие и завершите построение."); }
@@ -2424,11 +2547,11 @@ impl App {
                         header.header_response.context_menu(|ui| {
                             if ui.button("Показать").clicked() {
                                 self.set_floor_visibility_from_menu(floor.id, true);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Скрыть").clicked() {
                                 self.set_floor_visibility_from_menu(floor.id, false);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     }

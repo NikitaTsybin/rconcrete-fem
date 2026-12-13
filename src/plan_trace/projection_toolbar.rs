@@ -87,13 +87,13 @@ impl App {
                     self.spatial.pitch = preset.pitch;
                     self.spatial.camera_busy_until = 0.;
                     ui.ctx().request_repaint();
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
     }
     pub(super) fn projection_toolbar(&mut self, ctx: &egui::Context, canvas: Rect) -> Rect {
-        egui::Area::new(egui::Id::new("spatial_projection_toolbar"))
+        egui::Area::new(egui::Id::unique("spatial_projection_toolbar"))
             .order(egui::Order::Middle)
             .fixed_pos(egui::pos2(canvas.right() - 44., canvas.center().y - 166.))
             .movable(false)

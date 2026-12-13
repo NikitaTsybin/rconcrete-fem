@@ -198,7 +198,7 @@ fn dxf_file_recognition_matches_actual_column_and_wall_footprints() {
             ids.push(c.id);
             let e = app.stiffnesses.resolved_entry(c.id).unwrap();
             assert_eq!(e.material.thickness_mm, number(case, "thickness"));
-            wsections.insert(app.stiffnesses.assignments[&c.id]);
+            wsections.insert(e.material.thickness_mm.to_bits());
             actual = actual.union(&wall_footprint(
                 c,
                 e.material.thickness_mm,
@@ -264,7 +264,7 @@ fn dxf_file_recognition_matches_actual_column_and_wall_footprints() {
         .evaluate_with(&app.underlays, &app.building)
         .unwrap()
         .notes;
-    let report = json!({"status":"ok","parsed":parsed,"columns":10,"walls":8,"column_sections":csections,"wall_sections":wsections,"total_library_sections":section_count,"cases":rows,"controls":controls,"notes":notes,"mixed_open_chain_notes":mixed.notes,"repeat_stable":true,"save_load":true});
+    let report = json!({"status":"ok","parsed":parsed,"columns":10,"walls":8,"column_sections":csections,"wall_thickness_mm":wsections.iter().copied().map(f64::from_bits).collect::<Vec<_>>(),"total_library_sections":section_count,"cases":rows,"controls":controls,"notes":notes,"mixed_open_chain_notes":mixed.notes,"repeat_stable":true,"save_load":true});
     std::fs::write(
         folder.join("recognition-report.json"),
         serde_json::to_vec_pretty(&report).unwrap(),

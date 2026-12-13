@@ -622,8 +622,23 @@ impl Export {
     ) -> Vec<Option<lir_binary_writer::SectionStyle>> {
         self.section_ids
             .iter()
-            .map(|&id| {
+            .zip(&self.materials)
+            .map(|(&id, (m, width))| {
                 let id = id?;
+                // Surface hints identify named materials. Bars keep their section IDs.
+                if width.is_none() {
+                    let h = m.thickness_mm;
+                    let mat = library.elastic.get(&id)?;
+                    let color = library
+                        .thickness_colors
+                        .get(&h.to_string())
+                        .or_else(|| library.material_colors.get(&id))
+                        .copied()?;
+                    return Some(lir_binary_writer::SectionStyle {
+                        color,
+                        name: format!("{} · {h} мм", mat.name),
+                    });
+                }
                 let entry = library.entries.get(&id)?;
                 let color = library
                     .colors
@@ -659,10 +674,10 @@ pub fn material_metadata(
     let used = contours
         .iter()
         .filter(|c| {
-            library
-                .assignments
-                .get(&c.id)
-                .is_some_and(|id| keys.insert((*id, library.material_id(c.id))))
+            let section = library.assignments.get(&c.id).copied();
+            let h = library.plate_thickness_mm.get(&c.id).map(|h| h.to_bits());
+            (section.is_some() || h.is_some())
+                && keys.insert((section, h, library.material_id(c.id)))
         })
         .filter_map(|c| library.resolved_entry(c.id))
         .collect::<Vec<_>>();
@@ -794,7 +809,13 @@ pub(super) fn element_section_ids(
 ) -> Vec<Option<u64>> {
     owners
         .iter()
-        .map(|id| library.assignments.get(id).copied())
+        .map(|id| {
+            if library.plate_thickness_mm.contains_key(id) {
+                library.material_id(*id)
+            } else {
+                library.assignments.get(id).copied()
+            }
+        })
         .collect()
 }
 
@@ -844,9 +865,13 @@ mod tests {
         };
         scene.surfaces.push(scene.surfaces[0].clone());
         let mut library = super::super::stiffness::Library::default();
-        library
-            .colors
-            .extend([(1, [17, 34, 51]), (2, [68, 85, 102])]);
+        for (id, color) in [(1, [17, 34, 51]), (2, [68, 85, 102])] {
+            let mat = library.add_material(None);
+            library.material_colors.insert(mat, color);
+            library.contour_materials.insert(id, mat);
+            library.plate_thickness_mm.insert(id, 200.);
+        }
+        let ids = element_section_ids(&[1, 2], &library);
         let export = encode_with_section_ids(
             &scene,
             &[],
@@ -855,7 +880,7 @@ mod tests {
             "LIR colors",
             &[],
             &BTreeMap::new(),
-            Some(&[Some(1), Some(2)]),
+            Some(&ids),
         )
         .unwrap();
         assert!(export.text.contains("(1/\n42 1 1 2 3/\n42 2 1 2 3/\n)"));

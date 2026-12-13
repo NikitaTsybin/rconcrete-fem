@@ -450,6 +450,21 @@ pub(super) fn prepare_for_mesh(
     layout: &building_mesh::Layout,
     mesh_size: f64,
 ) -> Result<MeshAlignment, String> {
+    prepare_alignment(all, layout, Some(mesh_size))
+}
+
+pub(super) fn prepare_for_preview(
+    all: &[Contour],
+    layout: &building_mesh::Layout,
+) -> Result<MeshAlignment, String> {
+    prepare_alignment(all, layout, None)
+}
+
+fn prepare_alignment(
+    all: &[Contour],
+    layout: &building_mesh::Layout,
+    mesh_size: Option<f64>,
+) -> Result<MeshAlignment, String> {
     use rstar::primitives::GeomWithData;
 
     layout.validate()?;
@@ -616,7 +631,7 @@ impl RTreeObject for PlateDomain {
 fn plate_domains(
     all: &[Contour],
     layout: &building_mesh::Layout,
-    mesh_size: f64,
+    mesh_size: Option<f64>,
 ) -> Result<RTree<PlateDomain>, String> {
     use mini_fem::geo::{BoundingRect, LineString, Polygon};
     let ring = |points: Vec<Point>| {
@@ -625,10 +640,10 @@ fn plate_domains(
     let mut holes = BTreeMap::<u64, Vec<LineString<f64>>>::new();
     for c in all.iter().filter(|c| c.active_hole()) {
         if let Some(id) = c.parent {
-            holes
-                .entry(id)
-                .or_default()
-                .push(ring(c.mesh_boundary(mesh_size)?));
+            holes.entry(id).or_default().push(ring(match mesh_size {
+                Some(size) => c.mesh_boundary(size)?,
+                None => c.points.clone(),
+            }));
         }
     }
     let mut entries = Vec::new();
@@ -637,7 +652,10 @@ fn plate_domains(
         .filter(|c| c.kind == Kind::Slab && layout.owner(c.id) != 0)
     {
         let polygon = Polygon::new(
-            ring(slab.mesh_boundary(slab.mesh_step(mesh_size))?),
+            ring(match mesh_size {
+                Some(size) => slab.mesh_boundary(slab.mesh_step(size))?,
+                None => slab.points.clone(),
+            }),
             holes.remove(&slab.id).unwrap_or_default(),
         );
         if let Some(bounds) = polygon.bounding_rect() {
@@ -933,7 +951,7 @@ impl App {
         let mut apply = false;
         let mut cancel = false;
         egui::Window::new("Согласование границ — предварительный просмотр")
-            .id(egui::Id::new("boundary_alignment_preview"))
+            .id(egui::Id::unique("boundary_alignment_preview"))
             .open(&mut open)
             .default_width(510.)
             .resizable(true)

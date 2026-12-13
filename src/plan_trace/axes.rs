@@ -297,7 +297,7 @@ impl App {
                     row.context_menu(|ui| {
                         if ui.button("Выделить").clicked() {
                             selection = Some(vec![*id]);
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 }
@@ -305,7 +305,7 @@ impl App {
         header.header_response.context_menu(|ui| {
             if ui.button("Выделить").clicked() {
                 selection = Some(items.iter().map(|i| i.0).collect());
-                ui.close_menu();
+                ui.close();
             }
             for (label, hidden) in [("Показать", false), ("Скрыть", true)] {
                 if ui.button(label).clicked() {
@@ -317,7 +317,7 @@ impl App {
                         }
                     }
                     self.view_visibility_changed();
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });

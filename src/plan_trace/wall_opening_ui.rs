@@ -426,7 +426,7 @@ mod tests {
         let id = app.selected.unwrap();
         let items = [object_properties::Item::Contour(id)];
         let history = app.history.len();
-        let widget = egui::Id::new("wall_opening_bottom");
+        let widget = egui::Id::unique("wall_opening_bottom");
         app.property_apply(
             &items,
             object_properties::Change::WallOpeningBottom(300.),
@@ -451,12 +451,12 @@ mod tests {
         app.property_apply(
             &items,
             object_properties::Change::MovementLock(true),
-            egui::Id::new("lock"),
+            egui::Id::unique("lock"),
         );
         app.property_apply(
             &items,
             object_properties::Change::WallOpeningHeight(1200.),
-            egui::Id::new("height"),
+            egui::Id::unique("height"),
         );
         assert_eq!(app.contours[1].placement.wall_opening_height_mm, 2100.);
         app.undo();

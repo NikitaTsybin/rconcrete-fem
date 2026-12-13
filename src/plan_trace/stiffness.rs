@@ -1,4 +1,4 @@
-//! Named shared physical properties. Contours reference stable property IDs.
+//! Plate thickness is per contour. Material, design and bar section IDs are shared.
 use super::{
     fem::element::Material,
     model::{Contour, Kind},
@@ -143,6 +143,11 @@ pub struct Library {
     pub elastic_assignments: BTreeMap<u64, u64>,
     #[serde(default)]
     pub contour_materials: BTreeMap<u64, u64>,
+    /// Direct dimensions keyed by contour ID. No plate section IDs.
+    #[serde(default)]
+    pub plate_thickness_mm: BTreeMap<u64, f64>,
+    #[serde(default)]
+    pub thickness_colors: BTreeMap<String, [u8; 3]>,
     #[serde(default)]
     pub material_colors: BTreeMap<u64, [u8; 3]>,
     #[serde(skip)]
@@ -175,32 +180,14 @@ impl Default for Library {
             elastic: BTreeMap::new(),
             elastic_assignments: BTreeMap::new(),
             contour_materials: BTreeMap::new(),
+            plate_thickness_mm: BTreeMap::new(),
+            thickness_colors: BTreeMap::new(),
             material_colors: BTreeMap::new(),
             material_variant: 0,
             designs: BTreeMap::new(),
             design_assignments: BTreeMap::new(),
             contour_designs: BTreeMap::new(),
             entries: BTreeMap::from([
-                (
-                    1,
-                    Entry {
-                        reinforcement: Default::default(),
-                        width_mm: 200.,
-                        name: "Плита 1".into(),
-                        family: Family::Slab,
-                        material: Material::default(),
-                    },
-                ),
-                (
-                    2,
-                    Entry {
-                        reinforcement: Default::default(),
-                        width_mm: 200.,
-                        name: "Стена 1".into(),
-                        family: Family::Wall,
-                        material: Material::default(),
-                    },
-                ),
                 (
                     3,
                     Entry {
@@ -227,7 +214,115 @@ impl Default for Library {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ObjectProperties {
+    pub section: Option<u64>,
+    pub material: Option<u64>,
+    pub design: Option<u64>,
+    pub thickness_mm: Option<f64>,
+}
+
 impl Library {
+    pub(super) fn properties(&self, id: u64) -> ObjectProperties {
+        ObjectProperties {
+            section: self.assignments.get(&id).copied(),
+            material: self.contour_materials.get(&id).copied(),
+            design: self.contour_designs.get(&id).copied(),
+            thickness_mm: self.plate_thickness_mm.get(&id).copied(),
+        }
+    }
+
+    pub(super) fn set_properties(&mut self, id: u64, values: ObjectProperties) {
+        fn set<T>(map: &mut BTreeMap<u64, T>, id: u64, value: Option<T>) {
+            if let Some(value) = value {
+                map.insert(id, value);
+            } else {
+                map.remove(&id);
+            }
+        }
+        set(&mut self.assignments, id, values.section);
+        set(&mut self.contour_materials, id, values.material);
+        set(&mut self.contour_designs, id, values.design);
+        set(&mut self.plate_thickness_mm, id, values.thickness_mm);
+    }
+
+    pub(super) fn plate_material(&mut self, m: Material) -> u64 {
+        let primary = ElasticMaterial::from_section(m);
+        if let Some((&id, _)) = self
+            .elastic
+            .iter()
+            .find(|(_, e)| e.concrete.is_none() && e.primary == primary && e.alternative == primary)
+        {
+            return id;
+        }
+        let id = self.add_material(None);
+        let entry = self.elastic.get_mut(&id).unwrap();
+        entry.primary = primary;
+        entry.alternative = primary;
+        id
+    }
+
+    fn default_plate_design(&mut self) -> u64 {
+        if let Some((&id, _)) = self.designs.iter().find(|(_, e)| !e.bar) {
+            return id;
+        }
+        let id = self.designs.keys().next_back().copied().unwrap_or(0) + 1;
+        self.designs.insert(
+            id,
+            Design {
+                name: format!("Конструирование {id}"),
+                bar: false,
+                settings: Default::default(),
+            },
+        );
+        id
+    }
+
+    // Legacy projects and external importers can still supply named plate
+    // sections. Extract effective assignments before removing those records.
+    fn migrate_plate_sections(&mut self) {
+        let plates = self
+            .entries
+            .iter()
+            .filter_map(|(&id, e)| e.family.is_plate().then_some(id))
+            .collect::<BTreeSet<_>>();
+        if plates.is_empty() {
+            return;
+        }
+        self.assignments.retain(|&id, section| {
+            if !plates.contains(section) {
+                return true;
+            }
+            let h = self.entries[section].material.thickness_mm;
+            self.plate_thickness_mm.insert(id, h);
+            if let Some(&design) = self.design_assignments.get(section) {
+                self.contour_designs.entry(id).or_insert(design);
+            }
+            if let Some(&color) = self.colors.get(section) {
+                self.thickness_colors.entry(h.to_string()).or_insert(color);
+            }
+            false
+        });
+        self.remove_sections(&plates);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_fixture() -> Self {
+        let mut lib = Self::default();
+        for (id, family) in [(1, Family::Slab), (2, Family::Wall)] {
+            lib.entries.insert(
+                id,
+                Entry {
+                    family,
+                    name: format!("{} 1", family.label()),
+                    material: Material::default(),
+                    width_mm: 200.,
+                    reinforcement: Default::default(),
+                },
+            );
+        }
+        lib
+    }
     pub fn split_legacy_entries(&mut self) {
         let missing = self
             .assignments
@@ -304,6 +399,7 @@ impl Library {
             }
             entry.reinforcement = self.designs[&self.design_assignments[&id]].settings;
         }
+        self.migrate_plate_sections();
     }
     pub fn for_variant(&self, variant: usize) -> Self {
         let mut out = self.clone();
@@ -317,10 +413,13 @@ impl Library {
             .filter(|id| self.elastic.contains_key(id))
     }
     pub fn design_id(&self, contour: u64) -> Option<u64> {
-        let section = self.assignments.get(&contour)?;
         self.contour_designs
             .get(&contour)
-            .or_else(|| self.design_assignments.get(section))
+            .or_else(|| {
+                self.assignments
+                    .get(&contour)
+                    .and_then(|section| self.design_assignments.get(section))
+            })
             .copied()
             .filter(|id| self.designs.contains_key(id))
     }
@@ -328,8 +427,24 @@ impl Library {
         self.resolved_entry_for(contour, self.material_variant)
     }
     pub fn resolved_entry_for(&self, contour: u64, variant: usize) -> Option<Entry> {
-        let id = self.assignments.get(&contour)?;
-        let mut entry = self.entries.get(id)?.clone();
+        let section = self.assignments.get(&contour);
+        let mut entry = if let Some(id) = section {
+            self.entries.get(id)?.clone()
+        } else {
+            let h = *self.plate_thickness_mm.get(&contour)?;
+            self.material_id(contour)?;
+            // Transient adapter for FE and exchange formats only.
+            Entry {
+                name: format!("Пластина {h} мм"),
+                family: Family::Slab,
+                material: Material {
+                    thickness_mm: h,
+                    ..Material::default()
+                },
+                width_mm: 200.,
+                reinforcement: Default::default(),
+            }
+        };
         if let Some(design) = self.design_id(contour).and_then(|id| self.designs.get(&id)) {
             if design.bar != entry.family.is_plate() {
                 entry.reinforcement = design.settings;
@@ -338,7 +453,7 @@ impl Library {
         let alternative = variant == 1 && self.alternative_enabled;
         if let Some(m) = self
             .material_id(contour)
-            .or_else(|| self.elastic_assignments.get(id).copied())
+            .or_else(|| section.and_then(|id| self.elastic_assignments.get(id).copied()))
             .and_then(|m| self.elastic.get(&m))
         {
             m.resolve(alternative).apply(&mut entry.material);
@@ -347,7 +462,7 @@ impl Library {
                     concrete.class.min(super::reinforcement::CONCRETE.len() - 1);
             }
         } else if alternative {
-            if let Some(alt) = self.alternatives.get(id) {
+            if let Some(alt) = section.and_then(|id| self.alternatives.get(id)) {
                 ElasticMaterial::from_section(alt.material).apply(&mut entry.material);
             }
         }
@@ -405,14 +520,9 @@ impl Library {
         id
     }
 
-    pub(super) fn add_default_section(&mut self, plate: bool) -> u64 {
-        let (family, material, name) = if plate {
-            (Family::Slab, Material::default(), "Пластина")
-        } else {
-            (Family::Beam, beam_material(), "Стержень")
-        };
-        let id = self.add(family, material);
-        self.entries.get_mut(&id).unwrap().name = format!("{name} {id}");
+    pub(super) fn add_bar_section(&mut self) -> u64 {
+        let id = self.add(Family::Beam, beam_material());
+        self.entries.get_mut(&id).unwrap().name = format!("Стержень {id}");
         id
     }
 
@@ -481,12 +591,29 @@ impl Library {
         slabs: &BTreeMap<u64, Material>,
         walls: &BTreeMap<u64, Material>,
     ) {
+        self.split_legacy_entries();
         for c in contours.iter().filter(|c| {
             matches!(
                 c.kind,
                 Kind::Slab | Kind::Support | Kind::Beam | Kind::Column
             )
         }) {
+            if matches!(c.kind, Kind::Slab | Kind::Support) {
+                let legacy = if c.kind == Kind::Slab { slabs } else { walls };
+                let m = legacy.get(&c.id).copied().unwrap_or_default();
+                self.plate_thickness_mm
+                    .entry(c.id)
+                    .or_insert(m.thickness_mm);
+                if self.material_id(c.id).is_none() {
+                    let material = self.plate_material(m);
+                    self.contour_materials.insert(c.id, material);
+                }
+                if self.design_id(c.id).is_none() {
+                    let design = self.default_plate_design();
+                    self.contour_designs.insert(c.id, design);
+                }
+                continue;
+            }
             if self
                 .assignments
                 .get(&c.id)
@@ -494,20 +621,17 @@ impl Library {
             {
                 continue;
             }
-            let (family, legacy, default_material) = match c.kind {
-                Kind::Column => (Family::Column, None, column_material()),
-                Kind::Beam => (Family::Beam, None, beam_material()),
-                Kind::Slab => (Family::Slab, slabs.get(&c.id), Material::default()),
-                Kind::Support => (Family::Wall, walls.get(&c.id), Material::wall_default()),
-                _ => unreachable!(),
+            let (family, default_material) = if c.kind == Kind::Column {
+                (Family::Column, column_material())
+            } else {
+                (Family::Beam, beam_material())
             };
-            let existing = self
+            let id = self
                 .entries
                 .iter()
-                .find(|(_, e)| e.family == family && legacy.is_none_or(|&m| e.material == m))
-                .map(|(&id, _)| id);
-            let id = existing
-                .unwrap_or_else(|| self.add(family, legacy.copied().unwrap_or(default_material)));
+                .find(|(_, e)| e.family == family)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| self.add(family, default_material));
             self.assignments.insert(c.id, id);
         }
     }
@@ -531,14 +655,8 @@ impl Library {
         let mut out = self.clone();
         out.assignments.retain(|id, _| ids.contains(id));
         out.contour_materials.retain(|id, _| ids.contains(id));
-        if !out.contour_designs.is_empty() {
-            let plates = contours
-                .iter()
-                .filter(|c| matches!(c.kind, Kind::Slab | Kind::Support))
-                .map(|c| c.id)
-                .collect::<BTreeSet<_>>();
-            out.contour_designs.retain(|id, _| plates.contains(id));
-        }
+        out.contour_designs.retain(|id, _| ids.contains(id));
+        out.plate_thickness_mm.retain(|id, _| ids.contains(id));
         out
     }
     pub fn validate(&self, contours: &[Contour]) -> Result<(), String> {
@@ -592,6 +710,8 @@ impl Library {
             if !self.entries.contains_key(&property)
                 || !contours.iter().any(|c| {
                     c.id == id
+                        && self.entries[&property].family.is_plate()
+                            == matches!(c.kind, Kind::Slab | Kind::Support)
                         && matches!(
                             c.kind,
                             Kind::Slab | Kind::Support | Kind::Beam | Kind::Column
@@ -601,8 +721,24 @@ impl Library {
                 return Err("Жёсткость ссылается на неизвестный объект или набор".into());
             }
         }
+        let plate_ids = contours
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Slab | Kind::Support))
+            .map(|c| c.id)
+            .collect::<BTreeSet<_>>();
+        for (&id, &h) in &self.plate_thickness_mm {
+            if !plate_ids.contains(&id)
+                || self.assignments.contains_key(&id)
+                || !h.is_finite()
+                || h <= 0.
+                || self.material_id(id).is_none()
+            {
+                return Err(format!("Пластина {id} — проверьте толщину и материал"));
+            }
+        }
         if self.contour_materials.iter().any(|(id, material)| {
-            !self.assignments.contains_key(id) || !self.elastic.contains_key(material)
+            (!self.assignments.contains_key(id) && !self.plate_thickness_mm.contains_key(id))
+                || !self.elastic.contains_key(material)
         }) {
             return Err("Материал ссылается на неизвестный объект или набор".into());
         }
@@ -631,9 +767,12 @@ impl Library {
                     Kind::Slab | Kind::Support | Kind::Beam | Kind::Column
                 )
             })
-            .any(|c| !self.assignments.contains_key(&c.id))
+            .any(|c| {
+                !self.assignments.contains_key(&c.id)
+                    && !self.plate_thickness_mm.contains_key(&c.id)
+            })
         {
-            return Err("Не назначена жёсткость объекта".into());
+            return Err("Не назначена толщина пластины или сечение стержня".into());
         }
         Ok(())
     }
@@ -665,7 +804,7 @@ mod tests {
     }
     #[test]
     fn concrete_database_shares_class_and_applies_only_an_alternative_modulus_factor() {
-        let mut library = Library::default();
+        let mut library = Library::legacy_fixture();
         library.assignments.insert(10, 1);
         library.split_legacy_entries();
         let id = library.material_id(10).unwrap();
@@ -690,7 +829,7 @@ mod tests {
     #[test]
     fn defaults_shared_assignments_and_legacy_properties_are_preserved() {
         let mut lib = Library::default();
-        assert_eq!(lib.entries[&2].material.weight.value, 2.75);
+        assert!(lib.entries.values().all(|e| !e.family.is_plate()));
         let a = slab(10);
         let mut wall = slab(20);
         wall.kind = Kind::Support;
@@ -698,20 +837,15 @@ mod tests {
         m.thickness_mm = 350.;
         let all = vec![a.clone(), slab(11), wall];
         lib.reconcile(&all, &BTreeMap::from([(10, m), (11, m)]), &BTreeMap::new());
-        assert_eq!(lib.assignments[&10], lib.assignments[&11]);
-        assert_eq!(lib.assignments[&20], 2);
-        lib.entries
-            .get_mut(&lib.assignments[&10])
-            .unwrap()
-            .material
-            .thickness_mm = 400.;
-        assert!(lib
-            .resolve(&all, Kind::Slab)
-            .values()
-            .all(|m| m.thickness_mm == 400.));
+        assert_eq!(lib.material_id(10), lib.material_id(11));
+        assert_eq!(lib.resolve(&all, Kind::Support)[&20].weight.value, 2.75);
+        lib.plate_thickness_mm.insert(10, 400.);
+        let slabs = lib.resolve(&all, Kind::Slab);
+        assert_eq!(slabs[&10].thickness_mm, 400.);
+        assert_eq!(slabs[&11].thickness_mm, 350.);
         lib.validate(&all).unwrap();
         // Working references survive deletion for geometry undo; files omit them.
-        assert!(!lib.snapshot(&[a]).assignments.contains_key(&20));
+        assert!(!lib.snapshot(&[a]).plate_thickness_mm.contains_key(&20));
     }
 }
 
@@ -735,7 +869,7 @@ mod separated_library_tests {
     use super::*;
     #[test]
     fn shared_material_changes_elastic_properties_without_changing_sections() {
-        let mut library = Library::default();
+        let mut library = Library::legacy_fixture();
         let first = library.entries[&1].material;
         let second = library.add(
             Family::Wall,

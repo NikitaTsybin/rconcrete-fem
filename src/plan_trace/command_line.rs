@@ -566,18 +566,19 @@ impl App {
         self.command_log("Enter — повтор команды · Esc — завершение операции");
     }
 
-    pub(super) fn command_line_panel(&mut self, ctx: &egui::Context) {
-        let panel_id = egui::Id::new("fem_command_input");
+    pub(super) fn command_line_panel(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
+        let panel_id = egui::Id::unique("fem_command_input");
         // Separate panel IDs keep the expanded height when the history is closed.
         let panel = if self.command_line.expanded {
-            egui::TopBottomPanel::bottom("fem_command_line_expanded")
+            egui::Panel::bottom("fem_command_line_expanded")
                 .resizable(true)
-                .default_height(132.)
-                .height_range(60. ..=(ctx.available_rect().height() * 0.7).max(60.))
+                .default_size(132.)
+                .size_range(60. ..=(root.available_rect_before_wrap().height() * 0.7).max(60.))
         } else {
-            egui::TopBottomPanel::bottom("fem_command_line")
+            egui::Panel::bottom("fem_command_line")
         };
-        panel.show(ctx, |ui| {
+        panel.show(root, |ui| {
             if self.command_line.expanded {
                 let available = ui.available_height();
                 ui.set_min_height(available);
@@ -683,7 +684,7 @@ mod tests {
         let mut app = App::default();
         app.repeat_sketch = false;
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| {
+        let _ = crate::plan_trace::headless::pass(&ctx, Default::default(), |ctx| {
             app.submit_command(ctx, "_LiNe");
             app.submit_command(ctx, "0,0");
             app.submit_command(ctx, "@1000,0");
@@ -737,31 +738,33 @@ mod tests {
     fn history_keeps_the_expanded_panel_height_after_collapsing() {
         let mut app = App::default();
         let ctx = egui::Context::default();
-        let expanded = egui::Id::new("fem_command_line_expanded");
-        let collapsed = egui::Id::new("fem_command_line");
+        let mut ids = None;
+        let _ = crate::plan_trace::headless::ui(&ctx, Default::default(), |root| {
+            ids = Some((
+                root.make_persistent_id("fem_command_line_expanded"),
+                root.make_persistent_id("fem_command_line"),
+            ));
+        });
+        let (expanded, collapsed) = ids.unwrap();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 640.));
-        let height = |id| {
-            egui::panel::PanelState::load(&ctx, id)
-                .unwrap()
-                .rect
-                .height()
-        };
+        let height = |id| egui::panel::PanelState::load(&ctx, id).unwrap().size().y;
         ctx.data_mut(|data| {
             data.insert_persisted(
                 expanded,
                 egui::panel::PanelState {
-                    rect: Rect::from_min_size(Pos2::new(0., 425.), Vec2::new(960., 215.)),
+                    outer_rect: Rect::from_min_size(Pos2::new(0., 425.), Vec2::new(960., 215.)),
                 },
             );
         });
         for show in [true; 12].into_iter().chain([false, true]) {
             app.command_line.expanded = show;
-            let _ = ctx.run(
+            let _ = crate::plan_trace::headless::ui(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
-                |ctx| app.command_line_panel(ctx),
+                |root| app.command_line_panel(root),
             );
             if show {
                 assert!((height(expanded) - 215.).abs() <= 2.);
@@ -781,7 +784,7 @@ mod tests {
         .unwrap();
         app.contours = vec![beam];
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| {
+        let _ = crate::plan_trace::headless::pass(&ctx, Default::default(), |ctx| {
             app.submit_command(ctx, "MOVE");
             assert_eq!(app.command_prompt(), "Выберите объекты и нажмите Enter");
             app.select_only(Some(1));
@@ -826,23 +829,23 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let canvas = egui::Id::new("test_canvas");
+        let canvas = egui::Id::unique("test_canvas");
         app.note_command_canvas(canvas);
-        let _ = ctx.run(enter(), |ctx| {
+        let _ = crate::plan_trace::headless::pass(&ctx, enter(), |ctx| {
             ctx.memory_mut(|m| m.request_focus(canvas));
             app.command_keys(ctx);
             assert!(app.clipboard_op.is_none());
             assert!(!ctx.input(|i| i.key_pressed(egui::Key::Enter)));
         });
-        let _ = ctx.run(enter(), |ctx| {
+        let _ = crate::plan_trace::headless::pass(&ctx, enter(), |ctx| {
             ctx.memory_mut(|m| m.request_focus(canvas));
             app.command_keys(ctx);
             assert_eq!(app.command_copy_base(), Some(None));
             assert_eq!(app.contours.len(), 2);
             app.cancel();
         });
-        let _ = ctx.run(enter(), |ctx| {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("test_sidebar_button")));
+        let _ = crate::plan_trace::headless::pass(&ctx, enter(), |ctx| {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("test_sidebar_button")));
             app.command_keys(ctx);
             assert!(app.clipboard_op.is_none());
             assert!(ctx.input(|i| i.key_pressed(egui::Key::Enter)));

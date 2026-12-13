@@ -433,14 +433,15 @@ fn spatial_corner_pick_rounds_closed_slab_at_its_floor_level() {
         )
     };
     let mut run = |events: Vec<egui::Event>| {
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     let (rect, response) =
                         ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                     app.cad_canvas(
@@ -487,7 +488,6 @@ fn spatial_corner_pick_rounds_closed_slab_at_its_floor_level() {
 }
 
 #[test]
-#[ignore = "Set FEM_FILLET_CORNER_PROJECT to the output project path"]
 fn rounded_slab_and_l_wall_project_preserves_analytic_arcs_after_save_load() {
     let mut app = App::new_project();
     let mut slab = square();
@@ -503,12 +503,24 @@ fn rounded_slab_and_l_wall_project_preserves_analytic_arcs_after_save_load() {
         .unwrap();
     app.cad_apply_fillet(corner_hit(2, 0), corner_hit(2, 1))
         .unwrap();
-    let path = std::path::PathBuf::from(
-        std::env::var_os("FEM_FILLET_CORNER_PROJECT").expect("FEM_FILLET_CORNER_PROJECT"),
-    );
+    let output = std::env::var_os("FEM_FILLET_CORNER_PROJECT").map(std::path::PathBuf::from);
+    let path = output.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "fem-fillet-{}-{}.slab.zip",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    });
     app.write_soil_project(&path).unwrap();
     let mut loaded = App::new_project();
-    loaded.load_project_path(path).unwrap();
+    let result = loaded.load_project_path(path.clone());
+    if output.is_none() {
+        std::fs::remove_file(&path).unwrap();
+    }
+    result.unwrap();
     assert_eq!(loaded.contours.len(), 2);
     for (c, d) in app.contours.iter().zip(&loaded.contours) {
         assert_eq!(c.id, d.id);
@@ -797,14 +809,15 @@ fn ribbon_join_rejects_a_branch_gap_or_closed_chain_without_partial_edits() {
 
 fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Rect {
     let mut rect = Rect::NOTHING;
-    let _ = ctx.run(
+    let _ = crate::plan_trace::headless::ui(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
             events,
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |root| {
+            egui::CentralPanel::default().show(root, |ui| {
                 app.canvas(ui);
                 rect = app.dynamic_rect.unwrap();
             });
@@ -1053,14 +1066,15 @@ fn spatial_pointer_offset_uses_the_picked_level_without_flattening_or_dragging()
         )
     };
     let run = |app: &mut App, events: Vec<egui::Event>| {
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::ui(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
                     let (rect, response) =
                         ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                     app.cad_canvas(

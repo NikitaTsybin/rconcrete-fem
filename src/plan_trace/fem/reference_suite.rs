@@ -7,6 +7,14 @@ use crate::plan_trace::{
     meshing::{Element, Node, Quad},
 };
 use serde_json::{json, Value};
+#[path = "reference_foundation.rs"]
+mod foundation_checks;
+#[path = "reference_plates_thin.rs"]
+mod plates_thin;
+#[path = "reference_shell_fields.rs"]
+mod shell_fields;
+#[path = "reference_timoshenko_beam6.rs"]
+mod timoshenko_beam6;
 
 fn oracle() -> Value {
     serde_json::from_str(include_str!("../../../verification/oracles.json")).unwrap()
@@ -16,6 +24,7 @@ fn oracle() -> Value {
 struct Report {
     rows: Vec<Value>,
     failures: Vec<String>,
+    diagnostics: Vec<Value>,
 }
 impl Report {
     fn check(
@@ -755,6 +764,116 @@ fn p_delta(r: &mut Report, o: &Value) {
     }
 }
 
+fn timoshenko_spectrum(r: &mut Report, o: &Value) {
+    let expected = &o["timoshenko_spectrum"];
+    for n in [4, 8, 16, 32] {
+        let (mut mesh, mut all, mut cfg) = pinned_beam(n);
+        for node in &mut mesh.nodes {
+            node.xy[0] *= 0.5;
+        }
+        for source in &mut all {
+            for p in &mut source.points {
+                p[0] *= 0.5;
+            }
+        }
+        cfg.beam_theory = beam::Theory::Timoshenko;
+        cfg.beams.insert(
+            1,
+            beam::Section {
+                material: material(600., 30000., 0.2),
+                width_mm: 200.,
+            },
+        );
+        all[5].load.as_mut().unwrap().magnitude.value = -1000.;
+        let mut cases = cases(3);
+        cases[2].kind = LoadType::SelfWeight;
+        let request = BucklingRequest {
+            weights: vec![(2, 1.)],
+            caption: "Timoshenko Engesser".into(),
+            forms: 1,
+            max_factor: 300.,
+        };
+        match solve_with_buckling(
+            &mesh,
+            &all,
+            &BTreeMap::new(),
+            &cases,
+            10.,
+            100.,
+            ElementType::Kirchhoff,
+            &cfg,
+            Some(&[(3, 1.)]),
+            false,
+            None,
+            Some(&request),
+        ) {
+            Err(e) => r.error("timoshenko/spectrum", n, e),
+            Ok(result) => {
+                r.check(
+                    "timoshenko/spectrum",
+                    n,
+                    "center_w_mm",
+                    result.cases[0].w_mm[n / 2],
+                    expected["center_w_mm"].as_f64().unwrap(),
+                    1e-8,
+                    1e-7,
+                    true,
+                );
+                match result.modal {
+                    Some(Ok((mass, modes))) => {
+                        r.check(
+                            "timoshenko/spectrum",
+                            n,
+                            "mass_t",
+                            mass,
+                            expected["mass_t"].as_f64().unwrap(),
+                            1e-9,
+                            1e-9,
+                            true,
+                        );
+                        if let Some(mode) = modes.first() {
+                            r.check(
+                                "timoshenko/spectrum",
+                                n,
+                                "f1_no_rotary_hz",
+                                mode.hz,
+                                expected["f_no_rotary_hz"].as_f64().unwrap(),
+                                1e-6,
+                                0.002,
+                                n == 32,
+                            );
+                        } else {
+                            r.error("timoshenko/spectrum", n, "No modes");
+                        }
+                    }
+                    Some(Err(e)) => r.error("timoshenko/spectrum", n, e),
+                    None => r.error("timoshenko/spectrum", n, "No modal result"),
+                }
+                match result.buckling {
+                    Some(Ok(b)) => {
+                        if let Some(mode) = b.modes.first() {
+                            r.check(
+                                "timoshenko/spectrum",
+                                n,
+                                "critical_kn",
+                                1000. * mode.factor,
+                                expected["critical_kn"].as_f64().unwrap(),
+                                1e-4,
+                                0.002,
+                                n == 32,
+                            );
+                        } else {
+                            r.error("timoshenko/spectrum", n, "No buckling modes");
+                        }
+                    }
+                    Some(Err(e)) => r.error("timoshenko/spectrum", n, e),
+                    None => r.error("timoshenko/spectrum", n, "No buckling result"),
+                }
+            }
+        }
+    }
+}
+
 fn column_lengths(r: &mut Report) {
     for method in [shell::LengthMethod::Plane, shell::LengthMethod::Spatial] {
         let name = format!("lengths/pin-pin/{method:?}");
@@ -952,7 +1071,7 @@ fn nonlinear_plate(r: &mut Report, o: &Value) {
 }
 
 #[test]
-#[ignore = "Explicit analytic verification: run scripts/run-fem-references.ps1; known line-traction regression is reported"]
+#[ignore = "Explicit analytic verification: run scripts/run-fem-references.ps1"]
 fn independent_reference_package() {
     let o = oracle();
     let mut r = Report::default();
@@ -976,14 +1095,37 @@ fn independent_reference_package() {
     if group.is_empty() || group == "lengths" {
         column_lengths(&mut r);
     }
+    if group.is_empty() || group == "bending" {
+        shell_fields::patches(&mut r, &o);
+    }
+    if group.is_empty() || group == "fields" {
+        shell_fields::fields(&mut r, &o);
+    }
+    if group.is_empty() || group == "thin" {
+        shell_fields::thin(&mut r, &o);
+    }
+    if group.is_empty() || group == "timoshenko" {
+        timoshenko_spectrum(&mut r, &o);
+    }
+    if group.is_empty() || group == "recovery" {
+        shell_fields::recovery(&mut r, &o);
+    }
+    if group.is_empty() || group == "plates_thin" {
+        plates_thin::run(&mut r, &o);
+    }
+    if group.is_empty() || group == "timoshenko_beam6" {
+        timoshenko_beam6::spectrum_timoshenko(&mut r, &o);
+    }
     let path = std::env::var("FEM_REFERENCE_REPORT")
         .unwrap_or_else(|_| "target/verification/report.json".into());
     let path = std::path::Path::new(&path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         path,
-        serde_json::to_vec_pretty(&json!({"schema":1,"rows":r.rows,"failures":r.failures}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"schema":1,"rows":r.rows,"failures":r.failures,"diagnostics":r.diagnostics}),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert!(!r.rows.is_empty(), "Unknown FEM_REFERENCE_GROUP: {group}");

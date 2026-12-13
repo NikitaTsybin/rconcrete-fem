@@ -79,8 +79,8 @@ impl App {
         };
         let mut add = false;
         let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new("pdf_page_choice")).show(ctx, |ui| {
-            ui.set_width(340_f32.min((ctx.screen_rect().width() - 40.).max(180.)));
+        let response = egui::Modal::new(egui::Id::unique("pdf_page_choice")).show(ctx, |ui| {
+            ui.set_width(340_f32.min((ctx.content_rect().width() - 40.).max(180.)));
             ui.heading("Выбор страницы PDF");
             ui.add(egui::Label::new(&choice.name).wrap());
             ui.label(format!("Страниц в документе: {}", choice.pages));
@@ -410,11 +410,11 @@ impl App {
                                             });
                                     }
                                 }).header_response.context_menu(|ui| {
-                                    if is_dxf && ui.add_enabled(can_reload, egui::Button::new("Обновить из…")).clicked() {reload=Some(object.id);ui.close_menu();}
-                                    if ui.add_enabled(underlay_export::available(object),egui::Button::new("Сохранить как…")).on_disabled_hover_text("Исходный файл не сохранён в проекте. Импортируйте подложку заново.").clicked() {save=Some(object.id);ui.close_menu();}
-                                    if ui.button(if object.visible {"Скрыть"} else {"Показать"}).clicked() {object.visible=!object.visible;changed=true;ui.close_menu();}
-                                    if ui.add_enabled(visible && object.visible && object.transparency<1.,egui::Button::new("Выделить")).clicked() {select=Some(object.id);ui.close_menu();}
-                                    if ui.add_enabled(!locked,egui::Button::new("Удалить")).clicked() {remove=Some(object.id);ui.close_menu();}
+                                    if is_dxf && ui.add_enabled(can_reload, egui::Button::new("Обновить из…")).clicked() {reload=Some(object.id);ui.close();}
+                                    if ui.add_enabled(underlay_export::available(object),egui::Button::new("Сохранить как…")).on_disabled_hover_text("Исходный файл не сохранён в проекте. Импортируйте подложку заново.").clicked() {save=Some(object.id);ui.close();}
+                                    if ui.button(if object.visible {"Скрыть"} else {"Показать"}).clicked() {object.visible=!object.visible;changed=true;ui.close();}
+                                    if ui.add_enabled(visible && object.visible && object.transparency<1.,egui::Button::new("Выделить")).clicked() {select=Some(object.id);ui.close();}
+                                    if ui.add_enabled(!locked,egui::Button::new("Удалить")).clicked() {remove=Some(object.id);ui.close();}
                                 });
                         });
                     }
@@ -736,8 +736,11 @@ mod tests {
         a.accept_pdf_import(
             prepare_pdf(crate::plan_trace::pdf_import::test_pdf(2), "two.pdf".into()).unwrap(),
         );
-        let _ = ctx.run(egui::RawInput::default(), |ctx| a.pdf_page_dialog(ctx));
-        let _ = ctx.run(
+        let _ = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
+            a.pdf_page_dialog(ctx)
+        });
+        let _ = crate::plan_trace::headless::pass(
+            &ctx,
             egui::RawInput {
                 events: vec![egui::Event::Key {
                     key: egui::Key::Escape,
