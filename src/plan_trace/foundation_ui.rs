@@ -599,46 +599,6 @@ struct ValueHit {
     value: crate::plan_trace::loads::Magnitude,
 }
 impl App {
-    pub(super) fn foundation_button(&self, ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-        let r = ui.add_enabled(
-            enabled,
-            egui::Button::new("")
-                .min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE))
-                .selected(self.mode == Some(Kind::Foundation)),
-        );
-        let p = ui.painter().with_clip_rect(r.rect);
-        let at = |x: f32, y: f32| r.rect.center() + egui::vec2(x - 17., y - 14.) * 0.78;
-        let color = if enabled {
-            Color32::LIGHT_GREEN
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        p.add(egui::Shape::convex_polygon(
-            vec![at(2., 10.), at(10., 3.), at(33., 3.), at(26., 10.)],
-            Color32::from_gray(185),
-            egui::Stroke::new(1.5, color),
-        ));
-        for x in [7., 17., 27.] {
-            let pts = [
-                (x, 11.),
-                (x, 13.),
-                (x - 2., 15.),
-                (x + 2., 17.),
-                (x - 2., 19.),
-                (x + 2., 21.),
-                (x, 23.),
-                (x, 25.),
-            ]
-            .map(|(x, y)| at(x, y))
-            .to_vec();
-            p.add(egui::Shape::line(pts, egui::Stroke::new(1.3, color)));
-            p.line_segment(
-                [at(x - 3., 26.), at(x + 3., 26.)],
-                egui::Stroke::new(1., color),
-            );
-        }
-        r
-    }
     fn foundation_value_hits(
         &self,
         project: impl Fn(&Contour, Point) -> Option<Pos2>,

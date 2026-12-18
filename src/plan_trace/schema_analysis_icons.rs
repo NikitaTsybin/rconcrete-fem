@@ -88,6 +88,20 @@ fn paint(ui: &egui::Ui, rect: Rect, mode: Option<Mode>) {
             p.circle_stroke(center, 5.2, stroke(amber));
             p.line_segment([at(9., 6.), at(13., 10.)], Stroke::new(2.2_f32, amber));
         }
+        Some(Mode::ElementArea) => {
+            panel(&[(-12., 9.), (-7., -9.), (12., -9.), (7., 9.)], cyan);
+            for x in [-10., -4., 2.] {
+                path(&[(x, 8.), (x + 7., -8.)], amber);
+            }
+        }
+        Some(Mode::BarLength | Mode::MinEdge) => {
+            path(&[(-12., 5.), (12., -7.)], cyan);
+            for (x, y) in [(-12., 5.), (12., -7.)] {
+                p.circle_filled(at(x, y), 2.8, mint);
+            }
+            arrow(at(3., 5.), at(-8., 10.5), amber);
+            arrow(at(3., 5.), at(14., -0.5), amber);
+        }
         Some(Mode::Thickness) => {
             panel(&[(-12., 2.), (4., 2.), (4., 8.), (-12., 8.)], cyan);
             panel(&[(4., 2.), (12., -6.), (12., 0.), (4., 8.)], cyan);

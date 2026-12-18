@@ -3,6 +3,8 @@ use super::*;
 use crate::plan_trace::wall_openings::Patch;
 use std::collections::HashSet;
 
+#[path = "schema_elements.rs"]
+mod elements;
 #[path = "schema_analysis_icons.rs"]
 mod icons;
 
@@ -18,6 +20,9 @@ pub(super) enum Mode {
     MovementLocks,
     MeshSize,
     Floors,
+    ElementArea,
+    BarLength,
+    MinEdge,
 }
 impl Mode {
     const ALL: [Self; 8] = [
@@ -41,15 +46,23 @@ impl Mode {
             Self::MovementLocks => "Блокировки",
             Self::MeshSize => "Шаг сетки",
             Self::Floors => "Этажи",
+            Self::ElementArea => "Площадь КЭ",
+            Self::BarLength | Self::MinEdge => "Длина КЭ",
         }
     }
 
+    pub(super) fn element_metric(self) -> bool {
+        matches!(self, Self::ElementArea | Self::BarLength | Self::MinEdge)
+    }
     fn scale_index(self) -> Option<usize> {
         match self {
             Self::Thickness => Some(0),
             Self::Modulus => Some(1),
             Self::Floors => Some(2),
             Self::MeshSize => Some(3),
+            Self::ElementArea => Some(4),
+            Self::BarLength => Some(5),
+            Self::MinEdge => Some(6),
             _ => None,
         }
     }
@@ -63,6 +76,9 @@ impl Mode {
             Self::MovementLocks => "Блокировка перемещения",
             Self::MeshSize => "Шаг триангуляции, мм",
             Self::Floors => "Мозаика этажей",
+            Self::ElementArea => "Площадь КЭ плит и стен, м²",
+            Self::BarLength => "Длина стержневых КЭ, мм",
+            Self::MinEdge => "Минимальная длина ребра КЭ плит и стен, мм",
         }
     }
 }
@@ -71,16 +87,32 @@ pub(super) struct State {
     pub mode: Option<Mode>,
     values: BTreeMap<u64, f64>,
     range: [f64; 2],
-    scales: [crate::plan_trace::result_scale::Scale; 4],
+    scales: [crate::plan_trace::result_scale::Scale; 8],
+    elements: elements::Metrics,
+    min_edge: bool,
     inks: BTreeMap<u64, Color32>,
     legend: Vec<(String, Color32)>,
     schema_centers: std::cell::RefCell<Option<(usize, SchemaCenters)>>,
     revision: u64,
     mesh: std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<egui::Mesh>)>>,
 }
+impl State {
+    // Keep the interval settings intact when filtering down to a single value.
+    fn active_scale(&self) -> Option<usize> {
+        let mode = self.mode?;
+        if mode.element_metric() && self.range[0] == self.range[1] {
+            Some(7)
+        } else {
+            mode.scale_index()
+        }
+    }
+}
 impl App {
     pub(super) fn schema_ink(&self, id: u64) -> Option<Color32> {
         let mode = self.schema_analysis.mode?;
+        if mode.element_metric() {
+            return None;
+        }
         if let Some(i) = mode.scale_index() {
             return self
                 .schema_analysis
@@ -114,13 +146,16 @@ impl App {
     }
     pub(super) fn schema_legend(&self, p: &egui::Painter, r: Rect) {
         if let Some(mode) = self.schema_analysis.mode {
-            if let Some(i) = mode.scale_index() {
+            if mode.element_metric() && self.schema_analysis.elements.empty {
+                return;
+            }
+            if let Some(i) = self.schema_analysis.active_scale() {
                 self.schema_analysis.scales[i].legend_with_category_labels(
                     p,
                     r,
                     self.schema_range(),
                     self.display_text,
-                    mode == Mode::Thickness,
+                    mode == Mode::Thickness || mode.element_metric(),
                 );
             }
         }
@@ -245,7 +280,7 @@ impl App {
         rect: Rect,
         to_screen: impl Fn([f64; 3]) -> Option<(Pos2, f64)>,
     ) {
-        if !self.schema_values_visible() {
+        if !self.schema_values_visible() || self.element_mosaic() {
             return;
         }
         let revision = self.spatial.source_revision;
@@ -280,6 +315,9 @@ impl App {
         }
     }
     pub(super) fn schema_legend_selection(&self, rect: Rect, pointer: Pos2) -> Option<Vec<u64>> {
+        if self.element_mosaic() {
+            return None;
+        }
         let scale = &self.schema_analysis.scales[self.schema_analysis.mode?.scale_index()?];
         let range = self.schema_range();
         let band = scale.legend_band_at(rect, pointer, range, self.display_text.size)?;
@@ -304,7 +342,15 @@ impl App {
         let Some(mode) = self.schema_analysis.mode else {
             return false;
         };
-        let Some(i) = mode.scale_index() else {
+        if mode.element_metric() && self.schema_analysis.elements.empty {
+            ui.label(if self.bar_mosaic() {
+                "Нет видимых стержневых КЭ"
+            } else {
+                "Нет видимых пластинчатых КЭ"
+            });
+            return true;
+        }
+        let Some(i) = self.schema_analysis.active_scale() else {
             egui::CollapsingHeader::new("Условные обозначения")
                 .id_salt("schema_legend")
                 .default_open(true)
@@ -326,22 +372,22 @@ impl App {
                 });
             return true;
         };
-        let before = serde_json::to_vec(&self.schema_analysis.scales[i].state()).ok();
+        let before = self.schema_analysis.scales[i].signature();
         let range = self.schema_range();
+        let text_style = self.display_text;
         egui::CollapsingHeader::new("Шкала")
             .default_open(mode == Mode::Thickness)
             .show(ui, |ui| {
                 if self.schema_analysis.mode == Some(Mode::MeshSize) && range[0] == 0. {
                     ui.label(format!("0 — проектный размер ({:.0} мм)", self.mesh_size));
                 }
-                self.schema_analysis.scales[i].ui(ui, range, self.display_text);
+                self.schema_analysis.scales[i].ui(ui, range, text_style);
             });
-        if before != serde_json::to_vec(&self.schema_analysis.scales[i].state()).ok() {
-            self.schema_analysis.revision = self.schema_analysis.revision.wrapping_add(1);
-            self.schema_analysis.mesh.borrow_mut().take();
-            self.slab_cache = None;
-            self.invalidate_scene_buffers();
-            self.spatial.cache_reset();
+        if before != self.schema_analysis.scales[i].signature() {
+            if mode.element_metric() {
+                self.refresh_metric_colors();
+            }
+            self.invalidate_schema_colors();
         }
         true
     }
@@ -350,6 +396,10 @@ impl App {
         let Some(mode) = self.schema_analysis.mode else {
             return;
         };
+        if mode.element_metric() {
+            self.refresh_element_mosaic(mode);
+            return;
+        }
         if mode == Mode::Materials {
             self.schema_refresh_materials();
             return;
@@ -515,6 +565,42 @@ impl App {
                     self.set_schema_analysis_mode((!selected).then_some(mode));
                 }
             }
+            ui.separator();
+            let ready = self.fe_mesh.is_some();
+            let length = if self.schema_analysis.min_edge {
+                Mode::MinEdge
+            } else {
+                Mode::BarLength
+            };
+            for mode in [Mode::ElementArea, length] {
+                let selected = self.schema_analysis.mode == Some(mode);
+                let button = ui.add_enabled_ui(ready, |ui| icons::button(ui, Some(mode), selected));
+                if button.inner {
+                    self.set_schema_analysis_mode((!selected).then_some(mode));
+                }
+                if !ready {
+                    button
+                        .response
+                        .on_disabled_hover_text("Сначала выполните триангуляцию");
+                }
+            }
+            if self.schema_analysis.mode == Some(length) {
+                ui.vertical(|ui| {
+                    for (edge, label) in [(false, "Стержни"), (true, "Мин. ребро пластин")]
+                    {
+                        if ui
+                            .selectable_label(self.schema_analysis.min_edge == edge, label)
+                            .clicked()
+                        {
+                            self.set_schema_analysis_mode(Some(if edge {
+                                Mode::MinEdge
+                            } else {
+                                Mode::BarLength
+                            }));
+                        }
+                    }
+                });
+            }
         });
     }
 
@@ -522,6 +608,13 @@ impl App {
         if self.schema_analysis.mode == mode {
             return;
         }
+        if mode.is_some_and(Mode::element_metric) && self.fe_mesh.is_none() {
+            return;
+        }
+        if matches!(mode, Some(Mode::BarLength | Mode::MinEdge)) {
+            self.schema_analysis.min_edge = mode == Some(Mode::MinEdge);
+        }
+        self.schema_analysis.elements = Default::default();
         self.schema_analysis.mode = mode;
         if mode.is_some() {
             self.show_results = false;
@@ -536,14 +629,22 @@ impl App {
         self.schema_analysis.mesh.borrow_mut().take();
         self.slab_cache = None;
         self.invalidate_scene_buffers();
-        self.spatial.cache_reset();
+        // A mosaic changes the render buffers, not the physical FE topology.
+        if self.fe_mesh.is_some() {
+            self.spatial.visibility_reset();
+        } else {
+            self.spatial.cache_reset();
+        }
     }
     pub(super) fn schema_surface_ink(
         &self,
         scene: &crate::plan_trace::fem::shell::Scene,
+        index: usize,
         s: &crate::plan_trace::fem::shell::Surface,
     ) -> Option<Color32> {
-        self.schema_analysis.mode?;
+        if self.schema_analysis.mode?.element_metric() {
+            return self.element_ink(false, index);
+        }
         let owner = s.support.or_else(|| {
             s.display.first().and_then(|i| {
                 self.fe_mesh
@@ -577,6 +678,12 @@ impl App {
             .or(Some(Color32::GRAY))
     }
     pub(super) fn paint_schema_mesh(&self, painter: &egui::Painter, rect: Rect) {
+        if self.element_mosaic() {
+            if !self.bar_mosaic() {
+                self.paint_element_plan(painter, rect);
+            }
+            return;
+        }
         if self
             .schema_analysis
             .mode

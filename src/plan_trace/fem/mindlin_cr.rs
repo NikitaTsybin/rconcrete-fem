@@ -130,6 +130,7 @@ fn point_optional(
             .all(|v| *v >= -1e-8 && *v <= 1. + 1e-8)
         {
             super::cut_forces::active(i);
+            super::cut_forces::point(p, force);
             scatter(&cells[i], dofs[i], p, force, f);
             return Some(i);
         }
@@ -259,6 +260,7 @@ pub(super) fn solve(
     self_weight: &BTreeSet<u64>,
     g: f64,
     size: f64,
+    independent_cuts: bool,
 ) -> Result<Results, String> {
     let nv = mesh.nodes.len();
     let ne = mesh.edges.len();
@@ -381,7 +383,7 @@ pub(super) fn solve(
                 "Сборка вектора нагрузок: загружение {id}"
             ));
             crate::plan_trace::fem::progress::check_cancel()?;
-            super::cut_forces::begin(all, cells.len());
+            super::cut_forces::begin(all, cells.len(), independent_cuts);
             let (mut f, mut loads_kn_m2) = loads(cells, &dofs, &index, all, id, g, step, ndof)?;
             if self_weight.contains(&id) {
                 for (i, c) in cells.iter().enumerate() {
@@ -418,7 +420,7 @@ pub(super) fn solve(
             if q.iter().any(|v| !v.is_finite()) {
                 return Err("P2/CR: нечисловое решение".into());
             }
-            let mut cuts = super::cut_forces::Collector::new(all);
+            let mut cuts = super::cut_forces::Collector::with_mode(all, independent_cuts);
             crate::plan_trace::fem::progress::stage("Восстановление усилий и реакций");
             crate::plan_trace::fem::progress::check_cancel()?;
             let mut residual = f.iter().map(|v| -v).collect::<Vec<_>>();
@@ -457,7 +459,7 @@ pub(super) fn solve(
                             [values[3 + e], -values[7 + 2 * e], values[6 + 2 * e]],
                         ));
                     }
-                    cuts.add(&poly, actions);
+                    cuts.add_cell(ci, &poly, actions);
                 }
                 let (m, s) = recover(&c.triangle, c.material, local);
                 if cuts.enabled() {

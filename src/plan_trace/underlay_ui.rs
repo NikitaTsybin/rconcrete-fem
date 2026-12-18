@@ -8,18 +8,34 @@ pub(super) struct PdfChoice {
     pages: usize,
     selected: usize,
 }
-pub(super) enum PdfImport {
+pub(super) enum SheetImport {
     Choose(PdfChoice),
     Ready(Vec<Underlay>),
 }
-pub(super) fn prepare_pdf(bytes: Vec<u8>, name: String) -> Result<PdfImport, String> {
+pub(super) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "tif", "tiff"];
+
+pub(super) fn prepare_image(bytes: Vec<u8>, name: String) -> Result<SheetImport, String> {
+    let image = crate::plan_trace::underlay::RasterImage::decode(bytes.into())?;
+    Ok(SheetImport::Ready(vec![Underlay {
+        id: 0,
+        name,
+        visible: true,
+        transparency: 0.,
+        origin: [0., 0.],
+        scale: 1.,
+        scale_y: None,
+        angle_rad: 0.,
+        data: Data::Image(image),
+    }]))
+}
+pub(super) fn prepare_pdf(bytes: Vec<u8>, name: String) -> Result<SheetImport, String> {
     let pages = crate::plan_trace::pdf_import::page_count(&bytes)?;
     if pages == 1 {
-        Ok(PdfImport::Ready(
+        Ok(SheetImport::Ready(
             crate::plan_trace::underlay::from_pdf_bytes(bytes, &name)?,
         ))
     } else {
-        Ok(PdfImport::Choose(PdfChoice {
+        Ok(SheetImport::Choose(PdfChoice {
             bytes,
             name,
             pages,
@@ -27,7 +43,7 @@ pub(super) fn prepare_pdf(bytes: Vec<u8>, name: String) -> Result<PdfImport, Str
         }))
     }
 }
-pub(super) fn read_pdf_input(path: &std::path::Path) -> Result<PdfImport, String> {
+pub(super) fn read_pdf_input(path: &std::path::Path) -> Result<SheetImport, String> {
     let input = crate::plan_trace::platform::read(path).map_err(|e| e.to_string())?;
     let length = input.len() as u64;
     if length > 64 * 1024 * 1024 {
@@ -45,10 +61,10 @@ impl App {
     pub(super) fn pdf_busy(&self) -> bool {
         self.pdf_load.is_some() || self.pdf_choice.is_some()
     }
-    pub(super) fn accept_pdf_import(&mut self, result: PdfImport) {
+    pub(super) fn accept_sheet_import(&mut self, result: SheetImport) {
         match result {
-            PdfImport::Ready(pages) => self.append_pdf_pages(pages),
-            PdfImport::Choose(choice) => {
+            SheetImport::Ready(pages) => self.append_sheets(pages),
+            SheetImport::Choose(choice) => {
                 self.status = format!("PDF: выберите страницу из {}", choice.pages);
                 self.pdf_choice = Some(choice);
             }
@@ -68,7 +84,7 @@ impl App {
                 &choice.name,
                 choice.selected,
             )
-            .map(|p| Some(PdfImport::Ready(vec![p])));
+            .map(|p| Some(SheetImport::Ready(vec![p])));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -219,22 +235,33 @@ impl App {
     }
     pub(super) fn underlay_controls(&mut self, ui: &mut egui::Ui) {
         let busy = self.pdf_busy() || self.load.is_some();
-        if ui
+        let pdf = ui
             .add_enabled(!busy, egui::Button::new("Импорт *.PDF"))
-            .clicked()
-        {
+            .clicked();
+        let image = ui
+            .add_enabled(!busy, egui::Button::new("Импорт изображения"))
+            .on_hover_text("PNG, JPEG, BMP или TIFF. Начальный масштаб 1 мм на пиксель.")
+            .clicked();
+        if pdf || image {
             let (tx, rx) = mpsc::channel();
             self.pdf_load = Some(rx);
             let ctx = ui.ctx().clone();
             crate::plan_trace::platform::spawn(move || {
-                let result = if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PDF", &["pdf"])
-                    .pick_file()
-                {
-                    read_pdf_input(&path).map(Some)
+                let dialog = if image {
+                    rfd::FileDialog::new().add_filter("Изображения", IMAGE_EXTENSIONS)
                 } else {
-                    Ok(None)
+                    rfd::FileDialog::new().add_filter("PDF", &["pdf"])
                 };
+                let result = dialog.pick_file().map(|path| {
+                    if image {
+                        let bytes = crate::plan_trace::platform::read(&path)
+                            .map_err(|e| e.to_string())?;
+                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        prepare_image(bytes, name)
+                    } else {
+                        read_pdf_input(&path)
+                    }
+                }).transpose();
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
@@ -254,6 +281,7 @@ impl App {
         let mut save = None;
         let mut reload = None;
         let mut select = None;
+        let mut properties = None;
         let locked = self.underlays_locked || self.input_locked;
         let can_reload = !locked && self.load.is_none() && !self.pdf_busy();
         let selected = self.selected_underlay;
@@ -263,11 +291,13 @@ impl App {
             .iter()
             .any(|u| matches!(u.data, Data::Pdf { .. }))
         {
-            ui.checkbox(&mut self.vector_pdf,"Векторное отображение PDF").on_hover_text("Экспериментальный режим. Геометрия и текст готовятся один раз. Сложные страницы и страницы с изображениями автоматически отображаются растрово. Можно отключить для сравнения.");
+            ui.checkbox(&mut self.vector_pdf, "Векторное отображение PDF")
+                .on_hover_text("Включает отображение и привязки к линиям PDF. Встроенные изображения остаются растровыми. Если векторное отображение недоступно, FEM показывает растровую копию. Исходная страница сохраняется без изменений.");
         }
         let pdf_info = self
             .underlays
             .iter()
+            .filter(|u| matches!(u.data, Data::Pdf { .. }))
             .map(|u| {
                 (
                     u.id,
@@ -278,13 +308,13 @@ impl App {
         let visible = self.show_dxf;
         let floor_list = self.floor_list;
         let building = self.building.clone();
-        for is_dxf in [true, false] {
-            let label = if is_dxf { "DXF / DWG" } else { "PDF" };
+        for label in ["DXF / DWG", "PDF", "Изображения"] {
+            let is_dxf = label == "DXF / DWG";
             let count = self
                 .underlays
                 .iter()
                 .filter(|u| {
-                    matches!(u.data, Data::Dxf(_)) == is_dxf
+                    u.data.category() == label
                         && floor_list.is_none_or(|id| {
                             building
                                 .underlay_floors
@@ -299,11 +329,11 @@ impl App {
                 continue;
             }
             egui::CollapsingHeader::new(format!("{label} ({count})"))
-                .id_salt(("underlay_category", is_dxf))
+                .id_salt(("underlay_category", label))
                 .default_open(false)
                 .show(ui, |ui| {
                     for object in self.underlays.iter_mut().filter(|u| {
-                        matches!(u.data, Data::Dxf(_)) == is_dxf
+                        u.data.category() == label
                             && floor_list.is_none_or(|id| {
                                 building
                                     .underlay_floors
@@ -316,6 +346,7 @@ impl App {
                         ui.push_id(object.id, |ui| {
                             egui::CollapsingHeader::new(&object.name)
                                 .id_salt("underlay_object")
+                                .wrap_mode(egui::TextWrapMode::Truncate)
                                 .default_open(false)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -400,7 +431,16 @@ impl App {
                                             },
                                         );
                                     });
-                                    if !is_dxf {if let Some(info)=pdf_info.get(&object.id) {ui.add(egui::Label::new(info).wrap());}}
+                                    if let Some(info) = pdf_info.get(&object.id) {
+                                        ui.add(egui::Label::new(info).wrap());
+                                    }
+                                    if let Data::Image(image) = &object.data {
+                                        let [w, h] = image.size_mm;
+                                        let [sx, sy] = object.transform().scale;
+                                        ui.add(egui::Label::new(format!(
+                                            "{w} × {h} пикс. · {:.1} × {:.1} мм", w * sx, h * sy
+                                        )).wrap());
+                                    }
                                     if is_dxf {
                                         egui::CollapsingHeader::new("Слои DXF / DWG")
                                             .default_open(false)
@@ -409,7 +449,11 @@ impl App {
                                                     layer_controls(ui, &mut self.layers, object.id);
                                             });
                                     }
-                                }).header_response.context_menu(|ui| {
+                                }).header_response.on_hover_text(&object.name).context_menu(|ui| {
+                                    if ui.button("Свойства").clicked() {
+                                        properties = Some(object.id);
+                                        ui.close();
+                                    }
                                     if is_dxf && ui.add_enabled(can_reload, egui::Button::new("Обновить из…")).clicked() {reload=Some(object.id);ui.close();}
                                     if ui.add_enabled(underlay_export::available(object),egui::Button::new("Сохранить как…")).on_disabled_hover_text("Исходный файл не сохранён в проекте. Импортируйте подложку заново.").clicked() {save=Some(object.id);ui.close();}
                                     if ui.button(if object.visible {"Скрыть"} else {"Показать"}).clicked() {object.visible=!object.visible;changed=true;ui.close();}
@@ -419,6 +463,9 @@ impl App {
                         });
                     }
                 });
+        }
+        if let Some(id) = properties {
+            self.inspect_tree_item(object_properties::Item::Underlay(id));
         }
         if let Some(id) = save {
             self.save_underlay_as(id);
@@ -449,13 +496,21 @@ impl App {
             self.rebuild_index();
         }
     }
-    pub(super) fn append_pdf_pages(&mut self, mut pages: Vec<Underlay>) {
+    pub(super) fn append_sheets(&mut self, mut pages: Vec<Underlay>) {
         self.migrate_underlay();
         let next = self.next_underlay_id();
         for (i, p) in pages.iter_mut().enumerate() {
             p.id = next + i as u64;
         }
-        self.status = format!("PDF: импортировано страниц {}", pages.len());
+        if let Some(page) = pages.first().filter(|p| matches!(p.data, Data::Image(_))) {
+            self.building.underlay_floors.insert(page.id, self.building.active);
+            if let Some(view) = self.editing_views.active {
+                self.building.underlay_views.insert(page.id, view);
+            }
+            self.status = "Изображение добавлено. Масштаб 1 мм на пиксель".into();
+        } else {
+            self.status = format!("PDF: импортировано страниц {}", pages.len());
+        }
         self.underlays.extend(pages);
         self.sync_underlays();
         self.fit = true;
@@ -466,14 +521,17 @@ impl App {
             Some(Ok(result)) => {
                 self.pdf_load = None;
                 match result {
-                    Ok(Some(result)) => self.accept_pdf_import(result),
-                    Ok(None) => self.status = "Выбор PDF отменён".into(),
+                    Ok(Some(result)) => self.accept_sheet_import(result),
+                    Ok(None) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { self.status = "Выбор файла подложки отменён".into(); }
+                    }
                     Err(e) => self.status = e,
                 }
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.pdf_load = None;
-                self.status = "Импорт PDF прерван".into();
+                self.status = "Импорт подложки прерван".into();
             }
             _ => {}
         }
@@ -551,22 +609,15 @@ impl App {
                 && u.visible
                 && u.transparency < 1.
         }) {
-            let Data::Pdf {
-                width,
-                height,
-                rgba,
-                size_mm,
-                ..
-            } = &u.data
-            else {
+            let Some(([width, height], size_mm, rgba)) = u.data.preview() else {
                 continue;
             };
-            let corners = [[0., 0.], [size_mm[0], 0.], *size_mm, [0., size_mm[1]]]
+            let corners = [[0., 0.], [size_mm[0], 0.], size_mm, [0., size_mm[1]]]
                 .map(|p| self.camera.screen(u.point(p), rect));
             if !Rect::from_points(&corners).intersects(rect) {
                 continue;
             }
-            let display = if self.vector_pdf {
+            let display = if self.vector_pdf && matches!(u.data, Data::Pdf { .. }) {
                 self.pdf_vectors.borrow_mut().get(u, painter.ctx())
             } else {
                 super::super::pdf_vector_cache::Display::Raster
@@ -588,6 +639,7 @@ impl App {
                     continue;
                 }
                 super::super::pdf_vector_cache::Display::Pending => vec![],
+                super::super::pdf_vector_cache::Display::Raster if matches!(u.data, Data::Image(_)) => vec![],
                 super::super::pdf_vector_cache::Display::Raster => self
                     .pdf_tiles
                     .borrow_mut()
@@ -597,7 +649,7 @@ impl App {
                 painter.ctx().load_texture(
                     format!("pdf_{}", u.id),
                     egui::ColorImage::from_rgba_unmultiplied(
-                        [*width as usize, *height as usize],
+                        [width as usize, height as usize],
                         rgba,
                     ),
                     egui::TextureOptions::LINEAR,
@@ -695,7 +747,7 @@ mod tests {
     fn multipage_pdf_waits_for_choice_and_imports_only_the_chosen_original_page_number() {
         let bytes = crate::plan_trace::pdf_import::test_pdf(20);
         let mut a = App::default();
-        a.accept_pdf_import(prepare_pdf(bytes, "План.pdf".into()).unwrap());
+        a.accept_sheet_import(prepare_pdf(bytes, "План.pdf".into()).unwrap());
         assert!(a.pdf_busy() && a.pdf_load.is_none() && a.underlays.is_empty());
         let choice = a.pdf_choice.as_mut().unwrap();
         assert_eq!(choice.pages, 20);
@@ -710,7 +762,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        a.accept_pdf_import(result);
+        a.accept_sheet_import(result);
         assert!(!a.pdf_busy());
         assert_eq!(a.underlays.len(), 1);
         assert_eq!(a.underlays[0].name, "План.pdf · стр. 20");
@@ -733,7 +785,7 @@ mod tests {
     fn pdf_page_choice_cancel_and_file_cancel_clear_busy_state_without_changing_scene() {
         let ctx = egui::Context::default();
         let mut a = App::default();
-        a.accept_pdf_import(
+        a.accept_sheet_import(
             prepare_pdf(crate::plan_trace::pdf_import::test_pdf(2), "two.pdf".into()).unwrap(),
         );
         let _ = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
@@ -770,8 +822,8 @@ mod tests {
         let mut a = App::default();
         let input =
             prepare_pdf(crate::plan_trace::pdf_import::test_pdf(1), "one.pdf".into()).unwrap();
-        assert!(matches!(&input,PdfImport::Ready(pages) if pages.len()==1));
-        a.accept_pdf_import(input);
+        assert!(matches!(&input,SheetImport::Ready(pages) if pages.len()==1));
+        a.accept_sheet_import(input);
         assert_eq!(a.underlays.len(), 1);
         assert!(!a.pdf_busy());
         let Data::Pdf { page, .. } = a.underlays[0].data else {

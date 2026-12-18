@@ -48,6 +48,7 @@ impl App {
         self.selected == Some(id) || self.selection_ids.contains(&id)
     }
     pub(super) fn select_only(&mut self, id: Option<u64>) {
+        self.properties.follow_selection();
         let id = id.filter(|id| {
             self.contours
                 .iter()
@@ -84,6 +85,7 @@ impl App {
         modifiers: egui::Modifiers,
     ) {
         let dimensions = measurements.into_iter().collect::<BTreeSet<_>>();
+        self.properties.follow_selection();
         let ids = ids.into_iter().collect::<BTreeSet<_>>();
         let underlays = underlays.into_iter().collect::<BTreeSet<_>>();
         if !modifiers.shift && !modifiers.ctrl {
@@ -222,7 +224,8 @@ impl App {
             return false;
         }
         match &u.data {
-            crate::plan_trace::underlay::Data::Pdf { .. } => self.underlay_filter[1],
+            crate::plan_trace::underlay::Data::Pdf { .. }
+            | crate::plan_trace::underlay::Data::Image(_) => self.underlay_filter[1],
             crate::plan_trace::underlay::Data::Dxf(d) => {
                 self.underlay_filter[0]
                     && (d.layers.is_empty()
@@ -313,7 +316,7 @@ impl App {
                 ui.checkbox(&mut self.columns_selectable, "Колонны");
                 ui.checkbox(&mut self.foundation_selectable, "Основания");
                 ui.checkbox(&mut self.underlay_filter[0], "Подложки DXF");
-                ui.checkbox(&mut self.underlay_filter[1], "Подложки PDF");
+                ui.checkbox(&mut self.underlay_filter[1], "Подложки PDF и изображения");
                 if self.fe_mesh.is_some() {
                     ui.checkbox(&mut self.fe_selection.enabled[0], "КЭ оболочек");
                     ui.checkbox(&mut self.fe_selection.enabled[1], "КЭ стержней");
@@ -515,6 +518,7 @@ pub(super) fn read_filter<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[boo
 pub(super) struct FeSelection {
     pub enabled: [bool; 2],
     pub items: std::collections::BTreeSet<(u8, usize)>,
+    pub(super) pick_revision: u64,
     generation: u64,
 }
 impl FeSelection {
@@ -530,6 +534,7 @@ impl FeSelection {
         let Some(hit) = hit else {
             return false;
         };
+        self.pick_revision = self.pick_revision.wrapping_add(1);
         if modifiers.ctrl {
             self.items.remove(&hit);
         } else {
@@ -544,6 +549,7 @@ impl FeSelection {
         if items.is_empty() {
             return;
         }
+        self.pick_revision = self.pick_revision.wrapping_add(1);
         if modifiers.ctrl {
             for item in items {
                 self.items.remove(&item);
@@ -580,6 +586,20 @@ impl App {
         let Some(pointer) = response.interact_pointer_pos() else {
             return false;
         };
+        if let Some(items) = self.element_band_items(rect, pointer) {
+            if self.fe_selection.enabled[usize::from(self.bar_mosaic())] {
+                self.fe_selection.refresh(self.mesh_generation);
+                self.fe_selection.select_many(items, modifiers);
+            } else {
+                self.status = if self.bar_mosaic() {
+                    "Включите «КЭ стержней» в фильтре выделения"
+                } else {
+                    "Включите «КЭ оболочек» в фильтре выделения"
+                }
+                .into();
+            }
+            return true;
+        }
         if let Some(ids) = self.schema_legend_selection(rect, pointer) {
             if !ids.is_empty() {
                 self.select_ids(ids, modifiers);

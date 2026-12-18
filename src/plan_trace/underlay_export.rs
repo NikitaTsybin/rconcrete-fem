@@ -5,10 +5,12 @@ pub(super) fn available(u: &Underlay) -> bool {
     match &u.data {
         Data::Dxf(d) => d.original.as_ref().is_some_and(|s| !s.bytes.is_empty()),
         Data::Pdf { source, .. } => source.as_ref().is_some_and(|s| !s.is_empty()),
+        Data::Image(image) => !image.source.is_empty(),
     }
 }
 pub(super) fn data(u: &Underlay) -> Result<(&'static str, Vec<u8>), String> {
     match &u.data {
+        Data::Image(image) => Ok((image.extension, image.source.as_ref().clone())),
         Data::Dxf(d) => {
             let original = d
                 .original
@@ -57,6 +59,16 @@ impl App {
         };
         let name = match &u.data {
             Data::Dxf(d) => d.original.as_ref().unwrap().name.clone(),
+            Data::Image(_) => {
+                let path = std::path::Path::new(&u.name);
+                let suffix = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+                let suffix = suffix.to_ascii_lowercase();
+                if suffix == ext || matches!((suffix.as_str(), ext), ("jpeg", "jpg") | ("tiff", "tif")) {
+                    u.name.clone()
+                } else {
+                    format!("{}.{ext}", u.name)
+                }
+            }
             _ => format!("{}.pdf", u.name.trim_end_matches(".pdf")),
         };
         let Some(path) = rfd::FileDialog::new()

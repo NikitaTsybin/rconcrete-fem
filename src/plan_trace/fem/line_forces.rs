@@ -24,58 +24,67 @@ pub(super) fn integrate(
     for i in 0..poly.len() {
         let a = poly[i];
         let b = poly[(i + 1) % poly.len()];
-        let dx = (b[0] - a[0]) / 1000.;
-        let dy = (b[1] - a[1]) / 1000.;
-        let length = dx.hypot(dy);
-        if length < 1e-12 {
-            return Err("Вырожденное ребро КЭ".into());
-        }
-        let t = [dx / length, dy / length];
-        let n = [t[1] * area.signum(), -t[0] * area.signum()];
-        let mnt =
-            |m: [f64; 3]| n[0] * (m[0] * t[0] + m[2] * t[1]) + n[1] * (m[2] * t[0] + m[1] * t[1]);
-        let mut result = [0.; 3];
-        let ends = if kirchhoff {
-            Some([
-                mnt(sample(a).ok_or("Нет поля моментов на начале ребра")?.0),
-                mnt(sample(b).ok_or("Нет поля моментов на конце ребра")?.0),
-            ])
-        } else {
-            None
-        };
-        for (x, w) in GAUSS {
-            let u = (1. + x) * 0.5;
-            let p = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
-            let (m, q) = sample(p).ok_or("Не удалось вычислить поле усилий в точке ребра")?;
-            if m.into_iter().chain(q).any(|v| !v.is_finite()) {
-                return Err("Нечисловое поле усилий на ребре".into());
-            }
-            let mut shear = q[0] * n[0] + q[1] * n[1];
-            let couple = if let Some([ma, mb]) = ends {
-                shear += (mb - ma) / length;
-                let mnn = n[0] * (m[0] * n[0] + m[2] * n[1]) + n[1] * (m[2] * n[0] + m[1] * n[1]);
-                [mnn * n[1], -mnn * n[0]]
-            } else {
-                [m[2] * n[0] + m[1] * n[1], -(m[0] * n[0] + m[2] * n[1])]
-            };
-            let ds = length * w * 0.5;
-            result[0] += shear * ds;
-            result[1] += (couple[0] - p[1] / 1000. * shear) * ds;
-            result[2] += (couple[1] + p[0] / 1000. * shear) * ds;
-        }
-        // Oriented endpoint terms of -Mnt * delta(w), including open ends.
-        // Added once per directed element side, so shared endpoints telescope
-        // only where the one-sided twisting fields actually agree.
-        if let Some([ma, mb]) = ends {
-            for (p, f) in [(a, ma), (b, -mb)] {
-                result[0] += f;
-                result[1] -= p[1] / 1000. * f;
-                result[2] += p[0] / 1000. * f;
-            }
-        }
-        out.push(result);
+        out.push(segment(a, b, area.signum(), &mut sample, kirchhoff)?);
     }
     Ok(out)
+}
+
+pub(super) fn segment(
+    a: Point,
+    b: Point,
+    orientation: f64,
+    sample: &mut impl FnMut(Point) -> Option<([f64; 3], [f64; 2])>,
+    kirchhoff: bool,
+) -> Result<[f64; 3], String> {
+    let dx = (b[0] - a[0]) / 1000.;
+    let dy = (b[1] - a[1]) / 1000.;
+    let length = dx.hypot(dy);
+    if length < 1e-12 {
+        return Err("Вырожденное ребро КЭ".into());
+    }
+    let t = [dx / length, dy / length];
+    let n = [t[1] * orientation, -t[0] * orientation];
+    let mnt = |m: [f64; 3]| n[0] * (m[0] * t[0] + m[2] * t[1]) + n[1] * (m[2] * t[0] + m[1] * t[1]);
+    let mut result = [0.; 3];
+    let ends = if kirchhoff {
+        Some([
+            mnt(sample(a).ok_or("Нет поля моментов на начале ребра")?.0),
+            mnt(sample(b).ok_or("Нет поля моментов на конце ребра")?.0),
+        ])
+    } else {
+        None
+    };
+    for (x, w) in GAUSS {
+        let u = (1. + x) * 0.5;
+        let p = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+        let (m, q) = sample(p).ok_or("Не удалось вычислить поле усилий в точке ребра")?;
+        if m.into_iter().chain(q).any(|v| !v.is_finite()) {
+            return Err("Нечисловое поле усилий на ребре".into());
+        }
+        let mut shear = q[0] * n[0] + q[1] * n[1];
+        let couple = if let Some([ma, mb]) = ends {
+            shear += (mb - ma) / length;
+            let mnn = n[0] * (m[0] * n[0] + m[2] * n[1]) + n[1] * (m[2] * n[0] + m[1] * n[1]);
+            [mnn * n[1], -mnn * n[0]]
+        } else {
+            [m[2] * n[0] + m[1] * n[1], -(m[0] * n[0] + m[2] * n[1])]
+        };
+        let ds = length * w * 0.5;
+        result[0] += shear * ds;
+        result[1] += (couple[0] - p[1] / 1000. * shear) * ds;
+        result[2] += (couple[1] + p[0] / 1000. * shear) * ds;
+    }
+    // Oriented endpoint terms of -Mnt * delta(w), including open ends.
+    // Added once per directed element side, so shared endpoints telescope
+    // only where the one-sided twisting fields actually agree.
+    if let Some([ma, mb]) = ends {
+        for (p, f) in [(a, ma), (b, -mb)] {
+            result[0] += f;
+            result[1] -= p[1] / 1000. * f;
+            result[2] += p[0] / 1000. * f;
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn nodal_reference(

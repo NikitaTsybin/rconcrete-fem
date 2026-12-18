@@ -24,6 +24,7 @@ pub struct NodalAction {
 pub(super) enum LoadEvent {
     Point {
         surface: usize,
+        world_m: Point,
         local: Point,
         force: V3,
         direct_node: bool,
@@ -272,6 +273,7 @@ fn emit_point(
             if restrict.is_none_or(|selected| selected == surface) {
                 emit(LoadEvent::Point {
                     surface,
+                    world_m: point,
                     local,
                     force,
                     direct_node: nodal_z.is_some_and(|z| {
@@ -738,6 +740,7 @@ pub fn nodal_actions(
                             local,
                             force,
                             direct_node: false,
+                            ..
                         } if surface == selected => {
                             cell.force_into(local, force.map(|v| v * weight), |row, v| {
                                 for &(d, w) in row {
@@ -1245,6 +1248,7 @@ mod tests {
                 10.,
                 800.,
                 n,
+                false,
             )
             .unwrap();
             let case = saved_case(&scene, &cells, &beams, &vec![0.; n], &rot, 1);
@@ -1632,6 +1636,7 @@ mod tests {
                         10.,
                         2000.,
                         n,
+                        false,
                     )
                     .unwrap();
                     assert!((prepared.f[3 * loaded + 2] + 7.).abs() < 1e-12);
@@ -1690,6 +1695,7 @@ mod tests {
                         10.,
                         2000.,
                         n,
+                        false,
                     )
                     .unwrap();
                     // Half of this source line lies outside the mesh. Its

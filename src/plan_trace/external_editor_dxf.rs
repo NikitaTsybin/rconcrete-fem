@@ -516,7 +516,7 @@ fn poly(r: &Record) -> Result<Shape, String> {
         || (r.n(230, 1.)? - 1.).abs() > 1e-9
         || r.n(38, 0.)?.abs() > EPS
     {
-        return Err("DXF: сохраняйте геометрию в плоскости XY, Z=0".into());
+        return Err("Сохраняйте геометрию в плоскости XY, Z=0".into());
     }
     let mut vertices: Vec<Vertex> = vec![];
     let mut y = false;
@@ -674,7 +674,7 @@ fn entity_shape(
         || r.n(220, 0.)?.abs() > EPS
         || (r.n(230, 1.)? - 1.).abs() > 1e-9
     {
-        return Err("DXF должен оставаться плоским: XY, Z=0".into());
+        return Err("Чертёж должен оставаться плоским: XY, Z=0".into());
     }
     for v in &mut shape.vertices {
         for k in 0..2 {
@@ -720,10 +720,25 @@ pub(super) fn read(bytes: &[u8]) -> Result<Prepared, String> {
         .filter(|(c, _)| *c == 1)
         .map(|(_, s)| s.as_str())
         .collect::<String>();
+    prepare(&json, &records)
+}
+
+#[path = "external_editor_dwg.rs"]
+mod dwg;
+
+pub(super) fn read_update(bytes: &[u8]) -> Result<Prepared, String> {
+    if bytes.starts_with(b"AC10") {
+        dwg::read(bytes)
+    } else {
+        read(bytes)
+    }
+}
+
+fn prepare(json: &str, records: &[Record]) -> Result<Prepared, String> {
     let manifest: Manifest =
-        serde_json::from_str(&json).map_err(|_| "Повреждены служебные данные DXF")?;
+        serde_json::from_str(json).map_err(|_| "Повреждены служебные данные чертежа")?;
     if manifest.format != FORMAT || manifest.version != 1 || manifest.items.len() > 100_000 {
-        return Err("Неподдерживаемая версия внешнего DXF".into());
+        return Err("Неподдерживаемая версия внешнего чертежа".into());
     }
     let expected = manifest
         .items
@@ -731,12 +746,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<Prepared, String> {
         .map(|i| (i.id, i))
         .collect::<BTreeMap<_, _>>();
     if expected.len() != manifest.items.len() {
-        return Err("Повторяющиеся ID в паспорте DXF".into());
+        return Err("Повторяющиеся ID в паспорте чертежа".into());
     }
     let mut block_defs = BTreeMap::<String, Vec<&Record>>::new();
     let mut block = None;
     let mut section = String::new();
-    for r in &records {
+    for r in records {
         if r.kind == "SECTION" {
             section = r.s(2).into();
         }
@@ -758,7 +773,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Prepared, String> {
     let mut shape_errors = BTreeMap::new();
     let mut ignored = 0;
     let mut total = 0;
-    for r in &records {
+    for r in records {
         if r.kind == "SECTION" {
             section = r.s(2).into();
             continue;
@@ -776,13 +791,13 @@ pub(super) fn read(bytes: &[u8]) -> Result<Prepared, String> {
             .filter(|(c, _)| *c == 1000)
             .map(|(_, s)| s.as_str())
             .collect::<String>();
-        let tag: Tag = serde_json::from_str(&raw).map_err(|_| "Повреждён ID объекта DXF")?;
+        let tag: Tag = serde_json::from_str(&raw).map_err(|_| "Повреждён ID объекта чертежа")?;
         if tag.project != manifest.project {
-            return Err("В DXF смешаны объекты разных проектов FEM".into());
+            return Err("В чертеже смешаны объекты разных проектов FEM".into());
         }
         let item = *expected
             .get(&tag.id)
-            .ok_or("В DXF добавлен неизвестный объект FEM")?;
+            .ok_or("В чертеже добавлен неизвестный объект FEM")?;
         if shapes.contains_key(&item.id) || shape_errors.contains_key(&item.id) {
             shapes.remove(&item.id);
             shape_errors.insert(
@@ -798,7 +813,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Prepared, String> {
             Ok(shape) => {
                 total += shape.vertices.len();
                 if total > MAX_POINTS {
-                    return Err("Превышено 500000 вершин DXF".into());
+                    return Err("Превышено 500000 вершин чертежа".into());
                 }
                 shapes.insert(item.id, shape);
             }

@@ -79,7 +79,7 @@ const TABS: [(&str, &[(Category, &str)]); 5] = [
             (Auxiliary, "Вспомогательные линии"),
             (MeshRegions, "Области КЭ и ограничения сетки"),
             (LoadSummary, "Области суммирования"),
-            (Underlays, "Подложки DXF / DWG / PDF"),
+            (Underlays, "Подложки DXF / DWG / PDF и изображения"),
             (Views, "Сохранённые виды"),
             (Dimensions, "Размеры"),
         ],

@@ -720,7 +720,7 @@ impl App {
                 }
                 if !self.underlays.is_empty() {
                     ui.collapsing("Подложки вида", |ui| {
-                        ui.small("Выберите уже импортированные DXF / DWG / PDF");
+                        ui.small("Выберите импортированные DXF, DWG, PDF или изображения");
                         ui.add_enabled_ui(!self.input_locked && !self.underlays_locked, |ui| {
                             for u in &self.underlays {
                                 let mut attached =

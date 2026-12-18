@@ -88,7 +88,12 @@ pub(super) fn restore(
     if options.loads {
         if let Some(stamps) = stamps {
             progress("Восстановление исходных нагрузок…");
-            append_stamp_loads(&mut result, stamps, options.rounding);
+            append_stamp_loads(
+                &mut result,
+                stamps,
+                options.rounding,
+                physical.map(|report| (raw, report)),
+            );
         }
         if let Some(physical) = physical {
             progress("Восстановление нагрузок по КЭ и загружений…");

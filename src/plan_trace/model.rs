@@ -184,8 +184,25 @@ fn default_axis_extension() -> f64 {
 fn is_default_axis_extension(value: &f64) -> bool {
     *value == default_axis_extension()
 }
+/// Display only. Positive direction is up for slabs and outwards for walls.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum PhysicalAnchor {
+    #[default]
+    Center,
+    PositiveFace,
+    NegativeFace,
+}
+impl PhysicalAnchor {
+    fn is_center(&self) -> bool {
+        *self == Self::Center
+    }
+}
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub struct Placement {
+    #[serde(default, skip_serializing_if = "PhysicalAnchor::is_center")]
+    pub physical_anchor: PhysicalAnchor,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub physical_offset_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_color: Option<[u8; 3]>,
     #[serde(
@@ -251,6 +268,8 @@ pub struct Placement {
 impl Default for Placement {
     fn default() -> Self {
         Self {
+            physical_anchor: PhysicalAnchor::Center,
+            physical_offset_mm: 0.,
             load_color: None,
             axis_extension_mm: default_axis_extension(),
             receives_wind: false,
@@ -287,13 +306,28 @@ fn no_end_releases(releases: &[u8; 2]) -> bool {
     *releases == [0; 2]
 }
 impl Placement {
+    pub fn physical_faces(&self, half: f64) -> [f64; 2] {
+        let center = self.physical_offset_mm
+            + match self.physical_anchor {
+                PhysicalAnchor::Center => 0.,
+                PhysicalAnchor::PositiveFace => -half,
+                PhysicalAnchor::NegativeFace => half,
+            };
+        [center - half, center + half]
+    }
     pub fn same_mesh_geometry(&self, other: &Self) -> bool {
-        if self.receives_wind == other.receives_wind && self.load_color == other.load_color {
+        if self.receives_wind == other.receives_wind
+            && self.load_color == other.load_color
+            && self.physical_anchor == other.physical_anchor
+            && self.physical_offset_mm == other.physical_offset_mm
+        {
             return self.same_except_movement_lock(other);
         }
         let mut geometry = self.clone();
         geometry.receives_wind = other.receives_wind;
         geometry.load_color = other.load_color;
+        geometry.physical_anchor = other.physical_anchor;
+        geometry.physical_offset_mm = other.physical_offset_mm;
         geometry.same_except_movement_lock(other)
     }
     pub fn same_except_movement_lock(&self, other: &Self) -> bool {
@@ -316,6 +350,9 @@ impl Placement {
         *self == Self::default()
     }
     pub fn validate(&self) -> Result<(), String> {
+        if !self.physical_offset_mm.is_finite() || self.physical_offset_mm.abs() > 1e6 {
+            return Err("Смещение физики должно быть в пределах ±1000000 мм".into());
+        }
         if self.beam_releases.iter().any(|&mask| mask > 63) {
             return Err("Некорректные направления шарнира стержня".into());
         }

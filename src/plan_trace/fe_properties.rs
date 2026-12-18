@@ -271,11 +271,38 @@ impl State {
         }
     }
 }
+pub(super) fn surface_area_m2(scene: &shell::Scene, surface: &shell::Surface) -> f64 {
+    surface
+        .nodes
+        .get(1..)
+        .unwrap_or(&[])
+        .windows(2)
+        .map(|pair| {
+            let origin = scene.xyz[surface.nodes[0]];
+            let a = scene.xyz[pair[0]];
+            let b = scene.xyz[pair[1]];
+            let u = std::array::from_fn::<_, 3, _>(|k| a[k] - origin[k]);
+            let v = std::array::from_fn::<_, 3, _>(|k| b[k] - origin[k]);
+            let cross = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            0.5 * cross.iter().map(|v| v * v).sum::<f64>().sqrt()
+        })
+        .sum::<f64>()
+        * 1e-6
+}
+pub(super) fn distance_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt()
+}
+
 impl App {
     pub(super) fn properties_window_active(&self) -> bool {
         self.properties.open || self.fe_properties.open
     }
     pub(super) fn open_properties_window(&mut self) {
+        self.properties.follow_selection();
         self.fe_selection.refresh(self.mesh_generation);
         if !self.fe_selection.items.is_empty() {
             if !self.fe_properties.open {
@@ -288,6 +315,11 @@ impl App {
         }
     }
     pub(super) fn toggle_properties_window(&mut self) {
+        self.properties.follow_selection();
+        if self.properties.open {
+            self.properties.open = false;
+            return;
+        }
         self.fe_selection.refresh(self.mesh_generation);
         if !self.fe_selection.items.is_empty() {
             if self.fe_properties.open {
@@ -296,10 +328,10 @@ impl App {
                 self.open_properties_window();
             }
         } else {
-            self.properties.open = !self.properties.open;
+            self.properties.open = true;
         }
     }
-    fn fe_scene_key(&self) -> Vec<u64> {
+    pub(super) fn fe_scene_key(&self) -> Vec<u64> {
         let s = &self.support_height;
         vec![
             self.mesh_generation,
@@ -409,26 +441,7 @@ impl App {
                             })
                             .map(|(id, _)| id)
                     });
-                let area = surface
-                    .nodes
-                    .get(1..)
-                    .unwrap_or(&[])
-                    .windows(2)
-                    .map(|pair| {
-                        let origin = scene.xyz[surface.nodes[0]];
-                        let a = scene.xyz[pair[0]];
-                        let b = scene.xyz[pair[1]];
-                        let u = std::array::from_fn::<_, 3, _>(|k| a[k] - origin[k]);
-                        let v = std::array::from_fn::<_, 3, _>(|k| b[k] - origin[k]);
-                        let cross = [
-                            u[1] * v[2] - u[2] * v[1],
-                            u[2] * v[0] - u[0] * v[2],
-                            u[0] * v[1] - u[1] * v[0],
-                        ];
-                        0.5 * cross.iter().map(|v| v * v).sum::<f64>().sqrt()
-                    })
-                    .sum::<f64>()
-                    * 1e-6;
+                let area = surface_area_m2(scene, surface);
                 let formulation = match (self.element_type, surface.nodes.len()) {
                     (fem::ElementType::Kirchhoff, 4) => "DKQ",
                     (fem::ElementType::Kirchhoff, _) => "DKT",
@@ -448,7 +461,7 @@ impl App {
             PhysicalElement::Beam(i) => {
                 let beam = scene.beams.get(i).ok_or("КЭ больше нет в сетке")?;
                 let [a, b] = beam.nodes.map(|n| scene.xyz[n]);
-                let length = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt() / 1000.;
+                let length = distance_mm(a, b) / 1000.;
                 (
                     scene.surfaces.len() + i + 1,
                     format!("Стержень · {}", self.support_height.beam_theory.label()),

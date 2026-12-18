@@ -411,7 +411,8 @@ impl App {
             std::array::from_fn(|axis| transform.origin[axis] + p[0] * ex[axis] + p[1] * ey[axis])
         };
         match &u.data {
-            UnderlayData::Pdf { size_mm, .. } => {
+            UnderlayData::Pdf { size_mm, .. }
+            | UnderlayData::Image(crate::plan_trace::underlay::RasterImage { size_mm, .. }) => {
                 let Some(texture) = self.pdf_textures.get(&u.id) else {
                     return;
                 };
@@ -624,7 +625,7 @@ impl App {
         let mut underlays = self.underlay_selection.clone();
         underlays.extend(self.selected_underlay);
         if (self.input_locked || self.underlays_locked) && !underlays.is_empty() {
-            self.status = "Подложки PDF / DXF заблокированы".into();
+            self.status = "Подложки заблокированы".into();
             return;
         }
         let dimensions = self.measurements.selected.clone();
@@ -732,7 +733,7 @@ impl App {
             return Err("Некорректные параметры поворота".into());
         }
         if (self.input_locked || self.underlays_locked) && !op.underlays.is_empty() {
-            return Err("Подложки PDF / DXF заблокированы".into());
+            return Err("Подложки заблокированы".into());
         }
         let movement_locked = self.movement_locked_contours();
         if op.ids.iter().any(|id| movement_locked.contains(id)) {

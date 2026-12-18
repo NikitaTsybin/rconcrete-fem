@@ -1,13 +1,14 @@
 [package]
 name = "mini_fem"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 build = "build.rs"
 default-run = "mini_fem"
 
 [dependencies]
 rconcrete-egui-data-editor = { package = "rconcrete-egui-data-editor-038", git = "https://github.com/NikitaTsybin/rconcrete-egui-data-editor.git", rev = "2ec92526539113102efd3b9cc23b24646a57e601", default-features = false }
-mini_fem_dwg_reader = { path = "extra/dwg_reader" }
+mini_fem_dwg_reader = { package = "rconcrete-dwg", git = "https://github.com/NikitaTsybin/rconcrete-dwg.git", rev = "0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f" }
 lir_asp_parser = { path = "extra/lir_asp_rust" }
 lir_binary_writer = { path = "extra/lir_binary_writer" }
 plaxis_offline_writer = { path = "extra/plaxis_offline_writer" }
@@ -16,6 +17,7 @@ glam = "0.30"
 bytemuck = { version = "1", features = ["derive"] }
 encoding_rs = "0.8"
 base64 = "0.22"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 lyon_tessellation = "=1.0.22"
 kurbo = "0.13"
 rfd = "0.15"

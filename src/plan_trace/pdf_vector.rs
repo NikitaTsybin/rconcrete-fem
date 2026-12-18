@@ -10,7 +10,10 @@ use lyon_tessellation::{
     VertexBuffers,
 };
 use pdf::font::Glyph;
-pub const PAGE_BYTES: usize = 56 * 1024 * 1024;
+#[path = "pdf_snap_lines.rs"]
+mod snap_lines;
+const VECTOR_CACHE_MIB: usize = 128;
+pub const PAGE_BYTES: usize = VECTOR_CACHE_MIB * 1024 * 1024;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
@@ -36,9 +39,13 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     pub images: Vec<Image>,
     pub runs: Vec<Run>,
+    pub(crate) snap_lines: snap_lines::Lines,
 }
 impl Mesh {
     pub fn bytes(&self) -> usize {
+        self.render_bytes() + self.snap_lines.bytes()
+    }
+    fn render_bytes(&self) -> usize {
         self.vertices.len() * 20
             + self.indices.len() * 4
             + self.images.iter().map(|i| i.rgba.len()).sum::<usize>()
@@ -66,7 +73,7 @@ impl Mesh {
         self.vertices = vertices;
     }
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = b"PDFVEC03".to_vec();
+        let mut b = b"PDFVEC04".to_vec();
         for n in [
             self.vertices.len(),
             self.indices.len(),
@@ -88,11 +95,12 @@ impl Mesh {
             }
             b.extend(&i.rgba);
         }
+        self.snap_lines.encode(&mut b);
         b
     }
     pub fn decode(b: &[u8]) -> Result<Self, String> {
         let bad = || "PDF: неверная смешанная геометрия".to_string();
-        if b.len() < 24 || b.len() > PAGE_BYTES + 4096 || &b[..8] != b"PDFVEC03" {
+        if b.len() < 28 || b.len() > PAGE_BYTES + 4096 || &b[..8] != b"PDFVEC04" {
             return Err(bad());
         }
         let u = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
@@ -197,8 +205,9 @@ impl Mesh {
             indices,
             runs,
             images,
+            snap_lines: snap_lines::Lines::decode(&b[at..]).ok_or_else(bad)?,
         };
-        if at != b.len() || mesh.bytes() > PAGE_BYTES {
+        if mesh.bytes() > PAGE_BYTES {
             return Err(bad());
         }
         Ok(mesh)
@@ -255,6 +264,7 @@ pub fn extract(bytes: Vec<u8>, number: u32) -> Result<Mesh, String> {
                 image: None,
             }],
             images: vec![],
+            snap_lines: Default::default(),
         },
         norm,
         clips: vec![Clip {
@@ -281,6 +291,8 @@ pub fn extract(bytes: Vec<u8>, number: u32) -> Result<Mesh, String> {
         device.mesh.compact();
         device.mesh.vertices.shrink_to_fit();
         device.mesh.indices.shrink_to_fit();
+        let remaining = PAGE_BYTES.saturating_sub(device.mesh.render_bytes());
+        device.mesh.snap_lines.finish(remaining);
         Ok(device.mesh)
     }
 }
@@ -354,10 +366,10 @@ struct Collector {
 }
 impl Collector {
     fn reserve_mesh(&mut self, additional: usize) -> bool {
-        if self.mesh.bytes() + additional > PAGE_BYTES {
+        if self.mesh.render_bytes() + additional > PAGE_BYTES {
             self.mesh.compact();
         }
-        if self.mesh.bytes() + additional > PAGE_BYTES {
+        if self.mesh.render_bytes() + additional > PAGE_BYTES {
             #[cfg(test)]
             eprintln!(
                 "PDF limit: bytes={} vertices={} triangles={} images={}",
@@ -366,7 +378,9 @@ impl Collector {
                 self.mesh.indices.len() / 3,
                 self.mesh.images.len()
             );
-            self.reject("PDF: векторная страница превышает лимит векторного кеша56МБ");
+            self.reject(&format!(
+                "PDF: геометрия страницы превышает лимит векторного кэша ({VECTOR_CACHE_MIB} МиБ)"
+            ));
             false
         } else {
             true
@@ -492,6 +506,20 @@ impl Collector {
             }
             &dashed
         };
+        // CAD sheets can contain tens of thousands of individually capped lines.
+        // Only the caps need flattening on a straight segment. Keep the original
+        // tolerance for curves, joins and tiny strokes that lyon might merge.
+        let width = props.line_width.max(0.01);
+        let cap_tolerance = (width * 0.01).clamp(0.001, 0.015);
+        let tolerance = match path.elements() {
+            [PathEl::MoveTo(a), PathEl::LineTo(b)]
+                if matches!(props.line_cap, kurbo::Cap::Round)
+                    && a.distance(*b) >= f64::from(cap_tolerance) =>
+            {
+                cap_tolerance
+            }
+            _ => 0.001,
+        };
         let mut builder = Path::builder();
         let mut open = false;
         let p = |p: kurbo::Point| point(p.x as f32, p.y as f32);
@@ -535,11 +563,11 @@ impl Collector {
             _ => LineJoin::Miter,
         };
         let options = StrokeOptions::default()
-            .with_line_width(props.line_width.max(0.01))
+            .with_line_width(width)
             .with_line_cap(cap)
             .with_line_join(join)
             .with_miter_limit(props.miter_limit.max(1.))
-            .with_tolerance(0.001);
+            .with_tolerance(tolerance);
         let matrix = self.norm * transform;
         let xy = |p: lyon_tessellation::math::Point| {
             let q = matrix * kurbo::Point::new(p.x as f64, p.y as f64);
@@ -741,6 +769,11 @@ impl<'a> Device<'a> for Collector {
         if color[3] == 0 {
             return;
         }
+        if self.depth == 0 && path.elements().len() <= 20000 {
+            self.mesh
+                .snap_lines
+                .collect(path, self.norm * transform, self.clips.last().unwrap());
+        }
         match mode {
             PathDrawMode::Fill(rule) => self.fill(path, transform, color, *rule),
             PathDrawMode::Stroke(props) => self.stroke(path, transform, color, props),
@@ -758,21 +791,25 @@ impl<'a> Device<'a> for Collector {
             return;
         }
         match glyph {
-            Glyph::Outline(g) => match mode {
-                GlyphDrawMode::Fill => self.draw_path(
-                    &g.outline(),
-                    transform * glyph_transform,
-                    paint,
-                    &PathDrawMode::Fill(FillRule::NonZero),
-                ),
-                GlyphDrawMode::Stroke(s) => self.draw_path(
-                    &(glyph_transform * g.outline()),
-                    transform,
-                    paint,
-                    &PathDrawMode::Stroke(s.clone()),
-                ),
-                _ => {}
-            },
+            Glyph::Outline(g) => {
+                self.depth += 1;
+                match mode {
+                    GlyphDrawMode::Fill => self.draw_path(
+                        &g.outline(),
+                        transform * glyph_transform,
+                        paint,
+                        &PathDrawMode::Fill(FillRule::NonZero),
+                    ),
+                    GlyphDrawMode::Stroke(s) => self.draw_path(
+                        &(glyph_transform * g.outline()),
+                        transform,
+                        paint,
+                        &PathDrawMode::Stroke(s.clone()),
+                    ),
+                    _ => {}
+                }
+                self.depth -= 1;
+            }
             Glyph::Type3(g) => {
                 if self.depth >= 8 {
                     self.reject("PDF: вложенность шрифта");
@@ -1096,6 +1133,56 @@ pub(super) mod tests {
         assert!(dark > 10 && white > 10);
     }
     #[test]
+    fn pdf_snap_clips_original_dashed_line_without_text_or_triangle_edges() {
+        let doc = document(
+            "q 40 10 120 60 re W n [4 3] 0 d 0 25 m 200 25 l S Q BT /F1 12 Tf 10 70 Td (ABC) Tj ET",
+            "",
+            "",
+            vec![],
+        );
+        let mesh = Mesh::decode(&extract(doc, 1).unwrap().encode()).unwrap();
+        let mut edges = vec![];
+        mesh.snap_lines
+            .visit([200., 100.], [100., 25.], 300., |e| edges.push(e));
+        assert_eq!(edges.len(), 1);
+        let [a, b] = edges[0];
+        assert!((a[0] - 40.).abs() < 1e-4 && (b[0] - 160.).abs() < 1e-4);
+        assert!((a[1] - 25.).abs() < 1e-4 && (b[1] - 25.).abs() < 1e-4);
+    }
+    #[test]
+    fn pdf_snap_merges_visible_intervals_across_clip_triangles() {
+        let doc = document(
+            "q 0 0 m 200 0 l 160 100 l 40 100 l h W n 0 50 m 200 50 l S Q",
+            "",
+            "",
+            vec![],
+        );
+        let mesh = extract(doc, 1).unwrap();
+        let mut edges = vec![];
+        mesh.snap_lines
+            .visit([200., 100.], [100., 50.], 1., |e| edges.push(e));
+        assert_eq!(edges.len(), 1);
+        let [a, b] = edges[0];
+        assert!((a[0] - 20.).abs() < 1e-4 && (b[0] - 180.).abs() < 1e-4);
+    }
+    #[test]
+    fn pdf_vector_cad_lines_keep_round_caps_within_geometry_budget() {
+        let mut content = String::from("0 0 0 RG 1 w 1 J\n");
+        for y in (2..100).step_by(2) {
+            content.push_str(&format!("10 {y} m 190 {y} l S\n"));
+        }
+        let mesh = extract(document(&content, "", "", vec![]), 1).unwrap();
+        // Leave room for text and fills on sheets with 30,000 separate strokes.
+        assert!(mesh.bytes() < 49 * 640);
+        assert!(mesh.images.is_empty());
+        for x in [9.6, 190.4] {
+            assert_eq!(sample(&mesh, [x / 200., 0.5]), [0; 3]);
+            assert_eq!(sample(&mesh, [x / 200., 0.504]), [255; 3]);
+        }
+        assert_eq!(sample(&mesh, [0.5, 0.5049]), [0; 3]);
+        assert_eq!(sample(&mesh, [0.5, 0.5051]), [255; 3]);
+    }
+    #[test]
     fn pdf_vector_strokes_keep_width_anchors_dashes_and_caps() {
         let bytes = document(
             "0 0 0 RG 0.1 w 1 J [5 3] 0 d 10 50 m 190 50 l S",
@@ -1118,7 +1205,7 @@ pub(super) mod tests {
             vec![],
         );
         assert!(extract(blend, 1).is_err());
-        assert!(Mesh::decode(b"PDFVEC03").is_err());
+        assert!(Mesh::decode(b"PDFVEC04").is_err());
         let clip = document(
             "q 0 0 m 100 0 l 50 80 l h W n 1 0 0 rg 0 0 200 100 re f Q",
             "",

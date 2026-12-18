@@ -824,7 +824,7 @@ pub(super) fn recover_for_export_check(
         g,
     )?;
     println!("LIR: restoring stamps and physical loads");
-    append_stamp_loads(&mut result, &stamps, None);
+    append_stamp_loads(&mut result, &stamps, None, Some((&model, &physical)));
     append_uniform_loads(&mut result, &model, &physical, None, 1.);
     Ok(result)
 }
@@ -1931,12 +1931,100 @@ fn stamp_contour_parts(
         })
         .collect())
 }
+// The editable stamp may still use the author's old datum. Resolve the
+// receiving plane from verified projections, without reapplying their forces.
+fn stamp_planes(
+    recovered: &Recovered,
+    model: &lir_asp_parser::Model,
+    physical: &lir_asp_parser::physical_loads::Report,
+) -> BTreeMap<(u16, u16, u16), Option<f64>> {
+    if physical.stamp_elements.is_empty() {
+        return BTreeMap::new();
+    }
+    // LIR numbers are one-based and may have gaps after inactive FE are skipped.
+    let max_id = model
+        .elements
+        .iter()
+        .map(|e| e.id as usize)
+        .max()
+        .unwrap_or(0);
+    let mut plate_z = vec![f64::NAN; max_id + 1];
+    for slab in recovered.contours.iter().filter(|c| c.kind == Kind::Slab) {
+        let floor = recovered.building.owner(slab.id);
+        let z = slab.placement.slab.z(recovered.building.extent(floor));
+        if let Some(ids) = recovered.source.contour_elements.get(&slab.id) {
+            for &id in ids {
+                if let Some(plane) = plate_z.get_mut(id as usize) {
+                    *plane = z;
+                }
+            }
+        }
+    }
+    // A shared node refers to its recovered plate plane (including rounding).
+    // Slot zero has no plate and therefore never compares equal to a plane.
+    let mut node_plate = vec![0u32; model.nodes.len() + 1];
+    for element in &model.elements {
+        if plate_z[element.id as usize].is_finite() {
+            for &node in &element.nodes {
+                node_plate[node as usize] = element.id;
+            }
+        }
+    }
+    let node_z = |&node: &u32| plate_z[node_plate[node as usize] as usize];
+    let receiving_plane = |ids: &[u32]| -> Option<f64> {
+        let mut plates = ids
+            .iter()
+            .filter_map(|&id| plate_z.get(id as usize).copied())
+            .filter(|z| z.is_finite());
+        if let Some(z) = plates.next() {
+            return plates.all(|other| other == z).then_some(z);
+        }
+        // A line along the wall/slab joint can be carried solely by wall FE.
+        // Require a unique slab level and actual shared nodes on EVERY target.
+        let mut common = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let index = model.elements.binary_search_by_key(&id, |e| e.id).ok()?;
+            let element = &model.elements[index];
+            if !matches!(element.kind, 41 | 42 | 44) {
+                return None;
+            }
+            if i == 0 {
+                for z in element.nodes.iter().map(node_z) {
+                    if z.is_finite() && !common.contains(&z) {
+                        common.push(z);
+                    }
+                }
+            } else {
+                common.retain(|level| element.nodes.iter().map(node_z).any(|z| z == *level));
+            }
+            if common.is_empty() {
+                return None;
+            }
+        }
+        match common.as_slice() {
+            [z] => Some(*z),
+            _ => None,
+        }
+    };
+    physical
+        .stamp_elements
+        .iter()
+        .map(|(&key, ids)| (key, receiving_plane(ids)))
+        .collect()
+}
+
 fn append_stamp_loads(
     recovered: &mut Recovered,
     report: &lir_asp_parser::stamp_loads::Report,
     round_mm: Option<f64>,
+    projection: Option<(&lir_asp_parser::Model, &lir_asp_parser::physical_loads::Report)>,
 ) {
     use crate::plan_trace::loads::{LoadCase, LoadData, Magnitude};
+    let planes = projection
+        .map(|(model, physical)| stamp_planes(recovered, model, physical))
+        .unwrap_or_default();
+    let mut corrected = BTreeSet::new();
+    let mut ambiguous = BTreeSet::new();
     recovered.source.notes.extend(report.notes.iter().cloned());
     let mut next_id = recovered.contours.iter().map(|c| c.id).max().unwrap_or(0) + 1;
     let mut cases = std::collections::BTreeSet::new();
@@ -1957,9 +2045,7 @@ fn append_stamp_loads(
             recovered.source.notes.push(format!("Штамп {}: переменная интенсивность {}…{} пока не поддержана, не заменяется равномерной",stamp.id,stamp.value,stamp.end_value));
             continue;
         }
-        // Source contours remain independent of the old FE projection. The
-        // 1-based source sequence identifies its case metadata; different old
-        // projection elevation, clipping or incomplete coverage is not a gate.
+        // Preserve source XY and intensity even if the FE projection was clipped.
         if !lir_asp_parser::stamp_loads::cardinal_direction(stamp.source_direction) {
             recovered.source.notes.push(format!(
                 "Штамп {}: направление {:?} пока не поддержано",
@@ -2001,14 +2087,16 @@ fn append_stamp_loads(
         let Some(first) = points.first() else {
             continue;
         };
-        let z = first[2];
-        if points.iter().any(|p| (p[2] - z).abs() > 0.05) {
+        let source_z = first[2];
+        if points.iter().any(|p| (p[2] - source_z).abs() > 0.05) {
             recovered.source.notes.push(format!(
                 "Штамп {}: геометрия не горизонтальна, пропущен",
                 stamp.id
             ));
             continue;
         }
+        let plane = planes.get(&(stamp.source_group, case, code));
+        let z = plane.copied().flatten().unwrap_or(source_z);
         let floor_index = recovered
             .building
             .floors
@@ -2083,6 +2171,7 @@ fn append_stamp_loads(
             );
             h.name = format!("Отверстие штампа {}", stamp.id);
             h.load = c.load.clone();
+            h.placement.slab = c.placement.slab;
             added_holes.push(h);
         }
         let mut candidate = vec![c.clone()];
@@ -2096,6 +2185,14 @@ fn append_stamp_loads(
                 stamp.id
             ));
             continue;
+        }
+        if (source_z - z).abs() > 0.05 {
+            corrected.insert(stamp.source_group);
+        } else if matches!(plane, Some(None)) && ambiguous.insert(stamp.source_group) {
+            recovered.source.notes.push(format!(
+                "Штамп {}: по КЭ не определена единая отметка плиты. Сохранена исходная Z = {source_z:.2} мм. Проверьте привязку.",
+                stamp.id
+            ));
         }
         recovered.building.contour_floors.insert(c.id, floor.id);
         recovered.contours.push(c);
@@ -2111,6 +2208,12 @@ fn append_stamp_loads(
             counts.1 += 1;
         }
         cases.insert(case as u64);
+    }
+    if !corrected.is_empty() {
+        recovered.source.notes.push(format!(
+            "По КЭ ЛИРА изменена отметка Z у {} штампов. Координаты XY и интенсивности сохранены.",
+            corrected.len()
+        ));
     }
     recovered.source.notes.push(format!("Штампы LIR: привязаны по порядковому номеру исходного штампа {sequence_assigned}; интенсивности перенесены без масштабирования. Расхождения интегралов в отчёте не скрываются."));
     recovered.source.notes.push(format!(
@@ -3172,7 +3275,8 @@ mod tests {
             10.,
         )
         .unwrap();
-        append_stamp_loads(&mut recovered, &report, None);
+        let physical = lir_asp_parser::physical_loads::read_uniform(&bytes).unwrap();
+        append_stamp_loads(&mut recovered, &report, None, Some((&model, &physical)));
         let loads = recovered
             .contours
             .iter()
@@ -3423,7 +3527,7 @@ mod tests {
                 direction_code: None,
             }],
         };
-        append_stamp_loads(&mut stamped, &report, Some(1.));
+        append_stamp_loads(&mut stamped, &report, Some(1.), None);
         let stamp = stamped
             .contours
             .iter()
@@ -3481,6 +3585,7 @@ mod tests {
                 notes: vec![],
             },
             None,
+            None,
         );
         let loads = recovered
             .contours
@@ -3520,7 +3625,7 @@ mod tests {
             10.,
         )
         .unwrap();
-        append_stamp_loads(&mut recovered, &report, None);
+        append_stamp_loads(&mut recovered, &report, None, None);
         for (case, expected) in [
             (19, 101.96044208481908),
             (20, -101.96044208481908),
@@ -3597,7 +3702,7 @@ mod tests {
             10.,
         )
         .unwrap();
-        append_stamp_loads(&mut recovered, &stamps, None);
+        append_stamp_loads(&mut recovered, &stamps, None, Some((&model, &physical)));
         append_uniform_loads(&mut recovered, &model, &physical, None, 1.);
         eprintln!("LIR reconstruction: {:?}", now.elapsed());
         let column_members = recovered
@@ -4446,7 +4551,33 @@ mod touching_boundaries_tests {
     }
 
     #[test]
-    fn unchecked_lowest_lir_level_keeps_pit_wall_and_stamp_at_original_z() {
+    fn wall_stamp_requires_a_shared_slab_node_not_just_the_same_height() {
+        let mut model = model_with_beam();
+        model.elements.push(lir_asp_parser::ModelElement {
+            id: 5,
+            definition: 2,
+            kind: 44,
+            nodes: vec![1, 2, 5, 6],
+        });
+        let result = recover(
+            &model,
+            "joint.lir".into(),
+            1000.,
+            crate::plan_trace::loads::ForceUnits::TonForce,
+            10.,
+        )
+        .unwrap();
+        let mut physical = lir_asp_parser::physical_loads::Report::default();
+        let key = (1, 25, 153);
+        physical.stamp_elements.insert(key, vec![5]);
+        assert_eq!(stamp_planes(&result, &model, &physical)[&key], Some(0.));
+        model.nodes.extend([[2., 0., 0.], [3., 0., 0.]]);
+        model.elements[2].nodes = vec![7, 8, 5, 6];
+        assert_eq!(stamp_planes(&result, &model, &physical)[&key], None);
+    }
+
+    #[test]
+    fn unchecked_lowest_lir_level_keeps_pit_wall_and_projected_stamp_at_slab_z() {
         use lir_asp_parser::stamp_loads::{Report, Stamp};
         use lir_asp_parser::ModelElement;
 
@@ -4505,14 +4636,16 @@ mod touching_boundaries_tests {
         assert_eq!(result.building.owner(wall.id), owner);
         assert_eq!(wall.placement.wall(extent), [-1200., 0.]);
 
-        let points = vec![[0.1, 0.2, -1.2], [0.9, 0.2, -1.2]];
+        // The stamp is 700 mm above the receiving slab, which is itself
+        // below the only selected storey. Its ID differs from its sequence.
+        let points = vec![[0.1, 0.2, -0.5], [0.9, 0.2, -0.5]];
         let report = Report {
             notes: vec![],
             stamps: vec![Stamp {
                 id: 1,
                 kind: 2,
                 raw_kind: 770,
-                source_group: 0,
+                source_group: 7,
                 source_direction: [0., 0., -1.],
                 end_value: 2.,
                 physical_resultant: None,
@@ -4526,7 +4659,15 @@ mod touching_boundaries_tests {
                 direction_code: Some(153),
             }],
         };
-        append_stamp_loads(&mut result, &report, None);
+        let mut physical = lir_asp_parser::physical_loads::Report::default();
+        physical.stamp_elements.insert((7, 1, 153), vec![3]);
+        physical.stamp_elements.insert((8, 1, 153), vec![1, 3]);
+        physical.stamp_elements.insert((9, 1, 153), vec![4]);
+        let planes = stamp_planes(&result, &model, &physical);
+        assert_eq!(planes[&(7, 1, 153)], Some(-1200.));
+        assert_eq!(planes[&(8, 1, 153)], None); // two slabs
+        assert_eq!(planes[&(9, 1, 153)], None); // wall touches both levels
+        append_stamp_loads(&mut result, &report, None, Some((&model, &physical)));
         let load = result
             .contours
             .iter()
@@ -4534,6 +4675,7 @@ mod touching_boundaries_tests {
             .unwrap();
         assert_eq!(result.building.owner(load.id), owner);
         assert_eq!(load.placement.slab.z(extent), -1200.);
+        assert_eq!(load.points, vec![[100., 200.], [900., 200.]]);
         assert_eq!(load.load.as_ref().unwrap().magnitude.value, 2.);
     }
 

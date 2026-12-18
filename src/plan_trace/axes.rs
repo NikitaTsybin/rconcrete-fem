@@ -188,30 +188,6 @@ mod tests {
 }
 
 impl App {
-    pub(super) fn axis_button(&self, ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new("")
-                .min_size(egui::Vec2::splat(34.))
-                .selected(self.mode == Some(Kind::Axis)),
-        );
-        let p = ui.painter();
-        let r = response.rect.shrink(6.);
-        let ink = ui.visuals().text_color();
-        let a = r.left_bottom() + egui::vec2(4., -4.);
-        let b = r.right_top();
-        p.line_segment([a, b], Stroke::new(1.5, ink));
-        p.circle_filled(a, 5., ui.visuals().panel_fill);
-        p.circle_stroke(a, 5., Stroke::new(1.5, ink));
-        p.text(
-            a,
-            egui::Align2::CENTER_CENTER,
-            "1",
-            egui::FontId::proportional(8.),
-            ink,
-        );
-        response
-    }
     fn axis_label(&self, painter: &egui::Painter, c: &Contour, at: Pos2, ink: Color32) {
         painter.circle_filled(at, 11., self.canvas_background());
         painter.circle_stroke(at, 11., Stroke::new(c.line_width(1.), ink));
@@ -286,6 +262,7 @@ impl App {
             .map(|c| (c.id, c.display_name()))
             .collect::<Vec<_>>();
         let mut selection = None;
+        let mut properties = None;
         let header = egui::CollapsingHeader::new(format!("Оси ({})", items.len()))
             .id_salt("project_axes")
             .show(ui, |ui| {
@@ -294,12 +271,7 @@ impl App {
                     if row.clicked() {
                         selection = Some(vec![*id]);
                     }
-                    row.context_menu(|ui| {
-                        if ui.button("Выделить").clicked() {
-                            selection = Some(vec![*id]);
-                            ui.close();
-                        }
-                    });
+                    project_ui::contour_leaf_menu(&row, *id, &mut selection, &mut properties);
                 }
             });
         header.header_response.context_menu(|ui| {
@@ -321,7 +293,9 @@ impl App {
                 }
             }
         });
-        if let Some(ids) = selection {
+        if let Some(id) = properties {
+            self.inspect_tree_item(object_properties::Item::Contour(id));
+        } else if let Some(ids) = selection {
             self.select_contour_tree(ids);
         }
     }

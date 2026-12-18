@@ -758,7 +758,7 @@ impl App {
                         .or_else(|| self.arc_placement.as_ref().map(|a| a.original.id));
                     let found = self
                         .locked_vertex_direction(ui, raw)
-                        .or_else(|| self.right_angle_snap(raw, pointer, |p| camera.screen(p, rect)))
+                        .or_else(|| self.right_angle_snap(pointer, |p| camera.screen(p, rect)))
                         .or_else(|| {
                             self.snap(raw, exclude)
                                 .filter(|s| camera.screen(s.point, rect).distance(pointer) <= 12.)

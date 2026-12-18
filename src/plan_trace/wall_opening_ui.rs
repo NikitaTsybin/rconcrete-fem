@@ -226,40 +226,6 @@ impl App {
             .map_or(point, |v| v.0)
     }
 
-    pub(super) fn wall_opening_button(&self, ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new("")
-                .min_size(Vec2::splat(ICON_BUTTON_SIZE))
-                .selected(self.mode == Some(Kind::WallOpening)),
-        );
-        let painter = ui.painter().with_clip_rect(response.rect);
-        let at = |x, y| response.rect.center() + egui::vec2(x, y) * 0.82;
-        let ink = if enabled {
-            Color32::from_rgb(87, 180, 236)
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        let hole = if enabled {
-            Color32::from_rgb(255, 165, 90)
-        } else {
-            ink
-        };
-        let outer = [at(-15., 11.), at(15., 5.), at(15., -13.), at(-15., -7.)];
-        painter.add(egui::Shape::convex_polygon(
-            outer.to_vec(),
-            ink.gamma_multiply(0.18),
-            Stroke::new(1.6, ink),
-        ));
-        let inner = [at(-6., 6.), at(6., 3.5), at(6., -5.), at(-6., -2.5)];
-        painter.add(egui::Shape::convex_polygon(
-            inner.to_vec(),
-            ui.visuals().panel_fill,
-            Stroke::new(1.8, hole),
-        ));
-        response
-    }
-
     pub(super) fn spatial_wall_opening(
         &mut self,
         ui: &mut egui::Ui,

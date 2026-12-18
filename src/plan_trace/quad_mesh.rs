@@ -148,7 +148,7 @@ fn edge(a: usize, b: usize) -> [usize; 2] {
 fn cross(a: Point, b: Point, c: Point) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
-fn quality(p: [Point; 4]) -> f64 {
+pub(super) fn quality(p: [Point; 4]) -> f64 {
     let mut score = 1_f64;
     let mut lengths = [0.; 4];
     let orientation = cross(p[0], p[1], p[2]).signum();

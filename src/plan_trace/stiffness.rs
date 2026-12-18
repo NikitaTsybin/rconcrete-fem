@@ -88,6 +88,19 @@ impl Default for DatabaseConcrete {
     }
 }
 
+impl DatabaseConcrete {
+    fn modulus_data(self, alternative: bool) -> (&'static str, f64, f64) {
+        let classes = &super::reinforcement::CONCRETE;
+        let (class, _, initial, _, _) = classes[self.class.min(classes.len() - 1)];
+        let factor = if alternative {
+            self.alternative_factor
+        } else {
+            self.factor
+        };
+        (class, initial, factor)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NamedMaterial {
     pub name: String,
@@ -106,13 +119,7 @@ impl NamedMaterial {
         let Some(concrete) = self.concrete else {
             return custom;
         };
-        let classes = &super::reinforcement::CONCRETE;
-        let (_, _, initial, _, _) = classes[concrete.class.min(classes.len() - 1)];
-        let factor = if alternative {
-            concrete.alternative_factor
-        } else {
-            concrete.factor
-        };
+        let (_, initial, factor) = concrete.modulus_data(alternative);
         ElasticMaterial {
             e_mpa: initial * factor,
             nu: 0.2,
@@ -405,6 +412,14 @@ impl Library {
         let mut out = self.clone();
         out.material_variant = variant;
         out
+    }
+    pub(super) fn concrete_class_and_factor(
+        &self,
+        concrete: DatabaseConcrete,
+    ) -> (&'static str, f64) {
+        let (class, _, factor) =
+            concrete.modulus_data(self.material_variant == 1 && self.alternative_enabled);
+        (class, factor)
     }
     pub fn material_id(&self, contour: u64) -> Option<u64> {
         self.contour_materials

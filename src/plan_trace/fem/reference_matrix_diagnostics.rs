@@ -382,6 +382,7 @@ pub(crate) fn diagnose(
         10.,
         step,
         ndof,
+        false,
     )?;
     let gathered = super::super::rigid::gather(&projection, &prepared.f);
     let mut b = vec![0.; free];

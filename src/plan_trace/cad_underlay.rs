@@ -23,6 +23,7 @@ impl Cache {
         let token = match &u.data {
             Data::Dxf(d) => d.paths.as_ptr() as usize,
             Data::Pdf { rgba, .. } => rgba.as_ptr() as usize,
+            Data::Image(image) => image.rgba.as_ptr() as usize,
         };
         let entry = self
             .bounds
@@ -35,28 +36,69 @@ impl Cache {
     }
 }
 impl App {
-    pub(super) fn nearby_cad_edges(
+    pub(super) fn spatial_cad_edges(
         &self,
-        u: &Underlay,
+        pointer: Pos2,
+        rect: Rect,
+        project: &impl Fn([f64; 3]) -> (Pos2, f64),
+        pick_px: f32,
+        midpoint_only: bool,
+        exclude: Option<u64>,
+        mut visit: impl FnMut([[f64; 3]; 2]),
+    ) {
+        if !self.show_dxf {
+            return;
+        }
+        for u in &self.underlays {
+            let Data::Dxf(drawing) = &u.data else { continue };
+            if !u.visible || u.transparency >= 1. || self.underlay_hidden(u.id)
+                || Some(u.id) == exclude || self.skip_underlay_transform_snap(u.id)
+            {
+                continue;
+            }
+            let frame = self.underlay_frame(u.id);
+            let Some(camera) = frame.camera(project) else { continue };
+            let transform = u.transform();
+            let local = |screen| transform.inverse(camera.world(screen, rect));
+            let center = local(pointer);
+            let radius = [egui::vec2(pick_px, 0.), egui::vec2(0., pick_px)]
+                .into_iter()
+                .map(|d| {
+                    let p = local(pointer + d);
+                    (p[0] - center[0]).hypot(p[1] - center[1])
+                })
+                .sum::<f64>();
+            if !radius.is_finite() || !center.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            self.nearby_cad_edges(u.id, drawing, center, radius, midpoint_only, |edge| {
+                visit(edge.map(|p| frame.point(transform.point(p))));
+            });
+        }
+    }
+    fn nearby_cad_edges(
+        &self,
+        id: u64,
+        drawing: &Drawing,
         center: Point,
         radius: f64,
+        midpoint_only: bool,
         mut visit: impl FnMut([Point; 2]),
     ) {
-        let Data::Dxf(drawing) = &u.data else { return };
         let mut cache = self.spatial.cad_underlays.borrow_mut();
         let token = drawing.paths.as_ptr() as usize;
         let entry = cache
             .snap_indices
-            .entry(u.id)
+            .entry(id)
             .or_insert_with(|| (token, snap::Index::visible(drawing, |_| true)));
         if entry.0 != token {
             *entry = (token, snap::Index::visible(drawing, |_| true));
         }
-        for (path, edge) in entry.1.nearby_path_edges(center, radius) {
+        for (path, edge) in entry.1.nearby_path_edges(center, radius, midpoint_only) {
             let layer = &drawing.paths[path].layer;
             if self
                 .layers
-                .get(&format!("#{} · {layer}", u.id))
+                .get(&format!("#{id} · {layer}"))
                 .is_none_or(|s| s.visible)
             {
                 visit(edge);
@@ -173,6 +215,7 @@ impl App {
             geometry: Arc::new(spatial_world::Geometry {
                 faces: Arc::new(faces),
                 edges: Arc::new(edges),
+                mesh_edges: Default::default(),
                 direction_labels: vec![],
                 slab_cuts: vec![],
             }),

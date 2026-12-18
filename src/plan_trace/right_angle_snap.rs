@@ -1,5 +1,5 @@
 use super::super::*;
-use glam::{DVec2, DVec3};
+use glam::DVec3;
 
 const SNAP_PIXELS: f32 = 8.;
 const MIN_LEG: f64 = 1e-6;
@@ -28,45 +28,37 @@ fn corner(drag: &VertexDrag) -> Option<[Point; 2]> {
     Some([incoming.1, outgoing.2])
 }
 
-// A right angle at Q lies on the sphere with the two fixed points as diameter.
-// Its intersection with the plane in which the vertex can move is a circle.
-fn on_plane(raw: DVec3, a: DVec3, b: DVec3, normal: DVec3) -> Option<DVec3> {
-    let center = a + (b - a) * 0.5;
-    let lift = (raw - center).dot(normal);
-    let center_in_plane = center + lift * normal;
-    let radius_squared = a.distance_squared(b) * 0.25 - lift * lift;
-    if radius_squared <= MIN_LEG * MIN_LEG || !radius_squared.is_finite() {
-        return None;
-    }
-    let radial = (raw - center_in_plane).try_normalize()?;
-    let target = center_in_plane + radial * radius_squared.sqrt();
-    (target.distance(a).min(target.distance(b)) > MIN_LEG).then_some(target)
+// Only the other two corners of the axis-aligned rectangle are valid.
+fn axis_corners([[ax, ay], [bx, by]]: [Point; 2]) -> Option<[Point; 2]> {
+    let dx = (bx - ax).abs();
+    let dy = (by - ay).abs();
+    (dx.is_finite() && dy.is_finite() && dx > MIN_LEG && dy > MIN_LEG)
+        .then_some([[ax, by], [bx, ay]])
 }
 
-fn in_plan(raw: Point, [a, b]: [Point; 2]) -> Option<Point> {
-    let spatial = |[x, y]: Point| DVec3::new(x, y, 0.);
-    let q = on_plane(spatial(raw), spatial(a), spatial(b), DVec3::Z)?;
-    Some([q.x, q.y])
-}
-
-// In a vertical editing view a planar object's XY vertex moves along a line.
-fn on_line(raw: DVec2, anchor: DVec2, axis: DVec2, [a, b]: [Point; 2]) -> Option<DVec2> {
-    let a = DVec2::from_array(a);
-    let b = DVec2::from_array(b);
-    let center = a + (b - a) * 0.5;
-    let foot = anchor + axis * (center - anchor).dot(axis);
-    let radius_squared = a.distance_squared(b) * 0.25 - center.distance_squared(foot);
-    if radius_squared < 0. || !radius_squared.is_finite() {
+fn beam_corners(vertex: DVec3, ends: [DVec3; 2], normal: DVec3) -> Option<[DVec3; 2]> {
+    let u = DVec3::Z.cross(normal).try_normalize().unwrap_or(DVec3::X);
+    let v = normal.cross(u);
+    let [a, b] = ends.map(|p| p - vertex);
+    // Perpendicular projections alone do not guarantee a right angle in 3D.
+    if a.dot(normal).abs().min(b.dot(normal).abs()) > MIN_LEG {
         return None;
     }
-    let offset = axis * radius_squared.sqrt();
-    [foot - offset, foot + offset]
+    let points = [a, b].map(|p| [p.dot(u), p.dot(v)]);
+    Some(axis_corners(points)?.map(|[x, y]| vertex + u * x + v * y))
+}
+
+fn nearest<T: Copy>(
+    targets: impl IntoIterator<Item = T>,
+    pointer: Pos2,
+    project: impl Fn(T) -> Pos2,
+) -> Option<T> {
+    targets
         .into_iter()
-        .filter(|p| p.distance(a).min(p.distance(b)) > MIN_LEG)
-        .min_by(|p, q| {
-            raw.distance_squared(*p)
-                .total_cmp(&raw.distance_squared(*q))
-        })
+        .map(|p| (p, project(p).distance(pointer)))
+        .filter(|(_, distance)| *distance <= SNAP_PIXELS)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(p, _)| p)
 }
 
 impl App {
@@ -82,7 +74,6 @@ impl App {
 
     pub(in crate::plan_trace::app) fn right_angle_snap(
         &self,
-        raw: Point,
         pointer: Pos2,
         project: impl Fn(Point) -> Pos2,
     ) -> Option<snap::Snap> {
@@ -90,15 +81,14 @@ impl App {
             .drag
             .as_ref()
             .filter(|_| self.snap_settings.right_angle)?;
-        let point = if drag.original.is_free_beam() {
-            let (vertex, [a, b]) = self.free_beam_corner(drag)?;
-            let q = on_plane(DVec3::new(raw[0], raw[1], vertex.z), a, b, DVec3::Z)?;
-            [q.x, q.y]
+        let targets = if drag.original.is_free_beam() {
+            let (vertex, ends) = self.free_beam_corner(drag)?;
+            beam_corners(vertex, ends, DVec3::Z)?.map(|q| [q.x, q.y])
         } else {
-            in_plan(raw, corner(drag)?)?
+            axis_corners(corner(drag)?)?
         };
-        (project(point).distance(pointer) <= SNAP_PIXELS).then_some(snap::Snap {
-            point,
+        Some(snap::Snap {
+            point: nearest(targets, pointer, project)?,
             kind: snap::Kind::RightAngle,
         })
     }
@@ -114,21 +104,18 @@ impl App {
             .drag
             .as_ref()
             .filter(|_| self.snap_settings.right_angle)?;
-        let target = if drag.original.is_free_beam() {
-            let (_, [a, b]) = self.free_beam_corner(drag)?;
-            on_plane(DVec3::from_array(raw), a, b, normal)?.to_array()
-        } else {
-            let [x, y, z] = raw;
-            let ends = corner(drag)?;
-            let [x, y] = if normal.z.abs() > 0.5 {
-                in_plan([x, y], ends)?
-            } else {
-                let axis = DVec2::new(-normal.y, normal.x).try_normalize()?;
-                on_line(DVec2::new(x, y), DVec2::from_array(drag.anchor), axis, ends)?.to_array()
-            };
-            [x, y, z]
-        };
-        (project(target).0.distance(pointer) <= SNAP_PIXELS).then_some(target)
+        if drag.original.is_free_beam() {
+            let (vertex, ends) = self.free_beam_corner(drag)?;
+            let targets = beam_corners(vertex, ends, normal)?.map(|p| p.to_array());
+            return nearest(targets, pointer, |p| project(p).0);
+        }
+        // A vertical view locks the depth of a planar object's XY vertex.
+        let [ax, ay] = drag.anchor;
+        let targets = axis_corners(corner(drag)?)?
+            .into_iter()
+            .filter(|&[x, y]| ((x - ax) * normal.x + (y - ay) * normal.y).abs() <= MIN_LEG)
+            .map(|[x, y]| [x, y, raw[2]]);
+        nearest(targets, pointer, |p| project(p).0)
     }
 }
 
@@ -154,24 +141,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn right_angle_projection_respects_plan_and_spatial_editing_planes() {
-        let a = [0., 0.];
-        let b = [2000., 0.];
-        assert_eq!(in_plan([1000., 990.], [a, b]), Some([1000., 1000.]));
-        assert!(in_plan([1000., 0.], [a, b]).is_none());
-        assert!(in_plan(a, [a, b]).is_none());
-        let p = on_line(
-            DVec2::new(1798., 600.),
-            DVec2::new(0., 600.),
-            DVec2::X,
-            [a, b],
-        )
-        .unwrap();
-        assert!((p.x - 1800.).abs() < 1e-10);
-        let [a, b] = [DVec3::new(0., 0., 0.), DVec3::new(0., 0., 2000.)];
-        let q = on_plane(DVec3::new(990., 0., 1000.), a, b, DVec3::Z).unwrap();
-        assert!((a - q).dot(b - q).abs() < 1e-9);
-        assert_eq!(q.z, 1000.);
+    fn right_angle_requires_two_nonzero_legs_in_the_editing_plane() {
+        assert!(axis_corners([[0., 0.], [2000., 0.]]).is_none());
+        assert!(axis_corners([[0., 0.], [0., 2000.]]).is_none());
+        let ends = [DVec3::new(10., 50., 20.), DVec3::new(210., 50., 320.)];
+        let vertex = DVec3::new(90., 50., 130.);
+        assert_eq!(
+            beam_corners(vertex, ends, DVec3::Y).unwrap(),
+            [DVec3::new(10., 50., 320.), DVec3::new(210., 50., 20.)]
+        );
+        assert!(beam_corners(vertex + DVec3::Y, ends, DVec3::Y).is_none());
         assert_eq!(neighbor_indices(0, 4, true), Some([3, 1]));
         assert!(neighbor_indices(0, 4, false).is_none());
     }
@@ -180,7 +159,7 @@ mod tests {
     fn right_angle_is_an_independent_vertex_snap_with_screen_tolerance() {
         let mut app = App::default();
         let original: Contour = serde_json::from_value(serde_json::json!({
-            "id": 1, "kind": "Auxiliary", "points": [[0., 0.], [1000., 750.], [2000., 0.]],
+            "id": 1, "kind": "Auxiliary", "points": [[0., 0.], [1000., 750.], [2000., 1000.]],
             "parent": null, "support_open": true, "load": null, "refinement": null,
             "curves": []
         }))
@@ -194,22 +173,19 @@ mod tests {
             original,
         });
         let project = |p: Point| egui::pos2(p[0] as f32 * 0.1, p[1] as f32 * 0.1);
-        let nearby = [1000., 990.];
-        assert!(app
-            .right_angle_snap(nearby, project(nearby), project)
-            .is_none());
+        let nearby = project([10., 990.]);
+        assert!(app.right_angle_snap(nearby, project).is_none());
         app.snap_settings.right_angle = true;
         assert!(!app.snap_settings.polar);
-        let snap = app
-            .right_angle_snap(nearby, project(nearby), project)
-            .unwrap();
-        assert_eq!(snap.point, [1000., 1000.]);
+        let snap = app.right_angle_snap(nearby, project).unwrap();
+        assert_eq!(snap.point, [0., 1000.]);
         assert_eq!(snap.kind, snap::Kind::RightAngle);
-        let far = [1000., 850.];
-        assert!(app.right_angle_snap(far, project(far), project).is_none());
+        let other = app.right_angle_snap(project([1920., 0.]), project).unwrap();
+        assert_eq!(other.point, [2000., 0.]);
+        assert!(app.right_angle_snap(project([1910., 0.]), project).is_none());
+        // A 90° angle with two tilted legs used to snap to the diameter circle.
+        assert!(app.right_angle_snap(project([1500., -500.]), project).is_none());
         app.drag.as_mut().unwrap().vertex = Some(0);
-        assert!(app
-            .right_angle_snap(nearby, project(nearby), project)
-            .is_none());
+        assert!(app.right_angle_snap(nearby, project).is_none());
     }
 }

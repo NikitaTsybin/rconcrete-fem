@@ -36,6 +36,8 @@ fn copy_values(source: &Contour, target: &mut Contour) {
     target.placement.column_subdivide = source.placement.column_subdivide;
     target.placement.rigid_yz_mm = source.placement.rigid_yz_mm;
     target.placement.slab_rigid_z_mm = source.placement.slab_rigid_z_mm;
+    target.placement.physical_anchor = source.placement.physical_anchor;
+    target.placement.physical_offset_mm = source.placement.physical_offset_mm;
     target.placement.ignore_opening = source.placement.ignore_opening;
     if let (Some(source), Some(target)) = (&source.load, &mut target.load) {
         target.direction = source.direction;

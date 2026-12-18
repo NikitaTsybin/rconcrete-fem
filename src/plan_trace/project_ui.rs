@@ -140,6 +140,24 @@ mod wall_opening_project_tests {
     }
 }
 
+pub(super) fn contour_leaf_menu(
+    response: &egui::Response,
+    id: u64,
+    selection: &mut Option<Vec<u64>>,
+    properties: &mut Option<u64>,
+) {
+    response.context_menu(|ui| {
+        if ui.button("Свойства").clicked() {
+            *properties = Some(id);
+            ui.close();
+        }
+        if ui.button("Выделить").clicked() {
+            *selection = Some(vec![id]);
+            ui.close();
+        }
+    });
+}
+
 pub(super) fn contour_tree_menu(
     response: &egui::Response,
     count: usize,
@@ -253,6 +271,8 @@ struct Settings {
     load_units: ForceUnits,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     load_table_filters: Vec<load_table::Filter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    element_table_filters: Vec<object_properties::element_table::Filter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stiffness_table_filters: Vec<stiffness_table::Filter>,
     gravity: f64,
@@ -881,6 +901,7 @@ mod tests {
         let mut source = sample();
         source.element_type = ElementType::Kirchhoff;
         source.support_height.beam_theory = Theory::Timoshenko;
+        source.support_height.independent_cuts = true;
         source.reinforcement_method = Method::Ml;
         source.sum_reactions = true;
         source.drawing_visibility.fill = false;
@@ -906,6 +927,7 @@ mod tests {
         .unwrap();
         assert_eq!(app.element_type, ElementType::Kirchhoff);
         assert_eq!(app.support_height.beam_theory, Theory::Timoshenko);
+        assert!(app.support_height.independent_cuts);
         assert!(app.reinforcement_method == Method::Ml);
         assert!(app.sum_reactions);
         assert!(!app.drawing_visibility.fill);
@@ -943,12 +965,13 @@ mod tests {
         ] {
             settings.remove(key);
         }
-        settings
+        let support = settings
             .get_mut("support_height")
             .unwrap()
             .as_object_mut()
-            .unwrap()
-            .remove("beam_theory");
+            .unwrap();
+        support.remove("beam_theory");
+        support.remove("independent_cuts");
         settings.insert("element_type".into(), "Dkt".into());
         app.apply_project(
             serde_json::from_value(data).unwrap(),
@@ -957,6 +980,7 @@ mod tests {
         .unwrap();
         assert_eq!(app.element_type, ElementType::Mindlin);
         assert_eq!(app.support_height.beam_theory, Theory::EulerBernoulli);
+        assert!(!app.support_height.independent_cuts);
         assert!(app.reinforcement_method == Method::Ndm);
         assert!(!app.sum_reactions);
         assert!(app.drawing_visibility.fill);
@@ -1621,6 +1645,7 @@ mod tests {
             polar: true,
             right_angle: true,
             angle_step: 22.5,
+            guide_color: [25, 146, 230],
         };
         let mut data = serde_json::to_value(a.project_snapshot()).unwrap();
         let mut b = App::default();
@@ -1630,6 +1655,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b.snap_settings.angle_step, 22.5);
+        assert_eq!(b.snap_settings.guide_color, [25, 146, 230]);
         assert!(
             b.snap_settings.polar
                 && b.snap_settings.right_angle
@@ -1637,6 +1663,14 @@ mod tests {
                 && !b.snap_settings.geometry_nodes
                 && !b.snap_settings.nearest
         );
+        data["settings"]["snap_settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("guide_color");
+        let legacy: construction_snap::Settings =
+            serde_json::from_value(data["settings"]["snap_settings"].clone()).unwrap();
+        assert_eq!(legacy.guide_color, [170, 185, 210]);
+        assert_eq!(legacy.angle_step, 22.5);
         data["settings"]["snap_settings"]["angle_step"] = serde_json::json!(0.);
         assert!(b
             .apply_project(
@@ -2063,6 +2097,7 @@ impl App {
                 fit: self.fit,
                 load_units: self.load_units,
                 load_table_filters: self.load_table.filters.clone(),
+                element_table_filters: self.element_table.filters.clone(),
                 stiffness_table_filters: self.stiffness_table.filters.clone(),
                 gravity: self.gravity,
                 new_load: self.new_load,
@@ -2315,6 +2350,7 @@ impl App {
         };
         next.measurements.selectable = s.select_measurements;
         next.load_table.filters = s.load_table_filters;
+        next.element_table.filters = s.element_table_filters;
         next.stiffness_table.filters = s.stiffness_table_filters;
         next.next_id = s.counters[0].max(next.contours.iter().map(|c| c.id).max().unwrap_or(0) + 1);
         next.next_id = next
@@ -2522,6 +2558,9 @@ impl App {
             .open(self.smoke_space_types.then_some(true))
             .default_open(false)
             .show(ui, |ui| {
+                if ui.button("Таблица элементов").clicked() {
+                    self.element_table.open = true;
+                }
                 self.generators_tree(ui);
                 self.editing_views_tree(ui);
                 self.space_types_tree(ui);
@@ -2566,6 +2605,7 @@ impl App {
     }
     fn floor_contour_list(&mut self, ui: &mut egui::Ui) {
         let mut selection = None;
+        let mut properties = None;
         let regions: Vec<_> = self
             .contours
             .iter()
@@ -2630,11 +2670,11 @@ impl App {
                                     if leaf.clicked() {
                                         selection = Some(vec![c.id]);
                                     }
-                                    contour_tree_menu(
+                                    contour_leaf_menu(
                                         &leaf,
-                                        1,
-                                        std::iter::once(c.id),
+                                        c.id,
                                         &mut selection,
+                                        &mut properties,
                                     );
                                 });
                             }
@@ -2647,7 +2687,9 @@ impl App {
                 &mut selection,
             );
         }
-        if let Some(ids) = selection {
+        if let Some(id) = properties {
+            self.inspect_tree_item(object_properties::Item::Contour(id));
+        } else if let Some(ids) = selection {
             self.select_contour_tree(ids);
         }
         if self.floor_list.is_none()
@@ -2686,6 +2728,7 @@ impl App {
         }
 
         let mut selection = None;
+        let mut properties = None;
         let root = egui::CollapsingHeader::new(format!("Нагрузки ({total})"))
             .id_salt("load_contours_root")
             .show(ui, |ui| {
@@ -2727,11 +2770,11 @@ impl App {
                                                 if leaf.clicked() {
                                                     selection = Some(vec![c.id]);
                                                 }
-                                                contour_tree_menu(
+                                                contour_leaf_menu(
                                                     &leaf,
-                                                    1,
-                                                    std::iter::once(c.id),
+                                                    c.id,
                                                     &mut selection,
+                                                    &mut properties,
                                                 );
                                             });
                                         }
@@ -2750,7 +2793,9 @@ impl App {
             });
         let ids = cases.values().flatten().flatten().map(|c| c.id);
         contour_tree_menu(&root.header_response, total, ids, &mut selection);
-        if let Some(ids) = selection {
+        if let Some(id) = properties {
+            self.inspect_tree_item(object_properties::Item::Contour(id));
+        } else if let Some(ids) = selection {
             self.select_load_tree(ids);
         }
     }
@@ -2867,7 +2912,10 @@ impl App {
                 "dxf" => import::from_bytes(&bytes, &name).map(|d| self.append_dxf(d)),
                 "dwg" => crate::plan_trace::dwg_import::from_bytes(&bytes, &name)
                     .map(|d| self.accept_dwg(d)),
-                "pdf" => underlay_ui::prepare_pdf(bytes, name).map(|p| self.accept_pdf_import(p)),
+                "pdf" => underlay_ui::prepare_pdf(bytes, name).map(|p| self.accept_sheet_import(p)),
+                ext if underlay_ui::IMAGE_EXTENSIONS.contains(&ext) => {
+                    underlay_ui::prepare_image(bytes, name).map(|p| self.accept_sheet_import(p))
+                }
                 "json" => {
                     if let Some(index) = self.length_scale_index() {
                         self.length_scales[index].open_browser_preset(&bytes)
@@ -2963,6 +3011,113 @@ mod punching_save_regression {
 #[cfg(test)]
 mod cut_project_diagnostic {
     use super::*;
+    #[test]
+    #[ignore = "requires MINI_FEM_PROJECT_FIXTURE and MINI_FEM_CUT_REPORT"]
+    fn compare_summation_mesh_modes() {
+        use crate::plan_trace::{fem, load_combinations as lc, meshing::Backend};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+        let path = PathBuf::from(std::env::var_os("MINI_FEM_PROJECT_FIXTURE").unwrap());
+        let dir = PathBuf::from(std::env::var_os("MINI_FEM_CUT_REPORT").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        for independent in [false, true] {
+            let mut app = App::default();
+            app.apply_project(Project::read(&path).unwrap(), path.clone())
+                .unwrap();
+            app.mesh_size = 400.;
+            if std::env::var_os("MINI_FEM_CUT_SUPPORTS").is_some() {
+                app.mesh_options.backend = Backend::SpadeSupports;
+            }
+            app.support_height.independent_cuts = independent;
+            app.input_locked = false;
+            let started = Instant::now();
+            let name = if independent { "independent" } else { "fitted" };
+            eprintln!("{name} mesh {:?}", app.mesh_options.backend);
+            app.start_mesh(&egui::Context::default());
+            while app.mesh_job.is_some() {
+                std::thread::sleep(Duration::from_millis(25));
+                app.poll_mesh();
+            }
+            let mesh = app
+                .fe_mesh
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", app.status));
+            assert!(!app.mesh_partial);
+            let mesh_time = started.elapsed().as_secs_f64();
+            eprintln!(
+                "{name} mesh {mesh_time:.2}s {} plan nodes",
+                mesh.nodes.len()
+            );
+            let key = app.analysis_key();
+            let start = Instant::now();
+            fem::progress::install(move |stage, _| {
+                eprintln!("{name} {:.2}s {stage}", start.elapsed().as_secs_f64());
+            });
+            let results =
+                fem::with_case_workers(1, || fem_ui::solve_snapshot(mesh, &key, &app.load_cases))
+                    .unwrap();
+            fem::progress::clear();
+            let elapsed = start.elapsed().as_secs_f64();
+            let shell = results.cases[0].shell.as_ref().unwrap();
+            let mut report = json!({
+                "independent": independent, "mesh_options": app.mesh_options,
+                "element": app.element_type, "step_mm": app.mesh_size, "gravity": app.gravity,
+                "mesh_s": mesh_time, "solve_s": elapsed,
+                "plan_nodes": mesh.nodes.len(), "plan_quads": mesh.quads.len(),
+                "nodes": shell.translations_mm.len(), "surfaces": shell.surface_forces.len(),
+                "bars": shell.beam_forces.len(), "cases": app.load_cases,
+                "cuts": app.contours.iter().filter(|c| fem::cut_forces::is_cut(c)).collect::<Vec<_>>(),
+                "combinations": app.combinations, "rows": []
+            });
+            app.analysis = Some(results);
+            for method in [
+                fem::cut_forces::Method::NodalEquilibrium,
+                fem::cut_forces::Method::ElementEdges,
+            ] {
+                app.summation_method = method;
+                app.refresh_summation_results();
+                let analysis = app.analysis.as_ref().unwrap();
+                let mut record = |label: String, case: &fem::CaseResult| {
+                    let mut rows = vec![];
+                    for (&id, r) in &case.punching {
+                        assert_eq!(r.method, method);
+                        let mut full = r.clone();
+                        full.select_edges(&[]);
+                        rows.push(json!({
+                            "id":id, "f":r.force, "mx":r.mx, "my":r.my, "center":r.center,
+                            "fi":r.edge_forces, "error":r.diagnostic,
+                            "full":[full.force, full.mx, full.my]
+                        }));
+                    }
+                    assert_eq!(rows.len(), report["cuts"].as_array().unwrap().len());
+                    report["rows"].as_array_mut().unwrap().push(json!({
+                        "label":label, "method":method, "cuts":rows,
+                        "balance_kn":case.balance_kn, "applied_kn":case.applied_kn
+                    }));
+                };
+                for case in &analysis.cases {
+                    record(format!("case-{}", case.id), case);
+                }
+                for combination in &app.combinations {
+                    for variant in lc::Variant::ALL {
+                        let weights = combination.weights(&app.load_cases, variant).unwrap();
+                        let result = lc::combine(analysis, combination.id, &weights).unwrap();
+                        record(
+                            format!("comb-{}-{}", combination.id, variant.label()),
+                            &result,
+                        );
+                    }
+                }
+            }
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                serde_json::to_vec_pretty(&report).unwrap(),
+            )
+            .unwrap();
+            eprintln!("{name} complete {elapsed:.2}s");
+        }
+    }
+
     #[test]
     #[ignore = "local project diagnostic"]
     fn project_cut_wall_balance() {

@@ -17,6 +17,12 @@ dist.mkdir(exist_ok=True)
 web_zip = dist / 'slab_contours_web.zip'
 with zipfile.ZipFile(web_zip,'w',zipfile.ZIP_DEFLATED) as z:
     for p in files:z.write(p,p.relative_to(root/'fem_web'))
+    for name in ('LICENSE', 'THIRD_PARTY_MESHING.txt'):
+        z.write(root / name, name)
+    for group in ('meshing', 'pdf', 'dwg'):
+        for p in sorted((root / 'licenses' / group).rglob('*')):
+            if p.is_file():
+                z.write(p, p.relative_to(root))
 print(web_zip)
 
 if '--with-revit' not in sys.argv:

@@ -234,7 +234,8 @@ impl App {
         exclude: Option<u64>,
         exclude_underlay: Option<u64>,
     ) -> Option<(snap::Snap, [f64; 3])> {
-        if !self.snap_settings.geometry_nodes {
+        let nodes = self.snap_settings.geometry_nodes;
+        if !nodes && !self.snap_settings.midpoint {
             return None;
         }
         let mut candidates = Vec::new();
@@ -247,53 +248,61 @@ impl App {
                 }
             }
         };
-        let rigid_masters = self
-            .contours
-            .iter()
-            .filter(|c| c.kind == Kind::Column)
-            .filter_map(|c| c.points.first().map(|p| (c.id, *p)))
-            .collect::<BTreeMap<_, _>>();
-        for (id, z, outline) in self.column_rigid_outlines() {
-            if Some(id) != exclude {
-                if let Some(p) = rigid_masters.get(&id) {
-                    consider([p[0], p[1], z]);
-                }
-                for p in outline {
-                    consider([p[0], p[1], z]);
-                }
-            }
-        }
-        for c in self.contours.iter().filter(|c| {
-            Some(c.id) != exclude
-                && self.contour_visible(c)
-                && (c.kind != Kind::Column || self.drawing_visibility.columns)
-        }) {
-            if c.is_free_beam() {
-                self.source_beam_path(c).into_iter().for_each(&mut consider);
-                continue;
-            }
-            for z in self.source_heights(c) {
-                let mut handles = c.handles();
-                if c.kind == Kind::Column && self.drawing_visibility.support_extents {
-                    if let (Some(&p), Some(section)) =
-                        (c.points.first(), self.support_height.columns.get(&c.id))
-                    {
-                        handles.extend(crate::plan_trace::columns::section_corners(c, section));
+        if nodes {
+            let rigid_masters = self
+                .contours
+                .iter()
+                .filter(|c| c.kind == Kind::Column)
+                .filter_map(|c| c.points.first().map(|p| (c.id, *p)))
+                .collect::<BTreeMap<_, _>>();
+            for (id, z, outline) in self.column_rigid_outlines() {
+                if Some(id) != exclude {
+                    if let Some(p) = rigid_masters.get(&id) {
+                        consider([p[0], p[1], z]);
+                    }
+                    for p in outline {
+                        consider([p[0], p[1], z]);
                     }
                 }
-                for p in handles {
-                    consider([p[0], p[1], z]);
+            }
+            for c in self.contours.iter().filter(|c| {
+                Some(c.id) != exclude
+                    && self.contour_visible(c)
+                    && (c.kind != Kind::Column || self.drawing_visibility.columns)
+            }) {
+                if c.is_free_beam() {
+                    self.source_beam_path(c).into_iter().for_each(&mut consider);
+                    continue;
+                }
+                for z in self.source_heights(c) {
+                    let mut handles = c.handles();
+                    if c.kind == Kind::Column && self.drawing_visibility.support_extents {
+                        if let (Some(&p), Some(section)) =
+                            (c.points.first(), self.support_height.columns.get(&c.id))
+                        {
+                            handles.extend(crate::plan_trace::columns::section_corners(c, section));
+                        }
+                    }
+                    for p in handles {
+                        consider([p[0], p[1], z]);
+                    }
+                }
+            }
+            for u in &self.underlays {
+                if Some(u.id) != exclude_underlay && !self.skip_underlay_transform_snap(u.id) {
+                    for world in self.underlay_view_nodes(u) {
+                        consider(world);
+                    }
                 }
             }
         }
-        for u in &self.underlays {
-            if Some(u.id) != exclude_underlay && !self.skip_underlay_transform_snap(u.id) {
-                for world in self.underlay_view_nodes(u) {
-                    consider(world);
-                }
-            }
+        self.spatial_pdf_nodes(pointer, rect, project, exclude_underlay, &mut consider);
+        if self.snap_settings.midpoint {
+            self.spatial_cad_edges(pointer, rect, project, 12., true, exclude_underlay, |[a, b]| {
+                consider(std::array::from_fn(|i| (a[i] + b[i]) * 0.5));
+            });
         }
-        if self.show_mesh && self.fe_mesh.is_some() && exclude.is_none() {
+        if nodes && self.show_mesh && self.fe_mesh.is_some() && exclude.is_none() {
             if let Some((_, _, _, _, scene)) = &self.spatial.cache {
                 for (n, (screen, world)) in projected.iter().zip(&scene.xyz).enumerate() {
                     if !self.spatial_node_view_visible(n, scene) || !self.sections.contains(*world)
@@ -482,6 +491,7 @@ impl App {
                 self.dynamic_aim = None;
                 let painter = ui.painter().with_clip_rect(rect);
                 if self.snap_settings.polar {
+                    let guide_ink = self.snap_settings.guide_ink();
                     for a in self.polar_anchors() {
                         builder.marker(project([a[0], a[1], z]), true);
                         let length = rect.size().length() as f64 / camera.zoom * 2.;
@@ -502,7 +512,7 @@ impl App {
                                     builder.line(
                                         [at(x), at((x + 6.).min(len))],
                                         0.7,
-                                        Color32::from_rgba_unmultiplied(170, 185, 210, 90),
+                                        guide_ink,
                                     );
                                     x += 11.;
                                 }

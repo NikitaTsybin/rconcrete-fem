@@ -84,7 +84,7 @@ impl App {
                         .map(|(p, _)| u.point(*p)),
                 );
             }
-            UnderlayData::Pdf { .. } => {
+            UnderlayData::Pdf { .. } | UnderlayData::Image(_) => {
                 points.extend(u.corners().into_iter().flatten());
             }
         }

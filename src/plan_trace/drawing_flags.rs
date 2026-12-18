@@ -1,4 +1,19 @@
 use super::*;
+
+pub(super) const FE_EDGE_WIDTH: f32 = 1.2;
+pub(super) const FE_EDGE_INK: Color32 = Color32::from_rgb(45, 70, 85);
+
+/// Opaque half-width, one physical pixel of feathering, premultiplied ink.
+pub(super) fn fe_edge_style(ppp: f32) -> (f32, f32, [f32; 4]) {
+    let fringe = 1. / ppp.max(0.1);
+    let half = (FE_EDGE_WIDTH - fringe).max(0.) * 0.5;
+    let color = FE_EDGE_INK
+        .gamma_multiply((FE_EDGE_WIDTH / fringe).min(1.))
+        .to_array()
+        .map(|x| x as f32 / 255.);
+    (half, fringe, color)
+}
+
 pub(super) fn default_contour_colors() -> [[u8; 3]; 3] {
     [[80, 210, 140], [255, 145, 75], [90, 185, 255]]
 }
@@ -698,7 +713,7 @@ impl App {
         });
         ui.separator();
         if ui
-            .checkbox(&mut self.show_dxf, "Подложки PDF / DXF / DWG")
+            .checkbox(&mut self.show_dxf, "Подложки PDF / DXF / DWG / изображения")
             .changed()
         {
             self.rebuild_index();

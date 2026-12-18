@@ -1,0 +1,81 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Сходимость усилий по контурам пилона</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#f2f5fa;color:#14273e;font:15px/1.5 system-ui,sans-serif;max-width:1140px;padding:24px}header,section,nav{background:white;padding:20px 26px;border:1px solid #dce5ee;border-radius:14px;margin-bottom:16px}header{background:#14273e;color:white}
+h1,h2,p{margin:0 0 10px}h1{font-size:clamp(22px,3vw,32px)}h2{font-size:20px}small,footer{color:#506680}header small{color:#77dfcb;letter-spacing:2px}nav{position:sticky;top:0;display:flex;flex-wrap:wrap;gap:16px;padding:12px 20px;box-shadow:0 6px 12px #1329490a;z-index:1}
+select{padding:7px;border:1px solid #b9c9db;border-radius:6px;background:white;color:inherit;font:inherit;margin-left:4px}
+.side{display:grid;grid-template-columns:1fr 1fr;gap:15px}.side>div{min-width:0;text-align:center}svg{display:block;width:100%;max-height:345px;background:#f6f9fc;border-radius:8px;margin:8px auto}.sc{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap;margin:6px 0 12px}
+td,th{text-align:right;padding:7px 9px;border-bottom:1px solid #e3eaf3}th{color:#435875;font-size:13px;background:#f0f5fa}td:first-child,th:first-child{text-align:left}tr.pick{background:#e1f6f2;color:#005b54}
+.note{border-left:4px solid #009985;padding:10px 14px;background:#f1faf8}details{margin-top:15px}summary{cursor:pointer;font-weight:600}
+@media(max-width:650px){body{padding:5px}header,section,nav{padding:12px}nav{position:static}select{max-width:70vw}.side{display:block}}
+@media print{body{padding:0}nav{position:static}section{break-inside:avoid}header{color:black}td,th{font-size:10px;padding:3px}}
+</style>
+<header><small>RCONCRETE FEM　 /　 ЧИСЛЕННЫЙ ЭКСПЕРИМЕНТ</small>
+<h1>Усилия по контурам пилона</h1>
+<p>Отдельная плита 4 × 4 м, толщина 180 мм. Пилон 200 × 1000 мм, высота 3 м. Две П-образные линии у торцов и один замкнутый контур вокруг всей опоры.</p>
+</header>
+<nav><label>Нагрузка <select id="load"><option value="3">q + P</option><option value="1">q = 10 кН/м²</option><option value="2">P = 40 кН</option></select></label>
+<label>Контур <select id="cut"><option value="1018">1018 · верхний торец на плане</option><option value="1017">1017 · нижний торец на плане</option><option value="1052">1052 · весь пилон</option></select></label>
+<label>Шаг <select id="step"><option>400</option><option>200</option><option>100</option><option selected>50</option></select> мм</label></nav>
+<section><h2>01　Сетки у опоры</h2>
+<div id="views" class="side"></div>
+<small>Показан фрагмент плиты. Синим выделена ось пилона, красным — выбранный контур, пунктиром — отключённая сторона. Число узлов и КЭ указано для всей схемы, включая пилон.</small>
+<details><summary>Условия расчёта</summary>
+<p>Геометрия пилона №304 и контуры из проекта «8 этажей». Плита №270 укорочена симметрично. Контур №1052 перенесён на эту же плиту. Край плиты свободен. Низ пилона закреплён по X, Y, Z, верх по X, Y. E плиты 9000 МПа, пилона 18000 МПа, ν = 0,2. Модель Миндлина, сетка SpadeFront с объединением в четырёхугольники.</p>
+<p>Вертикальные нагрузки направлены вниз. Давление действует по всей плите, сила приложена на 0,8 м правее и на 0,8 м выше центра на плане. Собственный вес выключен. Номинальный шаг 50 мм доступен в тестовой копии.</p></details></section>
+<section><h2>02　Сравнение на выбранном шаге</h2>
+<p>Первые четыре строки используют одно и то же решение. Последние две — общее решение на сетке без привязки. F и силы сторон в кН, M в кН·м.</p>
+<div id="forces" class="sc"></div><div id="check" class="note"></div>
+<small>Стороны идут от верхнего левого угла вниз, затем вправо, вверх и влево. Прочерк означает отключённую сторону. Моменты приведены к центру активной линии с весами по длинам.</small></section>
+<section><h2>03　Из чего складывается момент</h2>
+<div id="parts" class="sc"></div>
+<p>Узлы — собственные моменты узлов, распределённые по граням, и силы с плечом. Сечение — интеграл изгибающих и крутящих моментов пластины и вклад поперечных сил. Поправка распределяет невязку полного контура до исключения отключённой стороны.</p></section>
+<section><h2>04　Сгущение сетки</h2>
+<label>Величина <select id="field"><option>F</option><option>Mx</option><option>My</option><option>Fi</option></select></label>
+<div id="series" class="sc"></div>
+<p id="seriesnote"></p><h2>Расхождения по двум торцам, %</h2><div id="diff" class="sc"></div>
+<small>Вектор из двух значений F, Mx или My либо шести активных сил Fi. Расхождение равно 100 ‖a − b‖₂ / ‖b‖₂. Для сравнения с узлами b — штатный метод на том же шаге. Для влияния сетки b — тот же метод с привязкой. Для сгущения b — результат на более мелкой сетке, a — на предыдущей. Прочерк при норме до 10⁻⁶ или отсутствии пары.</small></section>
+<section><h2>05　Проверка qA в пролёте · №1053</h2>
+<p>Дополнительная серия на той же плите. Вместо контуров у пилона в сетке с привязкой задан один квадрат 1 × 1 м в свободной части слева от пилона. Координаты его центра от центра плиты (−1092,5 и −142,5 мм). Внутри нет опор, сосредоточенная сила вне квадрата. Для q и q + P ожидаем −10 кН, для P отдельно — 0. Моменты в центре квадрата должны быть нулевыми. Минус отражает направление действия на отсечённую часть.</p>
+<div id="spanSeries" class="sc"></div><b id="spanLabel"></b><div id="spanTable" class="sc"></div>
+<p class="note">Проверка суммы граней чувствительна к потере равновесия. В методе с поправкой баланс полного контура задаётся самим способом коррекции. Отдельные силы могут различаться при точной сумме.</p></section>
+<section><h2>06　Что показывает проверка</h2>
+<p>При q + P на одной и той же сетке расхождение с узловым методом по двум результирующим F между шагами 200 и 50 мм снизилось с 36,00 до 3,90 % для прямого интегрирования и с 6,27 до 0,53 % после поправки. Для шести сил сторон на 50 мм расхождения составили 4,32 и 2,21 %.</p>
+<p>Без привязки с поправкой на шаге 50 мм расхождение с узловым методом по F всего 0,11 %. Однако при переходе со 100 на 50 мм вектор шести сил этого метода изменился на 12,65 %, а Mx — на 10,79 %. У штатного узлового метода изменения равны 1,73 и 3,35 % соответственно. Сходимость локальных величин пока не подтверждена.</p>
+<p>В пролёте при одном давлении на 50 мм прямое интегрирование с привязкой даёт −9,57737 кН, без привязки −9,96400 кН. Узловой метод, согласованные грани и обе сетки с балансировкой воспроизвели −10 кН с абсолютным отклонением менее 4 × 10⁻⁹ кН на всех шагах.</p>
+<small>Для открытых линий точные значения неизвестны. Цифры в выводах относятся к указанным нагрузкам и не меняются при переключении таблиц.</small></section>
+<footer>Расчётный эксперимент · 16 декабря 2026 · Полная точность сохранена в JSON и CSV. Округление выполнено только для отображения.</footer>
+<script>
+const d=/*DATA*/, el=id=>document.getElementById(id), steps=[400,200,100,50]
+const names=['Узлы','Грани КЭ','Прямое','С балансом','Прямое · свободная','С балансом · свободная']
+const fmt=(v,n=3)=>v==null?'—':typeof v==='number'?(Math.abs(v)<.5*10**(-n)?0:v).toFixed(n).replace('.',','):v
+function table(id,heads,rows,high=()=>false,n=3){
+ el(id).innerHTML='<table><thead><tr>'+heads.map(t=>'<th>'+t+'</th>').join('')+'</tr></thead><tbody>'+rows.map((r,i)=>'<tr class="'+(high(i)?'pick':'')+'">'+r.map(v=>'<td>'+fmt(v,n)+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+}
+function render(){
+ const k=+el('load').value,h=+el('step').value,c=+el('cut').value,f=el('field').value
+ const get=(m,s=h)=>d.data[[k,s,m,c].join('-')]
+ const rows=d.methods.map(m=>get(m))
+ el('views').innerHTML=['fitted','free'].map((g,j)=>{
+  const r=d.mesh.find(x=>x[0]===h&&x[1]===g)
+  const path=([x,y,u,v])=>'M'+x+' '+(-y)+'L'+u+' '+(-v)
+  const p=d.cuts[c],inactive=c===1017?3:c===1018?1:-1
+  return '<div><b>'+(j?'Без привязки':'С привязкой')+'</b><svg viewBox="-710 -740 1420 1480"><path stroke="#8e9eb0" fill="none" stroke-width="3" d="'+d.lines[h+'-'+g].map(path).join('')+'"/><path stroke="#1455b8" stroke-width="17" d="M0 -500V500"/>'+p.map((pt,i)=>'<path stroke="#db412f" stroke-width="11" '+(i===inactive?'stroke-dasharray="19 17"':'')+' d="'+path([...pt,...p[(i+1)%4]])+'"/>').join('')+'</svg>'+r[2]+' узлов · '+r[3]+' КЭ · по оси пилона '+r[7]+' интервалов</div>'
+ }).join('')
+ table('forces',['Метод','F','Mx','My','F₁','F₂','F₃','F₄'],rows.map((r,i)=>[names[i],...r.slice(0,7)]),i=>i===0)
+ el('check').textContent=c===1052?'Из равновесия внешней части плиты ожидаются F, Mx, My = '+d.reference[k].map(x=>fmt(x,5)).join(' / ')+'. Для q вычтено давление внутри прямоугольника.':'Для открытой линии равновесие всей плиты не определяет усилия по отдельным сторонам. Для проверки общего баланса выберите №1052.'
+ table('parts',['Метод','Ось','Сила × плечо','Свой момент','Сумма','Поправка','Итог'],d.moments.filter(r=>r[0]===k&&r[1]===h&&r[3]===c).sort((a,b)=>a[5].localeCompare(b[5])||a[4].localeCompare(b[4])||a[2].localeCompare(b[2])).map(r=>[r[4]==='old'?'Узлы':r[2]==='free'?'Сечение · свободная':'Сечение · привязка',...r.slice(5)]),i=>i%3===0)
+ table('series',['Метод',...steps.map(s=>s+' мм')],d.methods.map((m,i)=>[names[i],...steps.map(s=>{
+ const v=get(m,s);return f==='Fi'?Math.hypot(...v.slice(3,7).filter(x=>x!=null)):v[['F','Mx','My'].indexOf(f)]})]))
+ el('seriesnote').textContent='Контур №'+c+' · '+(f==='Fi'?'норма вектора сил активных сторон, кН':f+(f==='F'?', кН':', кН·м'))
+ const span=d.span.filter(r=>r[0]===k)
+ table('spanSeries',['Сумма, кН',...steps.map(s=>s+' мм')],d.methods.map((m,i)=>[names[i],...steps.map(s=>span.find(r=>r[1]===s&&r[2]===m)[7])]),i=>i===0,5)
+ el('spanLabel').textContent='Стороны при шаге '+h+' мм · силы в кН, моменты в кН·м'
+ table('spanTable',['Метод','F₁','F₂','F₃','F₄','Сумма','Ожидается','ΔF','Mx','My'],d.methods.map((m,i)=>[names[i],...span.find(r=>r[1]===h&&r[2]===m).slice(3)]),i=>i===0,4)
+ const stats=d.stats.filter(v=>v[0]===k&&v[3]===f)
+ const series=[['Прямое к узлам','direct',4],['С балансом к узлам','balanced',4],['Свободная к привязке · прямое','free-direct',5],['Свободная к привязке · баланс','free-balanced',5],...d.methods.map((m,i)=>['Сгущение · '+names[i],m,7])]
+ table('diff',['Сравнение · '+f,...steps.map(s=>s+' мм')],series.map(([name,m,idx])=>[name,...steps.map(s=>stats.find(v=>v[1]===s&&v[2]===m)[idx])]),i=>i===1||i===3,2)
+}
+for(const id of ['load','step','cut','field']) el(id).onchange=render
+render()
+</script></html>

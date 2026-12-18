@@ -134,6 +134,12 @@ enum PressureView {
     Rz,
     Difference,
 }
+pub(super) struct RemovedGround {
+    index: usize,
+    ground: Ground,
+    selected: usize,
+    pressure_view: PressureView,
+}
 impl PressureView {
     fn value(self, p: &Pressure) -> f64 {
         match self {
@@ -197,13 +203,81 @@ impl Default for View {
 }
 
 impl App {
+    fn ground_delete_block(&self, index: usize) -> Option<&'static str> {
+        if self.soil_view.job.is_some() {
+            Some("Дождитесь завершения расчёта основания.")
+        } else if self.soil_view.editor_prompt.is_some() {
+            Some("Завершите редактирование грунта.")
+        } else if self.soil_view.editor.as_ref().is_some_and(|e| e.index == index)
+            && self.soil_editor_modified()
+        {
+            Some("В этой модели есть несохранённые правки. Сохраните их или закройте вкладку «Грунт».")
+        } else {
+            None
+        }
+    }
+
+    fn refresh_ground_list(&mut self) {
+        self.soil_view.ground_geometry.get_mut().take();
+        self.soil_view.cut_geometry.get_mut().take();
+        self.soil_view.status.clear();
+        self.invalidate_scene_buffers();
+    }
+
+    fn remove_ground(&mut self, index: usize) {
+        if self.ground_delete_block(index).is_some() || index >= self.soil_options.grounds.len() {
+            return;
+        }
+        if let Some(editor) = &mut self.soil_view.editor {
+            if editor.index == index {
+                self.soil_view.editor = None;
+                self.soil_view.open = false;
+            } else if editor.index > index {
+                editor.index -= 1;
+            }
+        }
+        let options = &mut self.soil_options;
+        let removed = RemovedGround {
+            index,
+            ground: options.grounds.remove(index),
+            selected: options.selected,
+            pressure_view: self.soil_view.pressure_view,
+        };
+        if options.selected == index {
+            self.soil_view.pressure_view = PressureView::None;
+        } else if options.selected > index {
+            options.selected -= 1;
+        }
+        options.selected = options.selected.min(options.grounds.len().saturating_sub(1));
+        self.status = format!("Модель грунта «{}» удалена. Ctrl+Z — отменить.", removed.ground.name);
+        self.push_ground_removal(removed);
+        self.refresh_ground_list();
+    }
+
+    pub(super) fn restore_ground(&mut self, removed: RemovedGround) {
+        let index = removed.index.min(self.soil_options.grounds.len());
+        if let Some(editor) = &mut self.soil_view.editor {
+            if editor.index >= index {
+                editor.index += 1;
+            }
+        }
+        self.status = format!("Модель грунта «{}» восстановлена.", removed.ground.name);
+        self.soil_options.grounds.insert(index, removed.ground);
+        self.soil_options.selected = removed.selected.min(self.soil_options.grounds.len() - 1);
+        self.soil_view.pressure_view = removed.pressure_view;
+        self.refresh_ground_list();
+    }
+
     pub(super) fn soil_models_controls(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
+        let mut remove = None;
         egui::CollapsingHeader::new("Модель грунта").show(ui, |ui| {
             if ui.button("Добавить модель грунта").clicked() {
                 action = Some(EditorExit::Create);
             }
-            for (i, ground) in self.soil_options.grounds.iter_mut().enumerate() {
+            for i in 0..self.soil_options.grounds.len() {
+                let blocked = self.ground_delete_block(i);
+                let ground = &mut self.soil_options.grounds[i];
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut ground.visible, "");
                     ui.selectable_label(
@@ -215,11 +289,22 @@ impl App {
                             action = Some(EditorExit::Switch(i));
                             ui.close();
                         }
+                        ui.separator();
+                        if ui.add_enabled(blocked.is_none(), egui::Button::new("Удалить"))
+                            .on_hover_text("Удалить модель грунта со скважинами и давлениями. Основания и C1 сохранятся. Ctrl+Z — отменить.")
+                            .on_disabled_hover_text(blocked.unwrap_or_default())
+                            .clicked()
+                        {
+                            remove = Some(i);
+                            ui.close();
+                        }
                     });
                 });
             }
         });
-        if let Some(action) = action {
+        if let Some(i) = remove {
+            self.remove_ground(i);
+        } else if let Some(action) = action {
             self.request_ground_editor_exit(action, ui.ctx());
         }
     }

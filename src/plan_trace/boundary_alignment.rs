@@ -60,6 +60,12 @@ struct Boundary {
     movable: bool,
     rank: u8,
 }
+fn segments(points: &[Point], closed: bool) -> impl Iterator<Item = [Point; 2]> + '_ {
+    points
+        .windows(2)
+        .map(|p| [p[0], p[1]])
+        .chain((closed && points.len() > 1).then(|| [points[points.len() - 1], points[0]]))
+}
 #[derive(Clone)]
 struct Edge {
     a: Point,
@@ -140,13 +146,8 @@ fn align(boundaries: &mut [Boundary], options: &Options, fixed_only: bool) -> Re
     let sine = options.angle_deg.to_radians().sin();
     let mut order = (0..boundaries.len()).collect::<Vec<_>>();
     let longest = |b: &Boundary| {
-        b.points
-            .windows(2)
-            .map(|p| distance(p[0], p[1]))
-            .chain(
-                (b.closed && b.points.len() > 1)
-                    .then(|| distance(b.points[0], *b.points.last().unwrap())),
-            )
+        segments(&b.points, b.closed)
+            .map(|[a, b]| distance(a, b))
             .fold(0_f64, f64::max)
     };
     let lengths = boundaries.iter().map(longest).collect::<Vec<_>>();
@@ -221,8 +222,15 @@ fn align(boundaries: &mut [Boundary], options: &Options, fixed_only: bool) -> Re
             let original_points = b.points.clone();
             for (i, p) in b.points.iter_mut().enumerate() {
                 let original = *p;
-                if fixed_only && i > 0 && i < count && aligned[i - 1] != aligned[i] {
-                    let adjacent = if aligned[i - 1] { i + 1 } else { i - 1 };
+                // A closed beam has two incident segments even at vertex zero.
+                // Open beam ends must remain free to project onto a reference.
+                let n = original_points.len();
+                let prev = (i + n - 1) % n;
+                let next = (i + 1) % n;
+                let has_prev = i > 0 || b.closed;
+                let has_next = i < count;
+                if fixed_only && has_prev && has_next && aligned[prev] != aligned[i] {
+                    let adjacent = if aligned[prev] { next } else { prev };
                     let next = original_points[adjacent];
                     if distance(original, next) > NUM {
                         // Move the shared vertex along the other segment's axis
@@ -242,17 +250,11 @@ fn align(boundaries: &mut [Boundary], options: &Options, fixed_only: bool) -> Re
                     }
                 }
                 let mut incident = Vec::with_capacity(2);
-                if i < count {
-                    incident.push(sub(
-                        original_points[(i + 1) % original_points.len()],
-                        original,
-                    ));
+                if has_next {
+                    incident.push(sub(original_points[next], original));
                 }
-                if i > 0 || b.closed {
-                    incident.push(sub(
-                        original,
-                        original_points[(i + original_points.len() - 1) % original_points.len()],
-                    ));
+                if has_prev {
+                    incident.push(sub(original, original_points[prev]));
                 }
                 let mut nearby = tree
                     .locate_in_envelope_intersecting(&query_box(original, original, b.z, tol))
@@ -353,13 +355,7 @@ fn align(boundaries: &mut [Boundary], options: &Options, fixed_only: bool) -> Re
         if fixed_only && b.movable {
             continue;
         }
-        let count = if b.closed {
-            b.points.len()
-        } else {
-            b.points.len().saturating_sub(1)
-        };
-        for i in 0..count {
-            let [a, c] = [b.points[i], b.points[(i + 1) % b.points.len()]];
+        for [a, c] in segments(&b.points, b.closed) {
             if distance(a, c) > NUM {
                 tree.insert(Edge {
                     a,
@@ -500,14 +496,7 @@ fn prepare_alignment(
         };
         if !matches!(c.kind, Kind::Slab | Kind::Support) {
             let point = (c.points.len() == 1).then(|| [c.points[0]; 2]);
-            let closing = c.closed().then(|| [*c.points.last().unwrap(), c.points[0]]);
-            for [a, b] in c
-                .points
-                .windows(2)
-                .map(|p| [p[0], p[1]])
-                .chain(point)
-                .chain(closing)
-            {
+            for [a, b] in segments(&c.points, c.closed()).chain(point) {
                 junctions.push(GeomWithData::new(
                     Edge { a, b, z, order: 0 },
                     (c.id, c.kind),
@@ -549,11 +538,10 @@ fn prepare_alignment(
         if source.points == boundary.points {
             continue;
         }
-        let safe = source
-            .points
-            .windows(2)
-            .zip(boundary.points.windows(2))
+        let safe = segments(&source.points, boundary.closed)
+            .zip(segments(&boundary.points, boundary.closed))
             .all(|(old, new)| {
+                let (old, new) = (&old[..], &new[..]);
                 old == new
                     || (distance(new[0], new[1]) > options.tolerance_mm
                         && junctions
@@ -601,10 +589,10 @@ fn prepare_alignment(
             .zip(&candidate.points)
             .map(|(&a, &b)| distance(a, b))
             .fold(0_f64, f64::max);
-        for p in candidate.points.windows(2) {
+        for [a, b] in segments(&candidate.points, boundary.closed) {
             aligned_edges.insert(Edge {
-                a: p[0],
-                b: p[1],
+                a,
+                b,
                 z: boundary.z,
                 order: 0,
             });
@@ -1049,6 +1037,44 @@ mod tests {
         c.rebuild().unwrap();
         c
     }
+    #[test]
+    fn closed_beam_alignment_preserves_both_axes_and_the_closing_joint() {
+        let slab = contour(
+            1,
+            Kind::Slab,
+            &[[-1000., 0.], [4000., 0.], [4000., 5000.], [-1000., 5000.]],
+        );
+        let layout = building_mesh::Layout {
+            levels: vec![building_mesh::Level {
+                id: 1,
+                z: 0.,
+                top: 3000.,
+            }],
+            owners: [(1, 1), (2, 1), (3, 1)].into(),
+            legacy_wall_extent: None,
+        };
+        let mut points = [[1., 2.], [2999., 2.], [2500., 1000.], [500., 1000.]];
+        let mut expected = [[0., 0.], [3000., 0.], [2500., 1000.], [500., 1000.]];
+        for _ in 0..4 {
+            let mut beam = contour(2, Kind::Beam, &points);
+            beam.support_open = false;
+            let mut source = vec![slab.clone(), beam];
+            let aligned = prepare_for_mesh(&source, &layout, 500.).unwrap();
+            let adjusted = aligned.sources(&source).unwrap();
+            assert_eq!(adjusted[1].points.len(), 4);
+            for (&actual, wanted) in adjusted[1].points.iter().zip(expected) {
+                assert!(distance(actual, wanted) < NUM);
+            }
+            assert_eq!(source[1].points, points);
+
+            // A load on the moving edge must prevent the shift even when it is last → first.
+            source.push(contour(3, Kind::LoadPoint, &[[1500., 2.]]));
+            assert!(prepare_for_mesh(&source, &layout, 500.).unwrap().is_empty());
+            points.rotate_left(1);
+            expected.rotate_left(1);
+        }
+    }
+
     #[test]
     fn meshing_aligns_a_skew_beam_to_the_slab_without_shortening_its_overhang() {
         let slab = contour(

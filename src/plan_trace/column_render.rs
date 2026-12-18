@@ -575,7 +575,7 @@ impl App {
             {
                 let axis = [project([p[0], p[1], lo]), project([p[0], p[1], hi])];
                 if self.drawing_visibility.structure_edges {
-                    b.line(axis, 5., super::spatial_world::STRUCTURE_EDGE_INK);
+                    b.line(axis, 7., super::spatial_world::STRUCTURE_EDGE_INK);
                 }
                 b.line(axis, 3., self.object_ink(c.id, Kind::Column));
             }

@@ -53,6 +53,10 @@ pub(super) fn pick_triangle(point: Pos2, triangle: [(Pos2, f64); 3]) -> Option<(
     })
 }
 
+#[path = "anchor_visibility.rs"]
+mod anchors;
+pub(super) use anchors::{AnchorVisibility, FaceTree};
+
 /// Screen-space buckets avoid testing every face against every label.
 pub(super) struct Occlusion {
     triangles: Vec<[(Pos2, f64); 3]>,

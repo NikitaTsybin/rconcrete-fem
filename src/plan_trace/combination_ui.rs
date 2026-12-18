@@ -454,6 +454,15 @@ impl App {
             self.combination_cache = None;
             return;
         };
+        if self.analysis_input.as_ref().is_some_and(|input| {
+            weights
+                .iter()
+                .any(|&(case, weight)| weight != 0. && input.transferred_case(case))
+        }) {
+            self.combination_cache = None;
+            self.combination_error = "Усилия для PLAXIS не рассчитаны. Для просмотра результатов выберите исходное сочетание.".into();
+            return;
+        }
         if !self.result_by_combinations && self.combination_variant == Variant::Design {
             self.combination_cache = None;
             return;

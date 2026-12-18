@@ -96,7 +96,13 @@ fn matched_building_gpu_paths() {
         edges
             .iter()
             .filter_map(|&[a, b]| {
-                spatial_world::edge_ribbon(scene.xyz[a], scene.xyz[b], center, extent)
+                spatial_world::ribbon(
+                    [scene.xyz[a], scene.xyz[b]],
+                    drawing_flags::FE_EDGE_INK,
+                    1.,
+                    center,
+                    extent,
+                )
             })
             .collect::<Vec<_>>(),
     );
@@ -286,7 +292,15 @@ fn matched_building_gpu_paths() {
             * glam::Mat4::from_rotation_z(yaw))
         .to_cols_array_2d()
     };
-    let mut measurements = [vec![], vec![], vec![]];
+    let mesh_edges = Arc::new(
+        edges
+            .iter()
+            .map(|&[a, b]| {
+                spatial_world::mesh_edge([scene.xyz[a], scene.xyz[b]], [[0.; 3]; 2], center, extent)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut measurements = [vec![], vec![], vec![], vec![]];
     let mut frame = |mode: usize, i: usize| {
         let matrix = camera(i);
         let t = Instant::now();
@@ -295,7 +309,7 @@ fn matched_building_gpu_paths() {
             cad: None,
             clips: NO_CLIPS,
             deformation: false,
-            edge_scale: 0.,
+            edge_scale: 1.,
             pixel: [1.2 / 1400., 1.2 / 1000.],
             vertices: if mode == 1 {
                 baseline.clone()
@@ -303,6 +317,11 @@ fn matched_building_gpu_paths() {
                 faces.clone()
             },
             edges: (mode == 2).then(|| ribbons.clone()),
+            mesh: if mode == 3 {
+                MeshDraw::new(mesh_edges.clone(), rect, 1.)
+            } else {
+                None
+            },
             matrix,
         };
         if mode == 0 {
@@ -355,7 +374,7 @@ fn matched_building_gpu_paths() {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         t.elapsed().as_secs_f64() * 1000.
     };
-    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+    for order in [[0, 1, 2, 3], [3, 2, 0, 1], [1, 3, 2, 0]] {
         for mode in order {
             for i in 0..12 {
                 frame(mode, i);
@@ -378,6 +397,8 @@ fn matched_building_gpu_paths() {
         "edge_shared_index_bytes":ribbons.len().min(16384)*6*2,
         "egui_fem_pipeline":metric(measurements[0].clone()),"mini_fem_before":metric(measurements[1].clone()),
         "mini_fem_indexed":metric(measurements[2].clone()),
+        "mini_fem_antialiased":metric(measurements[3].clone()),
+        "edge_instance_bytes":std::mem::size_of_val(mesh_edges.as_slice()),
     });
     std::fs::write(
         "target/indexed_mesh_fps.json",

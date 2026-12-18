@@ -8,6 +8,16 @@ use crate::plan_trace::{
 use std::collections::BTreeSet;
 
 impl App {
+    fn reaction_loads_locked(&self) -> bool {
+        // Meshing locks all categories. Only an explicit load lock prevents
+        // creating a separate case from actions at existing nodes.
+        self.loads_locked
+            && self
+                .locks_before_auto
+                .as_ref()
+                .is_none_or(|(_, flags)| flags[0])
+    }
+
     pub(in crate::plan_trace::app) fn reaction_transfer_menu(&mut self, ui: &mut egui::Ui) {
         if !self.result_by_combinations
             || !self
@@ -19,9 +29,14 @@ impl App {
         }
         if ui
             .add_enabled(
-                self.analysis.is_some() && !self.loads_locked,
+                self.analysis.is_some() && !self.reaction_loads_locked(),
                 egui::Button::new("Преобразовать в загружение"),
             )
+            .on_disabled_hover_text(if self.analysis.is_none() {
+                "Выполните линейный расчёт всего каркаса"
+            } else {
+                "Снимите флажок «Блокировать нагрузки» в разделе «Блокировка объектов»"
+            })
             .on_hover_text(
                 "Собирает силы и моменты по низу выделенных стен и колонн из текущего сочетания",
             )
@@ -35,7 +50,7 @@ impl App {
     }
 
     pub(super) fn create_reaction_load_case(&mut self) -> Result<String, String> {
-        if self.loads_locked {
+        if self.reaction_loads_locked() {
             return Err("Нагрузки заблокированы".into());
         }
         let combo = self
@@ -159,6 +174,7 @@ impl App {
         let count = generated.len();
         let ids = generated.iter().map(|(c, _)| c.id).collect::<Vec<_>>();
         let display_floor = generated[0].1;
+        let added = self.next_id..next_object;
         self.push_load_transfer_undo();
         for combo in &mut self.combinations {
             // Missing coefficients of ordinary cases default to one.
@@ -173,9 +189,22 @@ impl App {
         self.next_id = next_object;
         for (c, floor) in generated {
             self.building.contour_floors.insert(c.id, floor);
+            // Point moments normally require mesh nodes. These came from
+            // those very nodes, so their addition needs no retriangulation.
+            self.mesh_input.push(c.clone());
             self.contours.push(c);
         }
+        self.sync_mesh_object_owners();
+        for key in [&mut self.analysis_input, &mut self.alternative_cache.input]
+            .into_iter()
+            .flatten()
+        {
+            key.transfers.push((case_id, added.clone()));
+        }
+        self.combination_cache = None;
+        self.source_view = None;
         self.poll_analysis();
+        self.input_locked = false;
         self.restore_manual_locks();
         self.show_results = false;
         self.show_loads = true;

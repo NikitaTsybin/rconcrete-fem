@@ -271,10 +271,11 @@ impl App {
             }
         }
 
-        if let Some(id) = self.support_menu_target {
+        let targets = self.punching_targets();
+        if !targets.is_empty() {
             use punching::SlabSide;
             let label = "Создать области продавливания";
-            let help = "Для стены — у свободных торцов, для колонны — замкнутая область вокруг сечения. Затем перестройте сетку.";
+            let help = "У свободных торцов всех выделенных стен. Без выделенных стен — для стены или колонны под курсором. Затем перестройте сетку.";
             if self.building.enabled {
                 ui.add_enabled_ui(!self.input_locked, |ui| {
                     ui.menu_button(label, |ui| {
@@ -283,7 +284,7 @@ impl App {
                             ("В плите снизу", SlabSide::Below),
                         ] {
                             if ui.button(label).clicked() {
-                                self.generate_punching_contours(Some(id), side);
+                                self.generate_punching_contours(&targets, side);
                                 ui.close();
                             }
                         }
@@ -296,7 +297,7 @@ impl App {
                 .on_hover_text(help)
                 .clicked()
             {
-                self.generate_punching_contours(Some(id), SlabSide::Above);
+                self.generate_punching_contours(&targets, SlabSide::Above);
                 ui.close();
             }
         }

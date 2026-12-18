@@ -9,7 +9,8 @@ use std::{
     sync::{mpsc, Arc},
     time::Duration,
 };
-const BUDGET: usize = pdf_vector::PAGE_BYTES; // 56 MiB + the raster cache's 8 MiB = 64 MiB total.
+// All vector pages share one budget. Raster tiles have an independent 8 MiB cache.
+const BUDGET: usize = pdf_vector::PAGE_BYTES;
 struct Entry {
     source: Arc<Vec<u8>>,
     page: u32,
@@ -42,6 +43,26 @@ pub struct Cache {
     pub drawn: Vec<u64>,
 }
 impl Cache {
+    #[cfg(test)]
+    pub(super) fn insert_test_page(&mut self, u: &Underlay, mesh: Mesh) {
+        let Data::Pdf {
+            source: Some(source),
+            page,
+            ..
+        } = &u.data
+        else {
+            unreachable!()
+        };
+        self.entries.insert(
+            u.id,
+            Entry {
+                source: source.clone(),
+                page: *page,
+                state: State::Ready(Arc::new(mesh)),
+                used: 0,
+            },
+        );
+    }
     pub fn description(&self, u: &Underlay, enabled: bool) -> String {
         if !enabled {
             return "Растровое отображение (выбрано пользователем)".into();
@@ -50,6 +71,9 @@ impl Cache {
             return "Растровое отображение: исходный PDF не сохранён".into();
         }
         match self.entries.get(&u.id).map(|e| &e.state) {
+            Some(State::Ready(mesh)) if mesh.snap_lines.omitted => {
+                "Векторное отображение. Превышен лимит геометрии привязок".into()
+            }
             Some(State::Ready(mesh)) if !mesh.images.is_empty() => {
                 "Смешанное: вектор и растровые вставки".into()
             }
@@ -59,6 +83,24 @@ impl Cache {
         }
     }
 
+    pub(super) fn ready(&self, u: &Underlay) -> Option<&Mesh> {
+        let Data::Pdf {
+            source: Some(source),
+            page,
+            ..
+        } = &u.data
+        else {
+            return None;
+        };
+        let entry = self.entries.get(&u.id)?;
+        if entry.page != *page || !Arc::ptr_eq(source, &entry.source) {
+            return None;
+        }
+        match &entry.state {
+            State::Ready(mesh) => Some(mesh),
+            _ => None,
+        }
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }

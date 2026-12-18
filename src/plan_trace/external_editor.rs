@@ -1,4 +1,4 @@
-//! Identity-preserving 2D DXF editing. No source objects are created or deleted.
+//! Identity-preserving 2D DXF/DWG export and updates.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,10 +86,35 @@ impl LayerOrder {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum ExportFormat {
+    #[default]
+    Dxf,
+    Dwg,
+}
+
+impl ExportFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dxf => "DXF",
+            Self::Dwg => "DWG",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Dxf => "dxf",
+            Self::Dwg => "dwg",
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Ledger {
     #[serde(default)]
     pub(super) layer_order: LayerOrder,
+    #[serde(default)]
+    export_format: ExportFormat,
     export: String,
     shapes: BTreeMap<u64, Accepted>,
 }
@@ -117,7 +142,7 @@ impl Ledger {
 pub(super) struct State {
     prepared: Option<Prepared>,
     review: Option<Result<Patch, String>>,
-    job: Option<mpsc::Receiver<Result<Prepared, String>>>,
+    job: Option<mpsc::Receiver<Result<Option<Prepared>, String>>>,
     // Acknowledged file/model baselines persist in the project for repeated edits.
     pub(super) ledger: Ledger,
 }
@@ -238,7 +263,7 @@ impl Shape {
                 || !v.bulge.is_finite()
                 || v.bulge.abs() > 1e6
         }) {
-            return Err("Некорректные координаты или дуга DXF".into());
+            return Err("Некорректные координаты или дуга в чертеже".into());
         }
         if self.closed != c.closed() {
             return Err(format!("{}: изменено замыкание объекта", c.display_name()));
@@ -327,7 +352,7 @@ fn export(app: &App, scope: Scope) -> Result<(String, Vec<String>), String> {
     if count == 0 {
         return Err(match scope {
             Scope::Model => "Нет объектов для внешнего редактора",
-            Scope::Selection => "Выделите исходные контуры для экспорта в DXF",
+            Scope::Selection => "Выделите исходные контуры для экспорта",
         }
         .into());
     }
@@ -356,7 +381,7 @@ fn export(app: &App, scope: Scope) -> Result<(String, Vec<String>), String> {
         }
         total += shape.vertices.len();
         if total > MAX_POINTS {
-            return Err("DXF: превышено 500000 исходных вершин".into());
+            return Err("Превышено 500000 исходных вершин".into());
         }
         let section = if c.kind == Kind::Column {
             let s = library
@@ -399,6 +424,16 @@ fn export(app: &App, scope: Scope) -> Result<(String, Vec<String>), String> {
     Ok((dxf::write(&manifest)?, warnings))
 }
 
+fn export_file(app: &App, scope: Scope) -> Result<(Vec<u8>, Vec<String>), String> {
+    let (text, warnings) = export(app, scope)?;
+    let bytes = match app.external_editor.ledger.export_format {
+        ExportFormat::Dxf => text.into_bytes(),
+        ExportFormat::Dwg => mini_fem_dwg_reader::write_dwg_from_dxf(text.as_bytes())
+            .map_err(|e| format!("Ошибка записи DWG: {e}"))?,
+    };
+    Ok((bytes, warnings))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn save_project_dxf(app: &App, path: &std::path::Path) -> Result<(), String> {
     let (text, _) = export(app, Scope::Model)?;
@@ -407,7 +442,7 @@ pub(super) fn save_project_dxf(app: &App, path: &std::path::Path) -> Result<(), 
 
 fn patch(app: &App, p: &Prepared) -> Result<Patch, String> {
     if p.manifest.project != app.revit_identity.project_id() {
-        return Err("DXF относится к другому проекту FEM".into());
+        return Err("Чертёж относится к другому проекту FEM".into());
     }
     let current = app
         .contours
@@ -460,14 +495,14 @@ fn patch(app: &App, p: &Prepared) -> Result<Patch, String> {
         }
         if !now.same(model_base) && !now.same(&item.original) {
             return Err(format!(
-                "{} изменён в FEM после экспорта: требуется новый экспорт DXF",
+                "{} изменён в FEM после экспорта: требуется новый экспорт",
                 c.display_name()
             ));
         }
         if let Some(group) = c.placement.floor_group {
             if groups.get(&group).is_some_and(|s| !s.same(shape)) {
                 return Err(format!(
-                    "Связанные элементы группы {group} изменены в DXF по-разному"
+                    "Связанные элементы группы {group} изменены в чертеже по-разному"
                 ));
             }
             groups.insert(group, shape.clone());
@@ -623,11 +658,11 @@ impl App {
             }
         }
         if self.external_editor.ledger.export != p.manifest.export {
-            self.external_editor.ledger = Ledger {
-                layer_order: self.external_editor.ledger.layer_order,
-                export: p.manifest.export.clone(),
-                shapes: BTreeMap::new(),
-            };
+            self.external_editor
+                .ledger
+                .export
+                .clone_from(&p.manifest.export);
+            self.external_editor.ledger.shapes.clear();
         }
         self.external_editor.ledger.shapes.extend(acknowledged);
         // Geometry-only propagation above is already complete. Do not let the

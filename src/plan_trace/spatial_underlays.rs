@@ -409,7 +409,7 @@ impl App {
                 u.visible
                     && u.transparency < 1.
                     && !self.underlay_hidden(u.id)
-                    && matches!(u.data, crate::plan_trace::underlay::Data::Pdf { .. })
+                    && u.data.is_sheet()
             })
             .map(|u| u.id)
             .collect::<Vec<_>>();
@@ -515,15 +515,13 @@ impl App {
                 }
             }
             match &u.data {
-                crate::plan_trace::underlay::Data::Pdf {
-                    width,
-                    height,
-                    rgba,
-                    size_mm,
-                    ..
-                } => {
+                crate::plan_trace::underlay::Data::Pdf { .. }
+                | crate::plan_trace::underlay::Data::Image(_) => {
+                    let Some((size, size_mm, rgba)) = u.data.preview() else {
+                        continue;
+                    };
                     let corners =
-                        [[0., 0.], [size_mm[0], 0.], *size_mm, [0., size_mm[1]]].map(|p| {
+                        [[0., 0.], [size_mm[0], 0.], size_mm, [0., size_mm[1]]].map(|p| {
                             let q = u.point(p);
                             project(world(q))
                         });
@@ -544,15 +542,19 @@ impl App {
                         );
                         continue;
                     }
-                    let mut sources = self.spatial.pdf_sources.borrow_mut();
-                    let token = rgba.as_ptr() as usize;
-                    let cached = sources
-                        .entry(u.id)
-                        .or_insert_with(|| (token, Arc::new(rgba.clone())));
-                    if cached.0 != token {
-                        *cached = (token, Arc::new(rgba.clone()));
-                    }
-                    let image = cached.1.clone();
+                    let image = if let crate::plan_trace::underlay::Data::Image(image) = &u.data {
+                        image.rgba.clone()
+                    } else {
+                        let mut sources = self.spatial.pdf_sources.borrow_mut();
+                        let token = rgba.as_ptr() as usize;
+                        let cached = sources
+                            .entry(u.id)
+                            .or_insert_with(|| (token, Arc::new(rgba.to_vec())));
+                        if cached.0 != token {
+                            *cached = (token, Arc::new(rgba.to_vec()));
+                        }
+                        cached.1.clone()
+                    };
                     let tiles = refined.remove(&u.id).unwrap_or_default();
                     let vertices =
                         |bounds, uv| patch_vertices(corners.map(|p| p.0), depths, rect, bounds, uv);
@@ -568,7 +570,7 @@ impl App {
                                 live: live.clone(),
                                 id: u.id,
                                 image,
-                                size: [*width, *height],
+                                size,
                                 vertices: base_vertices,
                                 opacity: 1. - u.transparency,
                             },

@@ -16,6 +16,7 @@ pub(super) struct DrawList {
     pub surfaces: Vec<usize>,
     pub beams: Vec<usize>,
     pub fixed_nodes: Vec<(usize, u8)>,
+    pub anchor_tree: std::sync::OnceLock<spatial_results::FaceTree>,
     node_mask: Vec<bool>,
 }
 impl DrawList {
@@ -34,7 +35,7 @@ pub(super) struct State {
     fe: FeFragment,
     active_floor: Option<FloorSnapshot>,
     pub(super) contours: std::collections::BTreeSet<u64>,
-    draw_list: std::cell::RefCell<Option<([usize; 8], std::sync::Arc<DrawList>)>>,
+    draw_list: std::cell::RefCell<Option<([usize; 9], std::sync::Arc<DrawList>)>>,
     pub(super) revision: usize,
     mesh_mask: std::cell::RefCell<Option<((u64, bool, u64), Vec<bool>, Vec<bool>)>>,
     underlays: std::collections::BTreeSet<u64>,
@@ -381,6 +382,19 @@ impl App {
         &self,
         scene: &crate::plan_trace::fem::shell::Scene,
     ) -> std::sync::Arc<DrawList> {
+        self.build_draw_list(scene, self.metric_filter_key())
+    }
+    pub(super) fn unscaled_draw_list(
+        &self,
+        scene: &crate::plan_trace::fem::shell::Scene,
+    ) -> std::sync::Arc<DrawList> {
+        self.build_draw_list(scene, None)
+    }
+    fn build_draw_list(
+        &self,
+        scene: &crate::plan_trace::fem::shell::Scene,
+        metric_filter: Option<u64>,
+    ) -> std::sync::Arc<DrawList> {
         let key = [
             scene.xyz.as_ptr() as usize,
             scene.surfaces.as_ptr() as usize,
@@ -389,6 +403,7 @@ impl App {
             self.mesh_generation as usize,
             self.spatial.source_revision,
             self.view_visibility.revision,
+            metric_filter.unwrap_or(0) as usize,
             self.drawing_visibility.beam as usize
                 | ((self.drawing_visibility.columns as usize) << 1)
                 | ((self.drawing_visibility.contours[2] as usize) << 2),
@@ -403,10 +418,12 @@ impl App {
             surfaces: vec![],
             beams: vec![],
             fixed_nodes: vec![],
+            anchor_tree: Default::default(),
             node_mask: vec![false; scene.xyz.len()],
         };
         for (i, s) in scene.surfaces.iter().enumerate().filter(|(i, s)| {
-            self.fe_item_visible(s.display.first().map_or((2, *i), |&d| (0, d)))
+            (metric_filter.is_none() || self.bar_mosaic() || self.metric_visible(*i))
+                && self.fe_item_visible(s.display.first().map_or((2, *i), |&d| (0, d)))
                 && self.surface_view_visible(s, scene)
         }) {
             list.surfaces.push(i);
@@ -414,12 +431,11 @@ impl App {
                 list.node_mask[n] = true;
             }
         }
-        for (i, b) in scene
-            .beams
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| self.fe_item_visible((1, *i)) && self.beam_result_visible(b.id))
-        {
+        for (i, b) in scene.beams.iter().enumerate().filter(|(i, b)| {
+            (metric_filter.is_none() || !self.bar_mosaic() || self.metric_visible(*i))
+                && self.fe_item_visible((1, *i))
+                && self.beam_result_visible(b.id)
+        }) {
             list.beams.push(i);
             for &n in &b.nodes {
                 list.node_mask[n] = true;

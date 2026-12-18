@@ -5,6 +5,7 @@ use spatial_depth::Vertex;
 use std::sync::Arc;
 
 pub(super) const STRUCTURE_EDGE_INK: Color32 = Color32::from_rgb(25, 27, 31);
+const STRUCTURE_EDGE_WIDTH: f32 = 3.2;
 
 pub(super) fn camera(
     rect: Rect,
@@ -52,7 +53,22 @@ pub(super) struct Geometry {
     pub slab_cuts: Vec<SlabCut>,
     pub faces: Arc<Vec<Vertex>>,
     pub edges: Arc<Vec<[Vertex; 4]>>,
+    pub mesh_edges: Arc<Vec<MeshEdge>>,
     pub direction_labels: Vec<([f64; 3], f64)>,
+}
+
+/// Normalized endpoints followed by their unit-amplitude displacements.
+pub(super) type MeshEdge = [[f32; 3]; 4];
+
+pub(super) fn mesh_edge(
+    [a, b]: [[f64; 3]; 2],
+    [da, db]: [[f64; 3]; 2],
+    center: [f64; 3],
+    extent: f64,
+) -> MeshEdge {
+    let point = |p: [f64; 3]| std::array::from_fn(|i| ((p[i] - center[i]) / extent) as f32);
+    let delta = |d: [f64; 3]| d.map(|v| (v / extent) as f32);
+    [point(a), point(b), delta(da), delta(db)]
 }
 
 pub(super) fn beam_box(
@@ -90,7 +106,8 @@ pub(super) fn prism_faces(a: [[f64; 3]; 4], b: [[f64; 3]; 4]) -> [[[f64; 3]; 4];
 }
 
 pub(super) fn slab_solids_active(app: &App) -> bool {
-    app.drawing_visibility.slab_thickness
+    !app.element_mosaic()
+        && app.drawing_visibility.slab_thickness
         && app.drawing_visibility.fill
         && !(app.show_results && (app.selected_result().is_some() || app.punching_view.is_some()))
         && !app.fe_fragment_active()
@@ -105,8 +122,8 @@ fn slab_z_extent(app: &App, slab: &Contour) -> [f64; 2] {
         .unwrap_or_default()
         .thickness_mm
         * 0.5;
-    let middle = app.source_heights(slab)[0] + slab.placement.slab_rigid_z_mm;
-    [middle - half, middle + half]
+    let datum = app.source_heights(slab)[0] + slab.placement.slab_rigid_z_mm;
+    slab.placement.physical_faces(half).map(|d| datum + d)
 }
 
 pub(super) fn solid_depth_margin(app: &App) -> f64 {
@@ -125,7 +142,18 @@ pub(super) fn solid_depth_margin(app: &App) -> f64 {
                 .unwrap_or_default()
                 .thickness_mm
                 * 0.5;
-            margin = margin.max(half + slab.placement.slab_rigid_z_mm.abs());
+            for d in slab.placement.physical_faces(half) {
+                margin = margin.max((slab.placement.slab_rigid_z_mm + d).abs());
+            }
+        }
+    }
+    if app.drawing_visibility.support_extents && !app.element_mosaic() {
+        for wall in app.contours.iter().filter(|c| c.kind == Kind::Support) {
+            if let Some(m) = app.support_height.materials.get(&wall.id) {
+                for d in wall.placement.physical_faces(m.thickness_mm * 0.5) {
+                    margin = margin.max(d.abs());
+                }
+            }
         }
     }
     margin
@@ -211,8 +239,13 @@ fn append_slab_solids(
                         );
                     }
                     if let Some(ink) = outline {
+                        let width = if app.drawing_visibility.structure_edges {
+                            2.6
+                        } else {
+                            1.3
+                        };
                         for [i, j] in [[0, 1], [3, 2], [0, 3]] {
-                            edges.extend(ribbon([face[i], face[j]], ink, 1.3, center, extent));
+                            edges.extend(ribbon([face[i], face[j]], ink, width, center, extent));
                         }
                     }
                 }
@@ -237,17 +270,74 @@ pub(super) fn rigid_link_face(app: &App, contour: &Contour) -> Option<[[f64; 3];
     ])
 }
 
-pub(super) fn wall_half_offset(
+type WallOffsets = [[f64; 3]; 2];
+
+fn shifted(p: [f64; 3], d: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| p[i] + d[i])
+}
+
+// Orient the physical normal from the source path, independently of FE node winding.
+// The right side is outside for an open path or a counterclockwise closed ring.
+fn wall_offsets(wall: &Contour, at: [f64; 3], half: f64) -> Option<WallOffsets> {
+    let path = &wall.points;
+    let segments = || {
+        path.iter()
+            .zip(path.iter().cycle().skip(1))
+            .take(if wall.closed() {
+                path.len()
+            } else {
+                path.len().saturating_sub(1)
+            })
+    };
+    let clockwise = wall.closed()
+        && segments()
+            .map(|(a, b)| (b[0] - a[0]) * (b[1] + a[1]))
+            .sum::<f64>()
+            > 0.;
+    let (_, dx, dy, length) = segments()
+        .filter_map(|(a, b)| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = dx * dx + dy * dy;
+            if l2 < 1e-18 {
+                return None;
+            }
+            let (x, y) = (at[0] - a[0], at[1] - a[1]);
+            let t = ((x * dx + y * dy) / l2).clamp(0., 1.);
+            Some(((x - t * dx).powi(2) + (y - t * dy).powi(2), dx, dy, l2))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let scale = if clockwise { -1. } else { 1. } / length.sqrt();
+    Some(
+        wall.placement
+            .physical_faces(half)
+            .map(|d| [dy * scale * d, -dx * scale * d, 0.]),
+    )
+}
+
+fn wall_half(app: &App, id: u64) -> Option<f64> {
+    if app.element_mosaic() || !app.drawing_visibility.support_extents {
+        return None;
+    }
+    Some(app.support_height.materials.get(&id)?.thickness_mm * 0.5)
+}
+
+pub(super) fn wall_face_offsets(
     app: &App,
     surface: &shell::Surface,
     xyz: &[[f64; 3]],
-) -> Option<[f64; 3]> {
-    if !app.drawing_visibility.support_extents {
-        return None;
-    }
-    let material = app.support_height.materials.get(&surface.support?)?;
+) -> Option<WallOffsets> {
+    let id = surface.support?;
+    let half = wall_half(app, id)?;
     let nodes: &[usize; 3] = surface.nodes.get(..3)?.try_into().ok()?;
     let [a, b, c] = nodes.map(|n| xyz[n]);
+    if let Some(wall) = app.view_contour(id) {
+        if wall.placement.physical_anchor != model::PhysicalAnchor::Center
+            || wall.placement.physical_offset_mm != 0.
+        {
+            let at = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
+            return wall_offsets(wall, at, half);
+        }
+    }
     let u = std::array::from_fn::<_, 3, _>(|i| b[i] - a[i]);
     let v = std::array::from_fn::<_, 3, _>(|i| c[i] - a[i]);
     let n = [
@@ -256,16 +346,7 @@ pub(super) fn wall_half_offset(
         u[0] * v[1] - u[1] * v[0],
     ];
     let length = n.iter().map(|x| x * x).sum::<f64>().sqrt();
-    (length > 1e-12).then(|| n.map(|x| x / length * material.thickness_mm * 0.5))
-}
-
-pub(super) fn edge_ribbon(
-    p: [f64; 3],
-    q: [f64; 3],
-    center: [f64; 3],
-    extent: f64,
-) -> Option<[Vertex; 4]> {
-    ribbon([p, q], Color32::from_rgb(36, 58, 74), 1., center, extent)
+    (length > 1e-12).then(|| [-half, half].map(|d| n.map(|x| x / length * d)))
 }
 
 pub(super) fn ribbon(
@@ -341,11 +422,11 @@ fn source_boundary_parts(
     result
 }
 
-pub(super) fn outline_ink(app: &App, c: &Contour) -> Color32 {
+pub(super) fn outline_style(app: &App, c: &Contour) -> (f32, Color32) {
     if app.drawing_visibility.structure_edges && matches!(c.kind, Kind::Slab | Kind::Hole) {
-        STRUCTURE_EDGE_INK
+        (3., STRUCTURE_EDGE_INK)
     } else {
-        app.object_ink(c.id, c.kind)
+        (1.5, app.object_ink(c.id, c.kind))
     }
 }
 
@@ -365,20 +446,10 @@ fn append_source_ribbons(
             continue;
         }
         if source_outline_kind(c.kind) && style.spatial_border(c.kind) {
-            let ink = outline_ink(app, c);
-            if c.kind == Kind::Support {
-                if let Ok(geometry) = app.wall_geometry(c) {
-                    for &edge in &geometry.edges {
-                        push(edge, 1.5, ink);
-                    }
-                }
-                continue;
-            }
-            if c.kind == Kind::WallOpening {
-                if let Ok(face) = app.wall_opening_face(c) {
-                    for edge in ring_edges(&face) {
-                        push(edge, 1.5, ink);
-                    }
+            let (width, ink) = outline_style(app, c);
+            if matches!(c.kind, Kind::Support | Kind::WallOpening) {
+                for edge in wall_outline(app, c, false) {
+                    push(edge, width, ink);
                 }
                 continue;
             }
@@ -386,7 +457,7 @@ fn append_source_ribbons(
             for &z in &heights {
                 let count = c.points.len().saturating_sub(usize::from(!c.closed()));
                 for ends in ring_edges(&c.points).take(count) {
-                    push(ends.map(|[x, y]| [x, y, z]), 1.5, ink);
+                    push(ends.map(|[x, y]| [x, y, z]), width, ink);
                 }
             }
         } else if c.kind == Kind::Column && style.columns && !style.support_extents {
@@ -396,7 +467,7 @@ fn append_source_ribbons(
             let heights = app.source_heights(c);
             let axis = [[x, y, heights[0]], [x, y, *heights.last().unwrap()]];
             if style.structure_edges {
-                push(axis, 5., STRUCTURE_EDGE_INK);
+                push(axis, 7., STRUCTURE_EDGE_INK);
             }
             push(axis, 3., app.object_ink(c.id, Kind::Column));
         }
@@ -414,13 +485,13 @@ fn append_source_ribbons(
             .nodes
             .map(|n| std::array::from_fn(|k| scene.xyz[n][k] + arm[k]));
         if style.structure_edges && app.support_height.columns.contains_key(&beam.id) {
-            push(axis, 6., STRUCTURE_EDGE_INK);
+            push(axis, 8., STRUCTURE_EDGE_INK);
         }
         push(axis, 4., app.object_ink(beam.id, Kind::Beam));
     }
     if style.structure_edges {
         for edge in structure_edges(app, scene, &draw.surfaces) {
-            push(edge, 1.6, STRUCTURE_EDGE_INK);
+            push(edge, STRUCTURE_EDGE_WIDTH, STRUCTURE_EDGE_INK);
         }
     }
 }
@@ -508,7 +579,14 @@ pub(super) fn geometry(
             let mesh = app.fe_mesh.as_ref()?;
             Some((case, mesh.elements.len(), range))
         });
-    for &index in &draw.surfaces {
+    // The ordinary contour pass supplies the context for internal members.
+    // Opaque wall/slab cells would hide both the members and their labels.
+    let surfaces = if app.bar_mosaic() {
+        &[][..]
+    } else {
+        draw.surfaces.as_slice()
+    };
+    for &index in surfaces {
         let surface = &scene.surfaces[index];
         if slab_solids && surface.support.is_none() {
             continue;
@@ -528,7 +606,7 @@ pub(super) fn geometry(
                 slab_cuts.extend(cuts.into_iter().map(|edge| (edge, ink)));
             }
         }
-        let schema_ink = app.schema_surface_ink(scene, surface);
+        let schema_ink = app.schema_surface_ink(scene, index, surface);
         if let (None, None, Some((case, element_count, range))) =
             (schema_ink, surface.support, distributed_loads)
         {
@@ -665,32 +743,33 @@ pub(super) fn geometry(
         }
         // Give the wall its physical thickness only when support extents are shown.
         // Keep the analysis midsurface and its IDs unchanged.
-        if let Some(d) = wall_half_offset(app, surface, &scene.xyz) {
-            let d = d.map(|x| x / extent);
-            let front = out[surface_start..].to_vec();
-            for vertex in &mut out[surface_start..] {
+        if let Some([front, back]) = wall_face_offsets(app, surface, &scene.xyz) {
+            let original = out[surface_start..].to_vec();
+            for v in &mut out[surface_start..] {
                 for i in 0..3 {
-                    vertex.position[i] += d[i] as f32;
+                    v.position[i] += (front[i] / extent) as f32;
                 }
             }
-            for mut vertex in front {
+            out.extend(original.into_iter().map(|mut v| {
                 for i in 0..3 {
-                    vertex.position[i] -= d[i] as f32;
+                    v.position[i] += (back[i] / extent) as f32;
                 }
-                out.push(vertex);
-            }
+                v
+            }));
             let ink = wall_ink();
             for i in 0..xyz.len() {
                 for [a, b] in
                     source_boundary_parts(app, surface, [xyz[i], xyz[(i + 1) % xyz.len()]])
                 {
-                    let face = [(a, 1.), (b, 1.), (b, -1.), (a, 1.), (b, -1.), (a, -1.)];
-                    for (p, sign) in face {
-                        let mut vertex = vertex(p, ink, center, extent);
-                        for i in 0..3 {
-                            vertex.position[i] += (d[i] * sign) as f32;
-                        }
-                        out.push(vertex);
+                    for (p, d) in [
+                        (a, front),
+                        (b, front),
+                        (b, back),
+                        (a, front),
+                        (b, back),
+                        (a, back),
+                    ] {
+                        out.push(vertex(shifted(p, d), ink, center, extent));
                     }
                 }
             }
@@ -700,16 +779,20 @@ pub(super) fn geometry(
     if slab_solids {
         append_slab_solids(app, center, extent, &mut out, &mut edges, &mut slab_cuts);
     }
+    let mut mesh_edges = Vec::new();
     if app.fe_mesh.is_some() && app.show_mesh {
-        let mut seen =
-            std::collections::HashSet::with_capacity(draw.surfaces.len().saturating_mul(2));
-        for &index in &draw.surfaces {
+        let mut seen = std::collections::HashSet::with_capacity(surfaces.len().saturating_mul(2));
+        mesh_edges.reserve(surfaces.len().saturating_mul(2));
+        for &index in surfaces {
             let nodes = &scene.surfaces[index].nodes;
             for (&a, &b) in nodes.iter().zip(nodes.iter().cycle().skip(1)) {
-                if seen.insert((a.min(b), a.max(b))) {
-                    if let Some(edge) = edge_ribbon(scene.xyz[a], scene.xyz[b], center, extent) {
-                        edges.push(edge);
-                    }
+                if a != b && seen.insert((a.min(b), a.max(b))) {
+                    mesh_edges.push(mesh_edge(
+                        [scene.xyz[a], scene.xyz[b]],
+                        [[0.; 3]; 2],
+                        center,
+                        extent,
+                    ));
                 }
             }
         }
@@ -717,7 +800,7 @@ pub(super) fn geometry(
     if app.fe_mesh.is_none() {
         append_source_ribbons(app, scene, &draw, center, extent, &mut edges);
     }
-    if app.drawing_visibility.beam_extents {
+    if app.drawing_visibility.beam_extents && !app.bar_mosaic() {
         for beam in draw.beams.iter().map(|&i| &scene.beams[i]) {
             if !app
                 .view_contour(beam.id)
@@ -741,7 +824,13 @@ pub(super) fn geometry(
                 }
                 if app.drawing_visibility.structure_edges {
                     for edge in ring_edges(&face) {
-                        edges.extend(ribbon(edge, STRUCTURE_EDGE_INK, 1.6, center, extent));
+                        edges.extend(ribbon(
+                            edge,
+                            STRUCTURE_EDGE_INK,
+                            STRUCTURE_EDGE_WIDTH,
+                            center,
+                            extent,
+                        ));
                     }
                 }
             }
@@ -794,10 +883,7 @@ pub(super) fn geometry(
                         at[i] + sign * radius * (cos * axes[0][i] + sin * axes[1][i])
                     })
                 });
-                if let Some(mut edge) = edge_ribbon(a, b, center, extent) {
-                    for vertex in &mut edge {
-                        vertex.color = [1., 1., 0., 1.];
-                    }
+                if let Some(edge) = ribbon([a, b], Color32::YELLOW, 1., center, extent) {
                     edges.push(edge);
                     direction_labels.push((at, angle));
                 }
@@ -807,13 +893,14 @@ pub(super) fn geometry(
     beam_diagrams::append_world(
         app, scene, &draw, center, extent, range, &mut out, &mut edges,
     );
-    app.column_world(center, extent, &lengths, &mut out);
+    if !app.bar_mosaic() {
+        app.column_world(center, extent, &lengths, &mut out);
+    }
     spatial_loads::geometry(app, center, extent, &mut out);
     app.space_volume_faces(center, extent, &mut out);
     if app.drawing_visibility.rigid_bodies {
         let ink = app.contour_color(Kind::RigidLink);
         let fill = ink.gamma_multiply(0.28);
-        let rgba = ink.to_array().map(|value| f32::from(value) / 255.);
         for contour in app
             .contours
             .iter()
@@ -826,12 +913,7 @@ pub(super) fn geometry(
                 out.extend(triangle.map(|i| vertex(face[i], fill, center, extent)));
             }
             for [a, b] in [[0, 2], [1, 3]] {
-                if let Some(mut edge) = edge_ribbon(face[a], face[b], center, extent) {
-                    for vertex in &mut edge {
-                        vertex.color = rgba;
-                    }
-                    edges.push(edge);
-                }
+                edges.extend(ribbon([face[a], face[b]], ink, 1., center, extent));
             }
         }
     }
@@ -847,6 +929,7 @@ pub(super) fn geometry(
     let out = Arc::new(Geometry {
         faces: Arc::new(out),
         edges: Arc::new(edges),
+        mesh_edges: Arc::new(mesh_edges),
         direction_labels,
         slab_cuts,
     });
@@ -894,7 +977,7 @@ pub(super) fn paint_structure_edges(
     });
     let mut builder = spatial_depth::Builder::new(rect, depth_points);
     for &edge in edges.iter() {
-        builder.line(edge.map(project), 1.6, STRUCTURE_EDGE_INK);
+        builder.line(edge.map(project), STRUCTURE_EDGE_WIDTH, STRUCTURE_EDGE_INK);
     }
     spatial_depth::paint_layer(
         painter,
@@ -919,15 +1002,16 @@ fn structure_edges(app: &App, _scene: &shell::Scene, _surfaces: &[usize]) -> Vec
             continue;
         }
         let heights = app.source_heights(c);
-        if c.kind == Kind::WallOpening {
-            if let Ok(face) = app.wall_opening_face(c) {
-                lines.extend(ring_edges(&face));
-            }
+        if matches!(c.kind, Kind::Support | Kind::WallOpening) {
+            lines.extend(wall_outline(app, c, true));
             continue;
         }
         let (lo, hi) = (heights[0], *heights.last().unwrap());
         if c.kind == Kind::Column {
-            if app.drawing_visibility.columns && app.drawing_visibility.support_extents {
+            if !app.bar_mosaic()
+                && app.drawing_visibility.columns
+                && app.drawing_visibility.support_extents
+            {
                 if let Some(section) = app.support_height.columns.get(&c.id) {
                     let ring = crate::plan_trace::columns::section_corners(c, section);
                     prism_edges(&ring, lo, hi, planes, &mut lines);
@@ -935,46 +1019,62 @@ fn structure_edges(app: &App, _scene: &shell::Scene, _surfaces: &[usize]) -> Vec
             }
             continue;
         }
-        let thickness = app
-            .drawing_visibility
-            .support_extents
-            .then(|| app.support_height.materials.get(&c.id))
-            .flatten()
-            .map_or(0., |m| m.thickness_mm);
-        if let Ok(geometry) = app.wall_geometry(c) {
-            let mut seen = std::collections::BTreeSet::new();
-            for &edge in &geometry.edges {
-                let middle = std::array::from_fn(|i| (edge[0][i] + edge[1][i]) * 0.5);
-                let patch = geometry.patches.iter().find(|p| p.contains(middle, 1e-4));
-                if thickness > 0. {
-                    let Some(patch) = patch else {
-                        continue;
-                    };
-                    let [a, b] = patch.ends;
-                    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-                    if length < 1e-9 {
-                        continue;
+    }
+    lines
+}
+
+pub(super) fn wall_outline(app: &App, c: &Contour, structure: bool) -> Vec<[[f64; 3]; 2]> {
+    let mut lines = Vec::new();
+    if c.kind == Kind::WallOpening {
+        if let Ok(face) = app.wall_opening_face(c) {
+            let at = std::array::from_fn(|i| (face[0][i] + face[2][i]) * 0.5);
+            let offsets = c
+                .parent
+                .and_then(|id| wall_offsets(app.view_contour(id)?, at, wall_half(app, id)?));
+            if let Some(offsets) = offsets {
+                // The wall boundary already includes the jambs in the structure edge pass.
+                if !structure || !app.drawing_visibility.contours[2] {
+                    for d in offsets {
+                        lines.extend(ring_edges(&face.map(|p| shifted(p, d))));
                     }
-                    let offset = [
-                        -(b[1] - a[1]) / length * thickness * 0.5,
-                        (b[0] - a[0]) / length * thickness * 0.5,
-                        0.,
-                    ];
-                    let front = edge.map(|p| std::array::from_fn(|i| p[i] + offset[i]));
-                    let back = edge.map(|p| std::array::from_fn(|i| p[i] - offset[i]));
-                    lines.extend([front, back]);
-                    for (a, b) in front.into_iter().zip(back) {
-                        let key = [a, b].map(|p| p.map(|v| (v * 1e6).round() as i64));
-                        if seen.insert(key) {
-                            lines.push([a, b]);
-                        }
-                    }
-                } else {
-                    lines.push(edge);
+                }
+            } else {
+                lines.extend(ring_edges(&face));
+            }
+        }
+        return lines;
+    }
+    let Ok(geometry) = app.wall_geometry(c) else {
+        return lines;
+    };
+    let half = wall_half(app, c.id);
+    let mut seen = std::collections::BTreeSet::new();
+    for &edge in &geometry.edges {
+        let middle = std::array::from_fn(|i| (edge[0][i] + edge[1][i]) * 0.5);
+        if let Some([a, b]) = half.and_then(|h| wall_offsets(c, middle, h)) {
+            let front = edge.map(|p| shifted(p, a));
+            let back = edge.map(|p| shifted(p, b));
+            lines.extend([front, back]);
+            for (a, b) in front.into_iter().zip(back) {
+                let key = [a, b].map(|p| p.map(|v| (v * 1e6).round() as i64));
+                if seen.insert(key) {
+                    lines.push([a, b]);
                 }
             }
-            for patch in &geometry.patches {
-                lines.extend(section_edges(&patch.corners(), planes));
+        } else {
+            lines.push(edge);
+        }
+    }
+    if structure && app.sections.active() {
+        for patch in &geometry.patches {
+            let face = patch.corners();
+            let at = std::array::from_fn(|i| (face[0][i] + face[2][i]) * 0.5);
+            if let Some(offsets) = half.and_then(|h| wall_offsets(c, at, h)) {
+                for d in offsets {
+                    lines.extend(section_edges(&face.map(|p| shifted(p, d)), &app.sections));
+                }
+            } else {
+                lines.extend(section_edges(&face, &app.sections));
             }
         }
     }
@@ -1061,7 +1161,7 @@ pub(super) fn deformation_faces(
     displacement: impl Fn(usize) -> Option<[f64; 3]>,
     center: [f64; 3],
     extent: f64,
-    appearance: impl Fn(usize, &shell::Surface) -> Option<(Color32, Option<[f64; 3]>)>,
+    appearance: impl Fn(usize, &shell::Surface) -> Option<(Color32, Option<WallOffsets>)>,
     field: Option<(&crate::plan_trace::result_scale::Scale, [f64; 2])>,
     value: impl Fn(usize, usize) -> Option<f64>,
 ) -> Vec<Vertex> {
@@ -1093,10 +1193,10 @@ pub(super) fn deformation_faces(
         let Some(vertices) = vertices else {
             continue;
         };
-        let shift = |mut vertex: Vertex, sign: f64| {
-            if let Some(offset) = thickness {
-                for (value, delta) in vertex.position.iter_mut().zip(offset) {
-                    *value += (delta * sign / extent) as f32;
+        let shift = |mut vertex: Vertex, side: usize| {
+            if let Some(offsets) = thickness {
+                for (value, delta) in vertex.position.iter_mut().zip(offsets[side]) {
+                    *value += (delta / extent) as f32;
                 }
             }
             vertex
@@ -1137,17 +1237,16 @@ pub(super) fn deformation_faces(
         for j in 1..vertices.len() - 1 {
             let corners = [0, j, j + 1];
             let face = corners.map(|k| vertices[k]);
-            emit(face.map(|v| shift(v, 1.)), corners);
+            emit(face.map(|v| shift(v, 1)), corners);
             if thickness.is_some() {
-                emit(face.map(|v| shift(v, -1.)), corners);
+                emit(face.map(|v| shift(v, 0)), corners);
             }
         }
         if thickness.is_some() {
             for (a, &va) in vertices.iter().enumerate() {
                 let b = (a + 1) % vertices.len();
                 let vb = vertices[b];
-                let [a0, b0, a1, b1] =
-                    [shift(va, -1.), shift(vb, -1.), shift(va, 1.), shift(vb, 1.)];
+                let [a0, b0, a1, b1] = [shift(va, 0), shift(vb, 0), shift(va, 1), shift(vb, 1)];
                 emit([a0, b0, b1], [a, b, b]);
                 emit([a0, b1, a1], [a, b, a]);
             }
@@ -1317,6 +1416,20 @@ mod tests {
         );
         app.drawing_visibility.slab_thickness = true;
         assert!(slab_solids_active(&app));
+        let datum = app.source_heights(&app.contours[0])[0] + 50.;
+        for (anchor, offsets) in [
+            (model::PhysicalAnchor::PositiveFace, [-400., 0.]),
+            (model::PhysicalAnchor::NegativeFace, [0., 400.]),
+            (model::PhysicalAnchor::Center, [-200., 200.]),
+        ] {
+            app.contours[0].placement.physical_anchor = anchor;
+            app.contours[0].placement.physical_offset_mm = -30.;
+            assert_eq!(
+                slab_z_extent(&app, &app.contours[0]),
+                offsets.map(|z| datum - 30. + z)
+            );
+        }
+        app.contours[0].placement.physical_offset_mm = 0.;
         let mut faces = vec![];
         let mut edges = vec![];
         app.sections.planes[1].enabled = true;
@@ -1419,6 +1532,75 @@ mod tests {
             .iter()
             .flatten()
             .all(|v| v.color == color(STRUCTURE_EDGE_INK)));
+    }
+
+    #[test]
+    fn physical_wall_faces_and_edges_follow_path_even_for_reversed_elements() {
+        use model::PhysicalAnchor::*;
+        let mut app = App::new_project();
+        app.begin(Kind::Support);
+        app.choose_tool(Tool::Line);
+        app.sketch_click([0., 0.], false);
+        app.sketch_click([4000., 0.], false);
+        app.finish();
+        app.sync_building_objects();
+        app.sync_stiffness_sources();
+        let id = app.contours[0].id;
+        app.support_height
+            .materials
+            .get_mut(&id)
+            .unwrap()
+            .thickness_mm = 200.;
+        app.drawing_visibility.support_extents = true;
+        let scene =
+            spatial_ui::building_source_scene(&app.contours, &app.support_height, &app.building)
+                .unwrap();
+        let original = scene.xyz.clone();
+        let surface = scene
+            .surfaces
+            .iter()
+            .find(|s| s.support == Some(id))
+            .unwrap();
+        for (i, (anchor, expected)) in [
+            (Center, [75., -125.]),
+            (NegativeFace, [-25., -225.]),
+            (PositiveFace, [175., -25.]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.contours[0].placement.physical_anchor = anchor;
+            app.contours[0].placement.physical_offset_mm = 25.;
+            let mut reversed = surface.clone();
+            reversed.nodes.reverse();
+            for face in [surface, &reversed] {
+                let offsets = wall_face_offsets(&app, face, &scene.xyz).unwrap();
+                assert_eq!(offsets.map(|d| d[1]), expected);
+            }
+            let world = geometry(&app, &scene, [0.; 3], 1., None, vec![i as u64]);
+            assert!(!world.faces.is_empty());
+            for y in expected {
+                assert!(world.faces.iter().any(|v| v.position[1] == y as f32));
+            }
+            let outline = wall_outline(&app, &app.contours[0], true);
+            assert_eq!(outline.len(), 12);
+            assert!(outline.iter().flatten().all(|p| expected.contains(&p[1])));
+        }
+        assert_eq!(scene.xyz, original);
+        app.drawing_visibility.support_extents = false;
+        assert!(wall_face_offsets(&app, surface, &scene.xyz).is_none());
+        let wall = &mut app.contours[0];
+        wall.support_open = false;
+        wall.points = vec![[0., 0.], [4000., 0.], [4000., 2000.], [0., 2000.]];
+        for _ in 0..2 {
+            assert_eq!(
+                wall_offsets(wall, [1000., 0., 0.], 100.)
+                    .unwrap()
+                    .map(|d| d[1]),
+                [175., -25.]
+            );
+            wall.points.reverse();
+        }
     }
 
     #[test]

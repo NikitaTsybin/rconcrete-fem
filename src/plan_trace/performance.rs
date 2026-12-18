@@ -9,6 +9,7 @@ pub(super) struct Perf {
     pub(super) membrane_thickness: RefCell<Option<((u64, u64), Arc<Vec<f64>>)>>,
     load_fill: RefCell<LoadFillCache>,
     edges: RefCell<Option<Retained>>,
+    world_edges: RefCell<Option<(Vec<u64>, Arc<result_gpu::edges::Edges>)>>,
     results: RefCell<Option<Retained>>,
     result_world: RefCell<Option<WorldResults>>,
     range: RefCell<Option<([u64; 8], [f64; 2], [f64; 2])>>,
@@ -780,6 +781,7 @@ impl App {
     pub(super) fn invalidate_scene_buffers(&self) {
         self.spatial.invalidate_load_geometry();
         *self.perf.edges.borrow_mut() = None;
+        *self.perf.world_edges.borrow_mut() = None;
         *self.perf.results.borrow_mut() = None;
         *self.perf.result_world.borrow_mut() = None;
         *self.perf.range.borrow_mut() = None;
@@ -793,16 +795,48 @@ impl App {
             return;
         };
         let ppp = painter.ctx().pixels_per_point();
-        let mut key = self.screen_key(rect, ppp);
-        key.push(self.mesh_generation);
+        let gpu = self.camera.plane.is_none()
+            && painter.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::unique("slab_world_results_gpu"))
+                    .unwrap_or(false)
+            });
+        let mut key = vec![
+            self.mesh_generation,
+            self.view_visibility.revision as u64,
+            self.building.enabled as u64,
+            self.building.active,
+            self.metric_filter_key().unwrap_or(0),
+        ];
+        let width = drawing_flags::FE_EDGE_WIDTH;
+        let ink = drawing_flags::FE_EDGE_INK;
+        let paint_world = |edges| {
+            result_gpu::edges::paint(painter, rect, self.camera, edges);
+        };
+        if gpu {
+            if let Some((_, edges)) = self
+                .perf
+                .world_edges
+                .borrow()
+                .as_ref()
+                .filter(|c| c.0 == key)
+            {
+                paint_world(edges.clone());
+                return;
+            }
+        } else {
+            key.extend(self.screen_key(rect, ppp));
+        }
         let mut slot = self.perf.edges.borrow_mut();
-        if slot.as_ref().is_none_or(|c| c.key != key) {
+        if gpu || slot.as_ref().is_none_or(|c| c.key != key) {
             let mut out = egui::Mesh::default();
-            let fragment_edges = self.fe_fragment_active().then(|| {
+            let hidden = self.hidden_metric_displays();
+            let fragment_edges = (self.fe_fragment_active() || !hidden.is_empty()).then(|| {
                 mesh.elements
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| self.mesh_element_on_floor(*i))
+                    .filter(|(i, _)| {
+                        hidden.get(*i) != Some(&true) && self.mesh_element_on_floor(*i)
+                    })
                     .flat_map(|(_, e)| {
                         (0..3).map(|i| {
                             let [a, b] = [e.nodes[i], e.nodes[(i + 1) % 3]];
@@ -811,28 +845,30 @@ impl App {
                     })
                     .collect::<std::collections::BTreeSet<_>>()
             });
-            for [a, b] in mesh.visible_edges() {
-                if fragment_edges
-                    .as_ref()
-                    .is_some_and(|edges| !edges.contains(&[a, b]))
-                    || !self.mesh_node_on_floor(a)
-                    || !self.mesh_node_on_floor(b)
-                {
-                    continue;
-                }
+            let lines = mesh
+                .visible_edges()
+                .into_iter()
+                .filter(|&[a, b]| {
+                    !fragment_edges
+                        .as_ref()
+                        .is_some_and(|edges| !edges.contains(&[a, b]))
+                        && self.mesh_node_on_floor(a)
+                        && self.mesh_node_on_floor(b)
+                })
+                .map(|edge| edge.map(|n| mesh.nodes[n].xy));
+            if gpu {
+                let edges = Arc::new(result_gpu::edges::Edges::new(lines));
+                *self.perf.world_edges.borrow_mut() = Some((key, edges.clone()));
+                paint_world(edges);
+                return;
+            }
+            for [a, b] in lines {
                 if let Some([a, b]) = clip_line(
-                    self.camera.screen64(mesh.nodes[a].xy, rect),
-                    self.camera.screen64(mesh.nodes[b].xy, rect),
+                    self.camera.screen64(a, rect),
+                    self.camera.screen64(b, rect),
                     rect.expand(1.),
                 ) {
-                    crate::plan_trace::render_cache::line(
-                        &mut out,
-                        a,
-                        b,
-                        0.8,
-                        Color32::from_rgb(45, 70, 85),
-                        ppp,
-                    );
+                    crate::plan_trace::render_cache::line(&mut out, a, b, width, ink, ppp);
                 }
             }
             *slot = Some(Retained {

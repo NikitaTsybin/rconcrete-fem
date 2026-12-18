@@ -121,8 +121,7 @@ pub(super) struct View {
         std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<Vec<local_axes::Glyph>>)>>,
     pub(super) world_cache:
         std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<spatial_world::Geometry>)>>,
-    deformation_cache:
-        std::cell::RefCell<Option<(Vec<u64>, std::sync::Arc<Vec<spatial_depth::Vertex>>)>>,
+    deformation_cache: std::cell::RefCell<Option<(Vec<u64>, DeformedGeometry)>>,
     pub(super) yaw: f64,
     pub(super) pitch: f64,
     pub(super) zoom: f64,
@@ -130,6 +129,12 @@ pub(super) struct View {
     pub(super) cache: Option<(u64, shell::Settings, Vec<Contour>, bool, shell::Scene)>,
     scene_error: Option<(bool, String)>,
 }
+#[derive(Clone)]
+struct DeformedGeometry {
+    vertices: std::sync::Arc<Vec<spatial_depth::Vertex>>,
+    mesh_edges: std::sync::Arc<Vec<spatial_world::MeshEdge>>,
+}
+
 impl Default for View {
     fn default() -> Self {
         Self {
@@ -411,6 +416,7 @@ impl App {
         ui: &egui::Ui,
         painter: &egui::Painter,
         rect: Rect,
+        camera_busy: bool,
         scene: &shell::Scene,
         projected: &[(Pos2, f64)],
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
@@ -495,7 +501,7 @@ impl App {
                 .as_ref()
                 .filter(|(old, _)| *old == key)
                 .map(|(_, v)| v.clone());
-            let vertices = cached.unwrap_or_else(|| {
+            let geometry = cached.unwrap_or_else(|| {
                 let displacement = |n: usize| -> Option<[f64; 3]> {
                     if let Some(view) = &modal {
                         return view.shape.get(n).copied();
@@ -547,7 +553,7 @@ impl App {
                         .iter()
                         .zip(surface.nodes.iter().cycle().skip(1))
                     {
-                        edges.insert((a.min(b), a.max(b)), [Color32::from_rgb(36, 58, 74); 2]);
+                        edges.insert((a.min(b), a.max(b)), None);
                     }
                 }
                 let mut out = spatial_world::deformation_faces(
@@ -576,7 +582,7 @@ impl App {
                         }
                         Some((
                             base,
-                            spatial_world::wall_half_offset(self, surface, &scene.xyz),
+                            spatial_world::wall_face_offsets(self, surface, &scene.xyz),
                         ))
                     },
                     sensitivity
@@ -662,11 +668,11 @@ impl App {
                     }
                     edges.insert(
                         (a.min(b), a.max(b)),
-                        [beam_ink(a.min(b), ink), beam_ink(a.max(b), ink)],
+                        Some([beam_ink(a.min(b), ink), beam_ink(a.max(b), ink)]),
                     );
                 }
-                out.reserve(edges.len() * 6);
-                for ((a, b), [ink_a, ink_b]) in edges {
+                let mut mesh_edges = Vec::with_capacity(edges.len().saturating_sub(draw.beams.len()));
+                for ((a, b), beam_colors) in edges {
                     let (Some(da), Some(db)) = (displacement(a), displacement(b)) else {
                         continue;
                     };
@@ -675,6 +681,10 @@ impl App {
                     }
                     let p = scene.xyz[a];
                     let q = scene.xyz[b];
+                    let Some([ink_a, ink_b]) = beam_colors else {
+                        mesh_edges.push(spatial_world::mesh_edge([p, q], [da, db], center, extent));
+                        continue;
+                    };
                     let d: [f64; 3] = std::array::from_fn(|i| q[i] - p[i]);
                     let side = if d[0].hypot(d[1]) > d[2].abs() {
                         [-d[1], d[0], 0.]
@@ -701,9 +711,12 @@ impl App {
                         out.push(vertex);
                     }
                 }
-                let vertices = std::sync::Arc::new(out);
-                *self.spatial.deformation_cache.borrow_mut() = Some((key, vertices.clone()));
-                vertices
+                let geometry = DeformedGeometry {
+                    vertices: std::sync::Arc::new(out),
+                    mesh_edges: std::sync::Arc::new(mesh_edges),
+                };
+                *self.spatial.deformation_cache.borrow_mut() = Some((key, geometry.clone()));
+                geometry
             });
             let amplitude = modal_animation.map_or(
                 deformation.map_or(0., |d| d.scale),
@@ -725,7 +738,14 @@ impl App {
             );
             spatial_depth::set_clips(self.sections.screen_planes(matrix, center, extent));
             spatial_depth::set_clip_depth(rect, projected);
-            spatial_depth::paint_deformation(painter, rect, vertices, matrix, amplitude as f32);
+            spatial_depth::paint_deformation(
+                painter,
+                rect,
+                geometry.vertices,
+                geometry.mesh_edges,
+                matrix,
+                amplitude as f32,
+            );
             if let Some((deformation, range)) = deformation.zip(displacement_range) {
                 if self.point_displacements() {
                     spatial_points::paint(
@@ -740,15 +760,19 @@ impl App {
                         Some(deformation),
                     );
                 }
-                self.paint_deformed_displacement_labels(
-                    ui,
-                    painter,
-                    rect,
-                    scene,
-                    project,
-                    deformation,
-                    range,
-                );
+                // Match the undeformed view: keep the GPU points during navigation,
+                // defer both labels and hover visibility queries until the camera stops.
+                if !camera_busy {
+                    self.paint_deformed_displacement_labels(
+                        ui,
+                        painter,
+                        rect,
+                        scene,
+                        project,
+                        deformation,
+                        range,
+                    );
+                }
             }
             if let Some((view, field)) =
                 modal.as_ref().filter(|view| !view.playing).zip(sensitivity)
@@ -834,16 +858,20 @@ impl App {
             return;
         }
         let draw = self.spatial_draw_list(scene);
+        let missing = (Pos2::new(f32::NAN, f32::NAN), f64::NAN);
+        let mut projected = self.show_result_values.then(|| vec![missing; scene.xyz.len()]);
         let mut candidates = Vec::new();
         for &node in &draw.nodes {
-            let Some(world) = deformation
-                .position(scene, node)
-                .filter(|&p| self.sections.contains(p))
-            else {
+            let Some(world) = deformation.position(scene, node) else {
                 continue;
             };
             let (at, depth) = project(world);
+            // A clipped node can still be a corner of a partly visible face.
+            if let Some(points) = &mut projected {
+                points[node] = (at, depth);
+            }
             if !rect.contains(at)
+                || !self.sections.contains(world)
                 || (!self.show_result_values
                     && pointer.is_none_or(|p| p.distance(at) > self.point_size.max(9.)))
             {
@@ -862,20 +890,24 @@ impl App {
         if candidates.is_empty() {
             return;
         }
-        let projected = (0..scene.xyz.len())
-            .map(|n| {
-                deformation
-                    .position(scene, n)
-                    .map_or((Pos2::new(f32::NAN, f32::NAN), f64::NAN), project)
-            })
-            .collect::<Vec<_>>();
+        // Hover alone only needs the face projections if a node is in reach.
+        let projected = projected.unwrap_or_else(|| {
+            let mut points = vec![missing; scene.xyz.len()];
+            for &node in &draw.nodes {
+                if let Some(world) = deformation.position(scene, node) {
+                    points[node] = project(world);
+                }
+            }
+            points
+        });
         let occlusion = spatial_results::Occlusion::new_visible(rect, scene, &projected, self);
-        candidates.retain(|&(_, at, depth, _)| occlusion.visible(at, depth));
         if self.show_result_values {
             candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
             let mut occupied = std::collections::BTreeSet::new();
-            for &(_, at, _, value) in &candidates {
-                if occupied.insert(((at.x / 42.) as i32, (at.y / 21.) as i32)) {
+            for &(_, at, depth, value) in &candidates {
+                let bin = ((at.x / 42.) as i32, (at.y / 21.) as i32);
+                if !occupied.contains(&bin) && occlusion.visible(at, depth) {
+                    occupied.insert(bin);
                     fem_ui::result_label(
                         painter,
                         at + egui::vec2(4., -self.display_text.size - 4.),
@@ -890,6 +922,7 @@ impl App {
             if let Some(&(node, _, _, value)) = candidates
                 .iter()
                 .filter(|(_, at, _, _)| pointer.distance(*at) <= self.point_size.max(9.))
+                .filter(|(_, at, depth, _)| occlusion.visible(*at, *depth))
                 .min_by(|a, b| {
                     pointer
                         .distance_sq(a.1)
@@ -1512,6 +1545,7 @@ impl App {
                 ui,
                 &painter,
                 rect,
+                camera_busy,
                 scene,
                 &bounds.samples(),
                 &project,
@@ -1542,6 +1576,7 @@ impl App {
                 bounds
             },
         );
+        let mesh_bounds = bounds;
         // Rigid offsets can move the rendered beam axis outside its FE endpoints.
         for beam in draw.beams.iter().map(|&i| &scene.beams[i]) {
             if beam.rigid_offset_mm != [0.; 2] {
@@ -1962,24 +1997,31 @@ impl App {
             .contours
             .iter()
             .any(|c| c.kind.is_restraint() && self.contour_visible(c));
-        let occlusion = (explicit_restraints
-            || self.schema_values_visible()
-            || self.contours.iter().any(|c| {
-                c.kind == Kind::Axis
-                    && self.contour_visible(c)
-                    && c.points
-                        .iter()
-                        .any(|p| rect.contains(project([p[0], p[1], self.source_heights(c)[0]]).0))
-            })
-            || !result_labels.is_empty()
-            || (self.intersections.show
-                && self.intersections.current
-                && self.intersections.numbers)
-            || (mesh.is_some()
-                && !camera_busy
-                && (self.drawing_visibility.node_numbers
-                    || self.drawing_visibility.element_numbers))
-            || (self.length_view != 0 && self.show_result_values && !self.show_results))
+        let sparse_restraints = camera_busy
+            && explicit_restraints
+            && mesh.is_some()
+            && self.selected.is_none()
+            && !self.show_results
+            && self.schema_analysis.mode.is_none();
+        let occlusion = (!self.bar_mosaic()
+            && ((explicit_restraints && !sparse_restraints)
+                || (self.schema_values_visible() && (!self.element_mosaic() || !camera_busy))
+                || self.contours.iter().any(|c| {
+                    c.kind == Kind::Axis
+                        && self.contour_visible(c)
+                        && c.points.iter().any(|p| {
+                            rect.contains(project([p[0], p[1], self.source_heights(c)[0]]).0)
+                        })
+                })
+                || !result_labels.is_empty()
+                || (self.intersections.show
+                    && self.intersections.current
+                    && self.intersections.numbers)
+                || (mesh.is_some()
+                    && !camera_busy
+                    && (self.drawing_visibility.node_numbers
+                        || self.drawing_visibility.element_numbers))
+                || (self.length_view != 0 && self.show_result_values && !self.show_results)))
             .then(|| spatial_results::Occlusion::new_visible(rect, scene, projected(), self));
         let mut scene_labels = Vec::new();
         result_labels.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -2107,6 +2149,20 @@ impl App {
                 vertices
             } else {
                 let mut builder = spatial_depth::Builder::new(rect, &depth_points);
+                let anchors = (sparse_restraints && occlusion.is_none()).then(|| {
+                    spatial_results::AnchorVisibility::new(
+                        scene,
+                        &draw,
+                        &project,
+                        rect,
+                        mesh_bounds,
+                        self.drawing_visibility.fill,
+                    )
+                });
+                let anchor_visible = |(at, z)| {
+                    anchors.as_ref().is_none_or(|a| a.visible(at, z))
+                        && occlusion.as_ref().is_none_or(|o| o.visible(at, z))
+                };
 
                 let solid_slabs = spatial_world::slab_solids_active(self);
                 for contour in self.contours.iter().filter(|c| {
@@ -2131,30 +2187,14 @@ impl App {
                         points.push(points[0]);
                     }
                     let heights = self.source_heights(contour);
-                    if contour.kind == Kind::WallOpening {
+                    if matches!(contour.kind, Kind::Support | Kind::WallOpening) {
                         if self.drawing_visibility.spatial_border(contour.kind) {
-                            if let Ok(face) = self.wall_opening_face(contour) {
-                                for i in 0..4 {
-                                    builder.line(
-                                        [project(face[i]), project(face[(i + 1) % 4])],
-                                        1.5,
-                                        self.object_ink(contour.id, contour.kind),
-                                    );
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if contour.kind == Kind::Support {
-                        if self.drawing_visibility.spatial_border(contour.kind) {
-                            if let Ok(geometry) = self.wall_geometry(contour) {
-                                for &edge in &geometry.edges {
-                                    builder.line(
-                                        edge.map(project),
-                                        1.5,
-                                        self.object_ink(contour.id, contour.kind),
-                                    );
-                                }
+                            for edge in spatial_world::wall_outline(self, contour, false) {
+                                builder.line(
+                                    edge.map(project),
+                                    1.5,
+                                    self.object_ink(contour.id, contour.kind),
+                                );
                             }
                         }
                         continue;
@@ -2175,10 +2215,7 @@ impl App {
                             let world = [x, y, heights[0]];
                             if self.sections.contains(world) {
                                 let point = project(world);
-                                if occlusion
-                                    .as_ref()
-                                    .is_none_or(|o| o.visible(point.0, point.1))
-                                {
+                                if anchor_visible(point) {
                                     builder.restraint_marker(point, contour.restraint_mask);
                                 }
                             }
@@ -2325,19 +2362,19 @@ impl App {
                                 builder.line([ends[1], top[1]], 1., color);
                             }
                             let is_sum = punching::is_punching(contour);
-                            let ink = if contour.kind == Kind::Restraint
+                            let (width, ink) = if contour.kind == Kind::Restraint
                                 && (self.is_selected(contour.id)
                                     || self.spatial.restraint_hover == Some(contour.id))
                             {
-                                Color32::YELLOW
+                                (1.5, Color32::YELLOW)
                             } else if (is_sum
                                 || contour.kind.is_load()
                                 || contour.kind == Kind::Triangulation)
                                 && self.is_selected(contour.id)
                             {
-                                Color32::YELLOW
+                                (1.5, Color32::YELLOW)
                             } else {
-                                spatial_world::outline_ink(self, contour)
+                                spatial_world::outline_style(self, contour)
                             };
                             let inactive = is_sum
                                 && contour
@@ -2371,10 +2408,8 @@ impl App {
                                     let mut start = None;
                                     for i in 0..steps {
                                         let p = at((i as f32 + 0.5) / steps as f32);
-                                        let shown = rect.expand(2.).contains(p.0)
-                                            && occlusion
-                                                .as_ref()
-                                                .is_none_or(|o| o.visible(p.0, p.1));
+                                        let shown =
+                                            rect.expand(2.).contains(p.0) && anchor_visible(p);
                                         if shown {
                                             start.get_or_insert(i);
                                         } else if let Some(lo) = start.take() {
@@ -2401,7 +2436,7 @@ impl App {
                                     .map(project);
                                     builder.line_on_face(ends, 1.5, ink, plane);
                                 } else {
-                                    builder.line(ends, 1.5, ink);
+                                    builder.line(ends, width, ink);
                                 }
                             }
                         }
@@ -2480,7 +2515,14 @@ impl App {
                         } else {
                             Kind::Beam
                         };
-                        let base_ink = self.object_ink(beam.id, kind);
+                        let base_ink = if self.bar_mosaic() {
+                            let Some(ink) = self.element_ink(true, index) else {
+                                continue;
+                            };
+                            ink
+                        } else {
+                            self.object_ink(beam.id, kind)
+                        };
                         for i in 0..steps {
                             let t0 = i as f64 / steps as f64;
                             let t1 = (i + 1) as f64 / steps as f64;
@@ -2508,10 +2550,11 @@ impl App {
                                 continue;
                             }
                             let axis = [at(t0), at(t1)];
+                            let width = if self.bar_mosaic() { 6. } else { 4. };
                             if self.drawing_visibility.structure_edges && kind == Kind::Column {
-                                builder.line(axis, 6., spatial_world::STRUCTURE_EDGE_INK);
+                                builder.line(axis, width + 4., spatial_world::STRUCTURE_EDGE_INK);
                             }
-                            builder.line(axis, 4., ink.unwrap_or(base_ink));
+                            builder.line(axis, width, ink.unwrap_or(base_ink));
                         }
                     }
                 }
@@ -2554,16 +2597,16 @@ impl App {
                         }
                     }
                 }
-                for &(node, mask) in &draw.fixed_nodes {
-                    if !self.spatial_node_view_visible(node, scene) {
-                        continue;
-                    }
-                    let point = node_screen(node);
-                    if occlusion
-                        .as_ref()
-                        .is_none_or(|o| o.visible(point.0, point.1))
-                    {
-                        builder.restraint_marker(point, mask);
+                // FE and automatic restraints have no source contour visibility check.
+                if self.drawing_visibility.restraints {
+                    for &(node, mask) in &draw.fixed_nodes {
+                        if !self.spatial_node_view_visible(node, scene) {
+                            continue;
+                        }
+                        let point = node_screen(node);
+                        if anchor_visible(point) {
+                            builder.restraint_marker(point, mask);
+                        }
                     }
                 }
                 let vertices = std::sync::Arc::new(builder.vertices);
@@ -2589,11 +2632,10 @@ impl App {
                 ],
             );
         }
+        // Geometry, including the blue intersection overlay, precedes values.
+        self.spatial_intersections(&painter, rect, &project, &depth_points, occlusion.as_ref());
         scene_labels.sort_by(|a, b| a.0.total_cmp(&b.0));
         painter.extend(scene_labels.into_iter().flat_map(|(_, parts)| parts));
-        if mesh.is_some() && !camera_busy {
-            self.paint_mesh_numbers_3d(&painter, rect, scene, &project, occlusion.as_ref());
-        }
         if result_range.is_some() {
             if let (Some(pointer), Some(text)) = (pointer, result_hit.and_then(|hit| hit.text)) {
                 fem_ui::result_label(
@@ -2616,6 +2658,7 @@ impl App {
             ui,
             &painter,
             rect,
+            camera_busy,
             scene,
             &depth_points,
             &project,
@@ -2675,7 +2718,10 @@ impl App {
             std::sync::Arc::new(origin_axes.vertices),
             spatial_depth::Layer::Axes,
         );
-        self.column_overlay(rect, &project, &depth_points, &painter);
+        // The FE pass already paints each member in its own scale colour.
+        if !self.bar_mosaic() {
+            self.column_overlay(rect, &project, &depth_points, &painter);
+        }
         hinge_markers::paint_spatial(self, &painter, rect, &project, &depth_points);
         if mesh.is_some() {
             spatial_world::paint_structure_edges(
@@ -2692,6 +2738,9 @@ impl App {
             self.spatial_ground(&painter, rect, &project, &depth_points);
         }
         self.spatial_foundations(&painter, rect, &project, &projected, &raw_depth, scene);
+        if mesh.is_some() && !camera_busy {
+            self.paint_mesh_numbers_3d(&painter, rect, scene, &project, occlusion.as_ref());
+        }
         if self.reinforcement_directions && self.show_result_values {
             if let Some((_, world)) = &*self.spatial.world_cache.borrow() {
                 let mut occupied = std::collections::BTreeSet::new();
@@ -2713,7 +2762,6 @@ impl App {
                 }
             }
         }
-        self.spatial_intersections(&painter, rect, &project, &depth_points, occlusion.as_ref());
         self.paint_warning(&painter, |p| project(p).0);
         let axis_origin = rect.left_bottom() + egui::vec2(65., -65.);
         for (a, label, color) in [
@@ -2736,10 +2784,12 @@ impl App {
         let summation_legend =
             self.spatial_summation(&painter, rect, &project, &projected, &raw_depth, scene);
         let load_label_hit = self.spatial_load_labels(&painter, rect, &project, &projected, scene);
-        let foundation_occlusion = (occlusion.is_none()
+        let edit_occlusion = (occlusion.is_none()
             && self.mode.is_none()
             && self.contours.iter().any(|c| {
-                c.kind == Kind::Foundation && self.is_selected(c.id) && self.contour_visible(c)
+                (c.kind == Kind::Foundation || (!camera_busy && c.kind == Kind::Punching))
+                    && self.is_selected(c.id)
+                    && self.contour_visible(c)
             }))
         .then(|| spatial_results::Occlusion::new_visible(rect, scene, projected(), self));
         let over_projection_panel = ui
@@ -2756,11 +2806,11 @@ impl App {
                     .any(|&d| self.fe_selection.items.contains(&(0, d)));
                 if self.fe_selection.items.contains(&key) || selected_quad {
                     let offset =
-                        spatial_world::wall_half_offset(self, surface, &scene.xyz).map(|d| {
-                            if project(d).1 < project([0.; 3]).1 {
-                                d.map(|v| -v)
+                        spatial_world::wall_face_offsets(self, surface, &scene.xyz).map(|[a, b]| {
+                            if project(a).1 > project(b).1 {
+                                a
                             } else {
-                                d
+                                b
                             }
                         });
                     let at = |n: usize| {
@@ -2870,7 +2920,7 @@ impl App {
                 &painter,
                 rect,
                 &project,
-                occlusion.as_ref().or(foundation_occlusion.as_ref()),
+                occlusion.as_ref().or(edit_occlusion.as_ref()),
             );
         let editing_load = editing_foundation
             || (!legend_clicked
@@ -2912,6 +2962,13 @@ impl App {
                     occlusion.as_ref(),
                 );
             }
+        }
+        if !camera_busy && !measuring && !self.grid_pick_origin {
+            let visibility = occlusion.as_ref().or(edit_occlusion.as_ref());
+            self.punching_edge_buttons(ui, rect, |p, z| {
+                let (at, depth) = project([p[0], p[1], z]);
+                visibility.is_none_or(|o| o.visible(at, depth)).then_some(at)
+            });
         }
         self.restraint_buttons(painter.ctx(), rect, |p, z| {
             let (at, depth) = project([p[0], p[1], z]);
@@ -4221,7 +4278,7 @@ mod source_geometry_tests {
             .clone();
         let world = app.spatial.world_cache.borrow().as_ref().unwrap().1.clone();
         assert!(
-            !world.edges.is_empty(),
+            !world.mesh_edges.is_empty(),
             "FE edges must be cached in GPU world geometry"
         );
         app.spatial.zoom = 1.4;
@@ -4275,6 +4332,47 @@ mod source_geometry_tests {
         assert!(!occlusion.visible(Pos2::new(300., 250.), -10.));
         assert!(occlusion.visible(Pos2::new(300., 250.), 0.));
         assert!(occlusion.visible(Pos2::new(150., 150.), -10.));
+    }
+
+    #[test]
+    fn restraint_anchor_queries_match_full_visibility_across_views() {
+        let _clip = spatial_depth::clip_guard();
+        let mut app = App::default();
+        app.spatial.enabled = true;
+        for i in 0..12 {
+            let x = i as f64 * 45.;
+            app.contours.push(contour(
+                i + 1,
+                Kind::Slab,
+                None,
+                vec![[x, 0.], [x + 40., 0.], [x + 40., 400.], [x, 400.]],
+            ));
+        }
+        let scene = source_scene(&app.contours, &app.support_height).unwrap();
+        let draw = app.spatial_draw_list(&scene);
+        assert!(draw.surfaces.len() > 12);
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(600., 450.));
+        for (slope, fill) in [(0., true), (0.3, true), (-0.4, false)] {
+            app.drawing_visibility.fill = fill;
+            let project =
+                |[x, y, z]: [f64; 3]| (Pos2::new(x as f32, (y + x * slope) as f32), z + x * slope);
+            let projected = scene.xyz.iter().copied().map(project).collect::<Vec<_>>();
+            let mut bounds = spatial_depth::Bounds::EMPTY;
+            bounds.extend(projected.iter().map(|p| p.1));
+            let full = spatial_results::Occlusion::new_visible(rect, &scene, &projected, &app);
+            let sparse =
+                spatial_results::AnchorVisibility::new(&scene, &draw, &project, rect, bounds, fill);
+            for x in 1..540 {
+                let (at, z) = project([x as f64, 220., 0.]);
+                for depth in [z - 10., z, z + 10.] {
+                    assert_eq!(
+                        sparse.visible(at, depth),
+                        full.visible(at, depth),
+                        "{at:?} {depth}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

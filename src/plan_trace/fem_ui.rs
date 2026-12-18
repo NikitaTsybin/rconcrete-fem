@@ -337,6 +337,9 @@ impl ModalView {
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Input {
+    // Only on a completed solve. Never sent to the solver or inherited by a new solve.
+    #[serde(skip)]
+    pub(super) transfers: Vec<(u64, std::ops::Range<u64>)>,
     #[serde(default)]
     pub(super) nonlinear: Option<crate::plan_trace::fem::NonlinearRequest>,
     #[serde(default)]
@@ -356,10 +359,47 @@ pub(super) struct Input {
     support_height: crate::plan_trace::fem::shell::Settings,
 }
 impl Input {
+    fn transferred_point(&self, c: &Contour) -> bool {
+        c.kind == Kind::LoadPoint
+            && c.load.as_ref().is_some_and(|load| {
+                !load.mesh_constraint
+                    && self
+                        .transfers
+                        .iter()
+                        .any(|(id, range)| *id == load.case_id && range.contains(&c.id))
+            })
+    }
+
+    pub(super) fn transferred_case(&self, id: u64) -> bool {
+        self.transfers.iter().any(|(case, _)| *case == id)
+    }
+
+    fn original_buckling(
+        &self,
+        mut request: Option<crate::plan_trace::fem::BucklingRequest>,
+    ) -> Option<crate::plan_trace::fem::BucklingRequest> {
+        if let Some(r) = &mut request {
+            r.weights
+                .retain(|&(id, w)| w != 0. || !self.transferred_case(id));
+        }
+        request
+    }
+
     // The optional length postprocessing request does not alter static results.
     pub(super) fn same_static_input(&self, other: &Self) -> bool {
         let mut other = other.clone();
         other.effective_lengths = self.effective_lengths;
+        if !self.transfers.is_empty() {
+            other.contours.retain(|c| !self.transferred_point(c));
+            other.cases.retain(|&(id, _)| !self.transferred_case(id));
+            if let Some(layout) = &mut other.building {
+                layout
+                    .owners
+                    .retain(|id, _| !self.transfers.iter().any(|(_, range)| range.contains(id)));
+            }
+            other.buckling = self.original_buckling(other.buckling);
+            other.transfers.clone_from(&self.transfers);
+        }
         *self == other
     }
 }
@@ -960,6 +1000,7 @@ impl App {
     }
     pub(super) fn analysis_key(&self) -> Input {
         Input {
+            transfers: Vec::new(),
             effective_lengths: self.calculate_effective_lengths,
             modal_weights: None,
             nonlinear: self.nonlinear_request().ok().flatten(),
@@ -994,19 +1035,27 @@ impl App {
     }
     pub(super) fn poll_analysis(&mut self) {
         if self.analysis_input.as_ref().is_some_and(|k| {
-            k.contours != self.calculation_contours()
+            let mut current = self.calculation_contours();
+            if !k.transfers.is_empty() {
+                current.retain(|c| !k.transferred_point(c));
+            }
+            k.contours != current
                 || k.materials != self.materials
                 || k.g != self.gravity
                 || k.step != self.mesh_built_size
                 || k.element_type != self.element_type
                 || k.support_height != self.support_height
-                || k.buckling != self.buckling_request().ok().flatten()
-                || !k.cases.iter().copied().eq(self.load_cases.iter().map(|c| {
-                    (
-                        c.id,
-                        c.kind == crate::plan_trace::loads::LoadType::SelfWeight,
-                    )
-                }))
+                || k.buckling != k.original_buckling(self.buckling_request().ok().flatten())
+                || !k.cases.iter().copied().eq(self
+                    .load_cases
+                    .iter()
+                    .filter(|c| !k.transferred_case(c.id))
+                    .map(|c| {
+                        (
+                            c.id,
+                            c.kind == crate::plan_trace::loads::LoadType::SelfWeight,
+                        )
+                    }))
         }) || self.fe_mesh.is_none()
         {
             if self.analysis_job.is_some() || self.alternative_job.is_some() {
@@ -2143,6 +2192,21 @@ impl App {
             }
             });
             if ui.add_enabled(!self.input_locked,egui::Checkbox::new(&mut self.support_height.rigid_columns,"Генерировать АЖТ колонн")).on_hover_text("При построении сетки связывает узлы плиты в габаритах колонны с её ведущим узлом.").changed(){self.clear_mesh();}
+            if ui.add_enabled(
+                !self.input_locked && self.mesh_job.is_none() && self.analysis_job.is_none()
+                    && self.alternative_job.is_none(),
+                egui::Checkbox::new(
+                    &mut self.support_height.independent_cuts,
+                    "Не учитывать контуры суммирования в сетке КЭ",
+                ),
+            ).on_hover_text("Экспериментально. Усилия интегрируются по участкам контура внутри КЭ. Для сравнения доступны прямой результат и поправка по балансу. Требуется новая сетка и расчёт.").changed() {
+                self.clear_mesh();
+                self.intersections = super::intersections_ui::State::with_tolerance(self.intersections.tolerance);
+                self.status = "Изменён учёт контуров суммирования. Постройте сетку заново.".into();
+            }
+            if self.support_height.independent_cuts {
+                ui.small("Экспериментальный расчёт по сечениям КЭ. Требуется проверка сходимости.");
+            }
             self.reinforcement_method_controls(ui);
             if !self.building.enabled {
                 self.support_height_controls(ui);

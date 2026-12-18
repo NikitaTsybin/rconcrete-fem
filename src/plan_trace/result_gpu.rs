@@ -3,6 +3,8 @@ use super::*;
 use eframe::egui_wgpu::{self, wgpu};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
+#[path = "mesh_edge_gpu.rs"]
+pub(super) mod edges;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -49,18 +51,18 @@ impl Geometry {
         Self { origin, vertices }
     }
     fn transform(&self, camera: Camera, rect: Rect) -> [[f32; 4]; 3] {
-        let (s, c) = camera.angle.sin_cos();
-        let sx = 2. * camera.zoom / rect.width() as f64;
-        let sy = 2. * camera.zoom / rect.height() as f64;
-        [
-            [(sx * c) as f32, (-sx * s) as f32, 0., 0.],
-            [(sy * s) as f32, (sy * c) as f32, 0., 0.],
-            split_point([
-                camera.center[0] - self.origin[0],
-                camera.center[1] - self.origin[1],
-            ]),
-        ]
+        camera_transform(self.origin, camera, rect)
     }
+}
+fn camera_transform(origin: Point, camera: Camera, rect: Rect) -> [[f32; 4]; 3] {
+    let (s, c) = camera.angle.sin_cos();
+    let sx = 2. * camera.zoom / rect.width() as f64;
+    let sy = 2. * camera.zoom / rect.height() as f64;
+    [
+        [(sx * c) as f32, (-sx * s) as f32, 0., 0.],
+        [(sy * s) as f32, (sy * c) as f32, 0., 0.],
+        split_point([camera.center[0] - origin[0], camera.center[1] - origin[1]]),
+    ]
 }
 // Preserve sub-millimetre precision at remote origins and high zoom without
 // changing vertex data when the camera moves.
@@ -95,9 +97,25 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) color:vec4<f32
 }
 "#;
 fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
+    let (pipeline, uniform, bind) = pipeline_2d(device, format, SHADER, false);
+    Gpu {
+        pipeline,
+        uniform,
+        bind,
+        buffer: None,
+        owner: None,
+        uploads: 0,
+    }
+}
+fn pipeline_2d(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    source: &str,
+    edge_instances: bool,
+) -> (wgpu::RenderPipeline, wgpu::Buffer, wgpu::BindGroup) {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("world 2D results"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("retained world 2D results"),
@@ -108,7 +126,11 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: 32,
-                step_mode: wgpu::VertexStepMode::Vertex,
+                step_mode: if edge_instances {
+                    wgpu::VertexStepMode::Instance
+                } else {
+                    wgpu::VertexStepMode::Vertex
+                },
                 attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4],
             })],
         },
@@ -127,6 +149,11 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
             })],
         }),
         primitive: wgpu::PrimitiveState {
+            topology: if edge_instances {
+                wgpu::PrimitiveTopology::TriangleStrip
+            } else {
+                wgpu::PrimitiveTopology::TriangleList
+            },
             cull_mode: None,
             ..Default::default()
         },
@@ -143,7 +170,7 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
     });
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("2D result camera"),
-        size: 48,
+        size: if edge_instances { 80 } else { 48 },
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -155,18 +182,12 @@ fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
             resource: uniform.as_entire_binding(),
         }],
     });
-    Gpu {
-        pipeline,
-        uniform,
-        bind,
-        buffer: None,
-        owner: None,
-        uploads: 0,
-    }
+    (pipeline, uniform, bind)
 }
 #[cfg(not(all(target_arch = "wasm32", feature = "parallel-solver")))]
 pub(super) fn install(cc: &eframe::CreationContext<'_>) {
     if let Some(state) = &cc.wgpu_render_state {
+        edges::install(state);
         state
             .renderer
             .write()

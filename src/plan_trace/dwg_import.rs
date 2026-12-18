@@ -1,5 +1,5 @@
 //! Bridge from the own bounded ODA DWG reader to the existing CAD underlay.
-//! Wire-format provenance lives in extra/dwg_reader; this module only projects
+//! Wire-format provenance lives in rconcrete-dwg. This module only projects
 //! checked WCS/INSERT geometry to XY millimeters, as the DXF importer does.
 #[path = "dwg_annotations.rs"]
 mod annotations;

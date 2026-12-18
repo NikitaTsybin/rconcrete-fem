@@ -296,6 +296,46 @@ fn split_at_pins(edge: [Point; 2], pins: &rstar::RTree<Point>) -> Vec<[Point; 2]
     cuts.windows(2).map(|w| [w[0].1, w[1].1]).collect()
 }
 
+// Restart a blocked support row on the flanks of its end contour. These
+// guides only select existing CDT edges, never add restraints or cut nodes.
+fn wall_end_guides(
+    walls: &[[Point; 2]],
+    cuts: &[Polygon<f64>],
+    step: f64,
+) -> Vec<[Point; 2]> {
+    let ends = rstar::RTree::bulk_load(
+        walls
+            .iter()
+            .flat_map(|&[a, b]| [(a, b), (b, a)])
+            .map(|(a, b)| rstar::primitives::GeomWithData::new(a, b))
+            .collect(),
+    );
+    let mut guides = Vec::new();
+    for cut in cuts {
+        let Some(rect) = cut.bounding_rect() else {
+            continue;
+        };
+        if rect.width().max(rect.height()) > 1.5 * step {
+            continue;
+        }
+        let bounds = rstar::AABB::from_corners(
+            [rect.min().x, rect.min().y],
+            [rect.max().x, rect.max().y],
+        );
+        for end in ends.locate_in_envelope_intersecting(&bounds) {
+            let [x, y] = *end.geom();
+            let [u, v] = [end.data[0] - x, end.data[1] - y];
+            if u.hypot(v) <= NODE_TOL || !cut.contains(&mini_fem::geo::Point::new(x, y)) {
+                continue;
+            }
+            guides.extend(segments(cut).into_iter().filter(|&[a, b]| {
+                ((b[0] - a[0]) * v - (b[1] - a[1]) * u).abs() <= NODE_TOL * u.hypot(v)
+            }));
+        }
+    }
+    guides
+}
+
 fn seed_rectangular_lattice(
     cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
     region: &Polygon<f64>,
@@ -339,7 +379,7 @@ fn seed_rectangular_lattice(
             let x = bounds.min().x + i as f64 * dx;
             let y = bounds.min().y + j as f64 * dy;
             let local = [x - origin[0], y - origin[1]];
-            if reserved.covers_with_margin(local, 0.35 * dx.min(dy))
+            if reserved.covers_with_margin(local, fronts::TRANSITION_CLEARANCE_RATIO * dx.min(dy))
                 || constraints
                     .nearest_neighbor(&local)
                     .is_some_and(|edge| edge.distance_2(&local) < min_distance_squared)
@@ -416,6 +456,14 @@ pub(super) fn generate_with_contacts_and_pins(
         model::validate_candidate(all, point)?;
         load_points.push(point.points[0]);
     }
+    // Remember the small punching contours before they become ordinary
+    // triangulation constraints. They can obstruct the first wall row.
+    let end_cuts = all
+        .iter()
+        .filter(|c| backend.advancing_front() && c.kind == Kind::Punching && c.curves.is_empty())
+        .filter(|c| c.points.len() == 4 && c.closed())
+        .map(|c| polygon(&c.points))
+        .collect::<Vec<_>>();
     let prepared = model::mesh_sources(all)
         .filter(|c| {
             !matches!(
@@ -777,18 +825,21 @@ pub(super) fn generate_with_contacts_and_pins(
                 .then(|| step_at(&mini_fem::geo::Point::new(point[0], point[1])))
         };
         let reserved = if backend.advancing_front() {
+            let mut guides = support_segments
+                .iter()
+                .flat_map(|(id, segments)| {
+                    fronts.wall_slices.get(id).unwrap_or(segments).iter().copied()
+                })
+                .collect::<Vec<_>>();
+            if !end_cuts.is_empty() {
+                let sides = wall_end_guides(&guides, &end_cuts, size);
+                guides.extend(sides);
+            }
             fronts::build(
                 &mut cdt,
                 &region,
                 origin,
-                support_segments.iter().flat_map(|(id, segments)| {
-                    fronts
-                        .wall_slices
-                        .get(id)
-                        .unwrap_or(segments)
-                        .iter()
-                        .copied()
-                }),
+                guides.into_iter(),
                 fronts
                     .columns
                     .iter()
@@ -819,6 +870,10 @@ pub(super) fn generate_with_contacts_and_pins(
         } else {
             None
         };
+        let seams = fronts::close_seams(&mut cdt, &reserved, |p| {
+            let world = mini_fem::geo::Point::new(p[0] + origin[0], p[1] + origin[1]);
+            spacing_at(p).filter(|_| region.contains(&world))
+        });
         // Even an almost straight sampled spline may lie microscopically inside
         // the convex hull. Protect its exterior hull chords as well, otherwise
         // encroachment refinement can repeatedly split those irrelevant slivers.
@@ -837,7 +892,8 @@ pub(super) fn generate_with_contacts_and_pins(
                 (3_f64.sqrt() * 0.25 * max_size * max_size).max(regular_area.unwrap_or(0.)),
                 |area, grid| area.max(grid.cell_area() * 0.5 * (1. + 1e-8)),
             )
-            .max(reserved.max_triangle_area());
+            .max(reserved.max_triangle_area())
+            .max(seams.max_area);
         // Elongated prescribed grid cells are intentional; angle-only refinement
         // must not destroy them. Non-grid scenes retain the existing quality rule.
         let angle_limit = if grids
@@ -917,7 +973,10 @@ pub(super) fn generate_with_contacts_and_pins(
                             .or_else(|| reserved.triangle_area([center.x, center.y]))
                             .or(regular_area.filter(|_| step == size))
                             .unwrap_or(3_f64.sqrt() * 0.25 * step * step);
-                        (area > target_area * 1.000001 && region.contains(&world)).then_some(center)
+                        (area > target_area * 1.000001
+                            && region.contains(&world)
+                            && !seams.contains(f.vertices().map(|v| v.index())))
+                        .then_some(center)
                     })
                     .collect::<Vec<_>>();
                 if oversized.is_empty() {
@@ -1058,6 +1117,62 @@ pub(super) fn generate_with_contacts_and_pins(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transverse_walls_share_slab_edge_pitch_across_the_bay() {
+        use super::super::quad_mesh::{process, Options};
+
+        // Short supports on the facade and the rectangular landing between
+        // two core walls. Neither span is compatible with a fixed 300 mm row.
+        for (w, h, nx, ny) in [(3500., 1000., 9usize, 3usize), (2800., 2000., 7, 5)] {
+            let wall = |id, x| {
+                let mut c = rect(id, Kind::Support, None, x, 0., 0., h);
+                c.points = vec![[x, 0.], [x, h]];
+                c.support_open = true;
+                c
+            };
+            let contours = [
+                rect(1, Kind::Slab, None, 0., 0., w, h),
+                wall(2, 0.),
+                wall(3, w),
+            ];
+            for backend in [Backend::SpadeSupports, Backend::SpadeFront] {
+                let options = Options {
+                    backend,
+                    merge: true,
+                    optimise: true,
+                    ..Default::default()
+                };
+                let mesh = process(generate_backend(&contours, 400., backend).unwrap(), options)
+                    .unwrap();
+                assert_eq!(mesh.quads.len(), nx * ny, "{backend:?} {w} x {h}");
+                assert_eq!(mesh.elements.len(), 2 * mesh.quads.len());
+                assert_eq!(mesh.nodes.len(), (nx + 1) * (ny + 1));
+                for n in mesh.nodes {
+                    for t in [n.xy[0] * nx as f64 / w, n.xy[1] * ny as f64 / h] {
+                        assert!((t - t.round()).abs() < 1e-7);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wall_end_guides_use_only_flanks_at_a_support_tip() {
+        let cut = polygon(&[
+            [3332.5, 5267.5],
+            [3332.5, 4932.5],
+            [3667.5, 4932.5],
+            [3667.5, 5267.5],
+        ]);
+        let wall = [[3500., 5000.], [3500., 6000.]];
+        let cuts = [cut];
+        let guides = wall_end_guides(&[wall], &cuts, 400.);
+        assert_eq!(guides.len(), 2);
+        assert!(guides.iter().all(|[a, b]| a[0] == b[0]));
+        let passing = [[3500., 4000.], [3500., 6000.]];
+        assert!(wall_end_guides(&[passing], &cuts, 400.).is_empty());
+    }
 
     #[test]
     fn regular_experiment_builds_rectangles_from_the_nominal_step() {

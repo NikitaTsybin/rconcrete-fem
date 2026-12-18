@@ -173,7 +173,7 @@ impl Scale {
     pub fn set_reinforcement_mode(&mut self, enabled: bool) {
         self.reinforcement = enabled;
     }
-    fn set_band_visibility(&mut self, index: usize, enabled: bool) {
+    pub(super) fn set_band_visibility(&mut self, index: usize, enabled: bool) {
         if let Some(row) = self.rows.get_mut(index) {
             row.enabled = enabled;
         }

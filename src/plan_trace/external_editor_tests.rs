@@ -49,8 +49,86 @@ fn complete_dxf_roundtrip_is_noop_and_can_be_saved_for_real_cad_qa() {
 }
 
 #[test]
+fn export_format_switches_the_actual_file_for_model_and_selection() {
+    use mini_fem_dwg_reader::{read_drawing, Limits, Version};
+    let mut app = app();
+    let old: Ledger = serde_json::from_str(r#"{"export":"","shapes":{}}"#).unwrap();
+    assert_eq!(old.export_format, ExportFormat::Dxf);
+    let (bytes, _) = export_file(&app, Scope::Model).unwrap();
+    assert_eq!(dxf::read(&bytes).unwrap().shapes.len(), 4);
+
+    app.external_editor.ledger.export_format = ExportFormat::Dwg;
+    app.external_editor.ledger.layer_order = LayerOrder::TypeFloor;
+    let limits = Limits::default();
+    let (bytes, _) = export_file(&app, Scope::Model).unwrap();
+    let drawing = read_drawing(&bytes, &limits).unwrap();
+    assert_eq!(drawing.version, Version::R2000);
+    assert_eq!(drawing.header.units.insunits, 4);
+    assert_eq!(drawing.inserts.len(), 1);
+    assert!((drawing.inserts[0].rotation - 0.3).abs() < 1e-10);
+    assert!(drawing
+        .layers
+        .values()
+        .any(|layer| layer.name.to_utf8().unwrap() == "plate_1"));
+    assert!(export_file(&app, Scope::Selection).is_err());
+    app.select_ids([2], egui::Modifiers::NONE);
+    let (bytes, _) = export_file(&app, Scope::Selection).unwrap();
+    let selected = read_drawing(&bytes, &limits).unwrap();
+    assert!(selected.inserts.is_empty());
+    assert_eq!(selected.polylines.len(), 1);
+    assert!(selected
+        .layers
+        .values()
+        .any(|layer| layer.name.to_utf8().unwrap() == "wall_1"));
+    app.external_editor.ledger.export_format = ExportFormat::Dxf;
+    let (bytes, _) = export_file(&app, Scope::Selection).unwrap();
+    assert_eq!(
+        dxf::read(&bytes)
+            .unwrap()
+            .shapes
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [2]
+    );
+}
+
+#[test]
+fn dwg_update_checks_ids_applies_only_changed_geometry_and_undoes_once() {
+    let mut app = app();
+    let before = app.contours.clone();
+    let (text, _) = export(&app, Scope::Model).unwrap();
+    let dwg = |s: &str| mini_fem_dwg_reader::write_dwg_from_dxf(s.as_bytes()).unwrap();
+    let original = dwg(&text);
+    let read = dxf::read_update(&original).unwrap();
+    assert_eq!(read.shapes.len(), before.len());
+    assert_eq!(app.apply_external_editor(&read).unwrap(), 0);
+    assert!(dxf::read_update(&original[..original.len() / 2]).is_err());
+    let duplicate = dwg(&text.replace("\"id\":2}", "\"id\":1}"));
+    assert!(patch(&app, &dxf::read_update(&duplicate).unwrap()).is_err());
+    let other = self::app();
+    assert!(patch(&other, &read).is_err());
+
+    // Move only the block insertion, retaining the original manifest and layer.
+    let changed = text.replacen(
+        "\n10\n1000\n20\n1000\n30\n0\n50\n",
+        "\n10\n1350\n20\n1100\n30\n0\n50\n",
+        1,
+    );
+    assert_ne!(changed, text);
+    let edited = dxf::read_update(&dwg(&changed)).unwrap();
+    assert_eq!(app.apply_external_editor(&edited).unwrap(), 1);
+    assert_eq!(app.contours[2].points, [[1350., 1100.]]);
+    assert!((app.contours[2].column_angle - 0.3).abs() < 1e-10);
+    assert_eq!(app.apply_external_editor(&edited).unwrap(), 0);
+    app.undo();
+    assert_eq!(app.contours, before);
+}
+
+#[test]
 fn selected_dxf_roundtrip_updates_wall_and_opening_without_exporting_host() {
     let mut app = app();
+    app.external_editor.ledger.export_format = ExportFormat::Dwg;
     assert!(export(&app, Scope::Selection).is_err());
     let original = app.contours.clone();
     app.select_ids([2, 4], egui::Modifiers::NONE);
@@ -68,6 +146,7 @@ fn selected_dxf_roundtrip_updates_wall_and_opening_without_exporting_host() {
         vertex.point[0] += 300.;
     }
     assert_eq!(app.apply_external_editor(&p).unwrap(), 2);
+    assert_eq!(app.external_editor.ledger.export_format, ExportFormat::Dwg);
     assert_eq!(app.contours[0], original[0]);
     assert_eq!(app.contours[2], original[2]);
     assert_eq!(app.contours[1].points[1][0], 6250.);
@@ -447,7 +526,7 @@ fn properties_changed_in_fem_are_preserved_and_dxf_readonly_changes_are_rejected
 #[ignore = "requires FEM_EXTERNAL_DXF_REOPEN"]
 fn independently_saved_dxf_is_read_without_guessing_entity_ids() {
     let path = std::env::var_os("FEM_EXTERNAL_DXF_REOPEN").expect("set FEM_EXTERNAL_DXF_REOPEN");
-    let p = dxf::read(&std::fs::read(path).unwrap()).unwrap();
+    let p = dxf::read_update(&std::fs::read(path).unwrap()).unwrap();
     let mut app = app();
     app.revit_identity =
         serde_json::from_value(serde_json::json!({"project_id":p.manifest.project})).unwrap();
@@ -511,12 +590,17 @@ fn coincident_storeys_keep_absolute_xy_in_both_layer_orders_and_read_old_offsets
         assert!(patch(&app, &old).unwrap().replacements.is_empty());
     }
     assert_eq!(app.contours, original);
+    app.external_editor.ledger.export_format = ExportFormat::Dwg;
     let snapshot = app.project_snapshot();
     let mut restored = App::default();
     restored
         .apply_project(snapshot, "layers.slab.zip".into())
         .unwrap();
     assert!(restored.external_editor.ledger.layer_order == LayerOrder::TypeFloor);
+    assert_eq!(
+        restored.external_editor.ledger.export_format,
+        ExportFormat::Dwg
+    );
 }
 
 #[test]

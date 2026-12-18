@@ -927,6 +927,10 @@ enum Icon {
     Combinations,
 }
 
+pub(super) fn elements_button(ui: &mut egui::Ui, selected: bool) -> bool {
+    ribbon_button(ui, Icon::Table, "Таблица элементов", true, selected)
+}
+
 fn ribbon_button(
     ui: &mut egui::Ui,
     icon: Icon,

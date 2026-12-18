@@ -182,6 +182,9 @@ impl App {
             .chain(self.selected)
             .collect::<std::collections::BTreeSet<_>>();
         ui.horizontal_wrapped(|ui|{
+            if crate::plan_trace::app::load_table::elements_button(ui, self.element_table.open) {
+                self.element_table.open = true;
+            }
             let transform_ready = self.command_ready();
             for (index, command) in [command_line::Command::Move, command_line::Command::Copy].into_iter().enumerate() {
                 ui.allocate_ui_with_layout(egui::vec2(104., 92.), egui::Layout::top_down(egui::Align::Center), |ui| {

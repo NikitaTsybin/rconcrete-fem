@@ -51,6 +51,17 @@ pub(super) fn build_preview(
     settings: &crate::plan_trace::fem::shell::Settings,
     align: bool,
 ) -> PreviewResult {
+    let filtered;
+    let source = if settings.independent_cuts {
+        filtered = source
+            .iter()
+            .filter(|c| !crate::plan_trace::fem::cut_forces::is_cut(c))
+            .cloned()
+            .collect::<Vec<_>>();
+        filtered.as_slice()
+    } else {
+        source
+    };
     let graph = intersections::build(source, layout, settings.extent())?;
     let rigid = (|| {
         if !settings.rigid_columns

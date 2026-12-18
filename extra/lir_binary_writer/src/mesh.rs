@@ -63,6 +63,10 @@ pub struct SectionStyle {
     pub color: [u8; 3],
     pub name: String,
 }
+impl SectionStyle {
+    pub const DEFAULT_PLATE_COLOR: [u8; 3] = [0xd4, 0x17, 0x27];
+    pub const DEFAULT_BAR_COLOR: [u8; 3] = [0x82, 0x2d, 0x3d];
+}
 
 fn rectangle_stiffness(elasticity: f32, poisson: f32, width_cm: f32, height_cm: f32) -> [f32; 6] {
     let (width, height) = (f64::from(width_cm) / 100., f64::from(height_cm) / 100.);
@@ -182,7 +186,6 @@ fn append_section_style(
     default_color: [u8; 3],
 ) -> Result<()> {
     let name: String = style
-        .filter(|style| !style.name.is_empty())
         .map_or(default_name, |style| style.name.as_str())
         .chars()
         .take(160)
@@ -231,7 +234,7 @@ fn decode_sections(doc: &str, styles: &[Option<SectionStyle>]) -> Result<Section
                     36u16,
                     1u32,
                     vec![density, elasticity, poisson, height_m * 100., 0., 0.],
-                    [0xd4, 0x17, 0x27],
+                    SectionStyle::DEFAULT_PLATE_COLOR,
                 )
             }
             Some("S0") => {
@@ -279,7 +282,7 @@ fn decode_sections(doc: &str, styles: &[Option<SectionStyle>]) -> Result<Section
                     &mut sections,
                     style,
                     &format!("{} x {} мм", 10. * width, 10. * height),
-                    [0x82, 0x2d, 0x3d],
+                    SectionStyle::DEFAULT_BAR_COLOR,
                 )?;
                 sections.extend([0; 18]);
                 rectangles.push(RectangleSection {

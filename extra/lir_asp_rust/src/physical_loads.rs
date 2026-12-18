@@ -77,6 +77,30 @@ pub fn nodal_record(bytes: &[u8], offset: usize) -> Result<(Record, usize)> {
 mod tests {
     use super::*;
     #[test]
+    fn stamp_targets_are_separate_from_uniform_loads_and_keep_case_and_axis() {
+        let mut report = Report::default();
+        let mut record = Record {
+            offset: 0,
+            tag: 10,
+            code: 153,
+            case_id: 25,
+            group_raw: 7,
+            payload: vec![1., 0., 0.],
+        };
+        for id in [4, 4, 9] {
+            record_into(&mut report, TargetKind::Element, id, &record);
+        }
+        record.code = 151;
+        record_into(&mut report, TargetKind::Element, 10, &record);
+        record.case_id = 26;
+        record_into(&mut report, TargetKind::Element, 11, &record);
+        assert_eq!(report.stamp_elements[&(7, 25, 153)], [4, 9]);
+        assert_eq!(report.stamp_elements[&(7, 25, 151)], [10]);
+        assert_eq!(report.stamp_elements[&(7, 26, 151)], [11]);
+        assert!(report.records.is_empty());
+    }
+
+    #[test]
     fn terminal_empty_point57_keeps_preceding_bar_loads_and_own_boundary_verified() {
         let signature = "LIRA-SAPR 2013 software ver.13.0.0.a\0\0";
         let base = signature.len() + 1;
@@ -338,6 +362,10 @@ pub struct Case {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Report {
     pub records: Vec<TargetRecord>,
+    /// Verified stamp projections keyed by source sequence, case and global axis.
+    /// Keep only FE IDs, never replay the projected forces as independent loads.
+    #[serde(skip)]
+    pub stamp_elements: std::collections::BTreeMap<(u16, u16, u16), Vec<u32>>,
     pub cases: Vec<Case>,
     pub unsupported_counts: std::collections::BTreeMap<u16, usize>,
     pub notes: Vec<String>,
@@ -388,6 +416,18 @@ fn record_into(report: &mut Report, target_kind: TargetKind, target_id: u32, rec
             id: record.case_id,
             name: format!("Загружение {}", record.case_id),
         });
+    }
+    if target_kind == TargetKind::Element
+        && record.group_raw != 0
+        && matches!(record.code, 151..=153)
+    {
+        let ids = report
+            .stamp_elements
+            .entry((record.group_raw, record.case_id, record.code))
+            .or_default();
+        if ids.last() != Some(&target_id) {
+            ids.push(target_id);
+        }
     }
     if (target_kind == TargetKind::Element && matches!(record.code, 61..=63 | 161..=163))
         || (target_kind == TargetKind::Node && matches!(record.code, 101..=106))

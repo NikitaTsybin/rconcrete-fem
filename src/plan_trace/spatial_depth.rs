@@ -82,13 +82,7 @@ struct Draw {
     transform: [f32; 4],
     vertices: Arc<Vec<Vertex>>,
 }
-const SHADER: &str = r#"
-struct ScreenCamera { transform:vec4<f32>, planes:array<vec4<f32>,14> };
-@group(0) @binding(0) var<uniform> camera:ScreenCamera;
-struct Output { @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32>, @location(1) clip_position:vec4<f32> };
-@vertex fn vs_main(@location(0) p:vec3<f32>,@location(1) c:vec4<f32>,@location(2) offset:vec3<f32>)->Output {
-    var o:Output;o.position=vec4<f32>(p.xy*camera.transform.xy+camera.transform.zw+offset.xy,p.z+offset.z/camera.transform.x,1.0);o.color=c;o.clip_position=o.position;return o;
-}
+const CLIP_SHADER: &str = r#"
 fn clipped(p:vec4<f32>)->bool {
     for(var i=0u;i<14u;i++) {
         let plane=camera.planes[i];
@@ -96,6 +90,14 @@ fn clipped(p:vec4<f32>)->bool {
         if dot(plane,p)<-0.000001 {return true;}
     }
     return false;
+}
+"#;
+const SHADER: &str = r#"
+struct ScreenCamera { transform:vec4<f32>, planes:array<vec4<f32>,14> };
+@group(0) @binding(0) var<uniform> camera:ScreenCamera;
+struct Output { @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32>, @location(1) clip_position:vec4<f32> };
+@vertex fn vs_main(@location(0) p:vec3<f32>,@location(1) c:vec4<f32>,@location(2) offset:vec3<f32>)->Output {
+    var o:Output;o.position=vec4<f32>(p.xy*camera.transform.xy+camera.transform.zw+offset.xy,p.z+offset.z/camera.transform.x,1.0);o.color=c;o.clip_position=o.position;return o;
 }
 @fragment fn fs_gamma(v:Output)->@location(0) vec4<f32>{if clipped(v.clip_position) {discard;}return v.color;}
 @fragment fn fs_linear(v:Output)->@location(0) vec4<f32>{
@@ -330,7 +332,6 @@ fn world_position(p:vec3<f32>, offset:vec3<f32>)->vec4<f32> {{
     if width>0.0 {{
         let tangent=(camera.matrix*vec4<f32>(offset,0.0)).xy / max(camera.edge.yz,vec2<f32>(0.00000001));
         let length_px=length(tangent);
-        // Unit tangents retain the original physical-pixel FE width.
         // Source ribbons encode a logical-pixel width in the tangent length.
         let source=width>1.25;
         let thickness=select(1.0,width*camera.edge.x/1.2,source);
@@ -375,7 +376,12 @@ fn world_position(p:vec3<f32>, offset:vec3<f32>)->vec4<f32> {{
         &[0.; (5 + MAX_PLANES) * 4],
         true,
     );
-    WorldGpu(opaque, transparent, EdgeBuffers::default())
+    WorldGpu(
+        opaque,
+        transparent,
+        EdgeBuffers::default(),
+        (!cad).then(|| MeshGpu::new(device, format)),
+    )
 }
 
 fn new_gpu(device: &wgpu::Device, format: wgpu::TextureFormat) -> Gpu {
@@ -388,9 +394,32 @@ fn make_gpu(
     camera: &[f32],
     translucent: bool,
 ) -> Gpu {
+    make_gpu_layout(
+        device,
+        format,
+        shader,
+        camera,
+        translucent,
+        wgpu::VertexBufferLayout {
+            array_stride: 40,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4,2=>Float32x3],
+        },
+        wgpu::PrimitiveTopology::TriangleList,
+    )
+}
+fn make_gpu_layout(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    shader: &str,
+    camera: &[f32],
+    translucent: bool,
+    layout: wgpu::VertexBufferLayout<'_>,
+    topology: wgpu::PrimitiveTopology,
+) -> Gpu {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("3D depth shader"),
-        source: wgpu::ShaderSource::Wgsl(shader.into()),
+        source: wgpu::ShaderSource::Wgsl(format!("{shader}\n{CLIP_SHADER}").into()),
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("3D source depth"),
@@ -399,11 +428,7 @@ fn make_gpu(
             module: &shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: 40,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4,2=>Float32x3],
-            })],
+            buffers: &[Some(layout)],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -424,6 +449,7 @@ fn make_gpu(
             })],
         }),
         primitive: wgpu::PrimitiveState {
+            topology,
             cull_mode: None,
             ..Default::default()
         },
@@ -612,7 +638,10 @@ pub(super) fn paint_layer(
 }
 // Independent buffer/uniforms: overlays and world surfaces prepare before either
 // paint callback runs. Sharing their resources would overwrite one draw's data.
-struct WorldGpu(Gpu, Gpu, EdgeBuffers);
+#[path = "spatial_mesh_edges.rs"]
+mod mesh_edges;
+use mesh_edges::{MeshDraw, MeshGpu};
+struct WorldGpu(Gpu, Gpu, EdgeBuffers, Option<MeshGpu>);
 #[derive(Default)]
 struct EdgeBuffers {
     owner: Option<Arc<Vec<[Vertex; 4]>>>,
@@ -675,6 +704,7 @@ struct WorldDraw {
     pixel: [f32; 2],
     vertices: Arc<Vec<Vertex>>,
     edges: Option<Arc<Vec<[Vertex; 4]>>>,
+    mesh: Option<MeshDraw>,
     matrix: [[f32; 4]; 4],
 }
 impl egui_wgpu::CallbackTrait for WorldDraw {
@@ -697,14 +727,14 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         } else {
             resources.get_mut::<WorldGpu>()
         };
-        let Some(WorldGpu(gpu, transparent, edges)) = gpu else {
+        let Some(WorldGpu(gpu, transparent, edges, mesh_gpu)) = gpu else {
             return vec![];
         };
+        if let Some(mesh) = mesh_gpu {
+            mesh.prepare(device, queue, self);
+        }
         if let Some(geometry) = &self.edges {
             edges.prepare(device, geometry);
-        }
-        if self.vertices.is_empty() && self.edges.as_ref().is_none_or(|e| e.is_empty()) {
-            return vec![];
         }
         let mut camera = [[0_f32; 4]; 5 + MAX_PLANES];
         camera[..4].copy_from_slice(&self.matrix);
@@ -748,7 +778,10 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         pass: &mut wgpu::RenderPass<'static>,
         resources: &egui_wgpu::CallbackResources,
     ) {
-        if self.vertices.is_empty() && self.edges.as_ref().is_none_or(|e| e.is_empty()) {
+        if self.mesh.is_none()
+            && self.vertices.is_empty()
+            && self.edges.as_ref().is_none_or(|e| e.is_empty())
+        {
             return;
         }
         let gpu = if let Some(id) = self.cad {
@@ -760,7 +793,7 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
         } else {
             resources.get::<WorldGpu>()
         };
-        let Some(WorldGpu(gpu, transparent, edges)) = gpu else {
+        let Some(WorldGpu(gpu, transparent, edges, mesh_gpu)) = gpu else {
             return;
         };
         pass.set_pipeline(&gpu.pipeline);
@@ -788,6 +821,9 @@ impl egui_wgpu::CallbackTrait for WorldDraw {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw_indexed(0..*count, 0, 0..1);
             }
+        }
+        if let Some(mesh) = mesh_gpu.as_ref().filter(|_| self.mesh.is_some()) {
+            mesh.paint(pass);
         }
     }
 }
@@ -818,7 +854,9 @@ pub(super) fn paint_world(
     geometry: Arc<spatial_world::Geometry>,
     matrix: [[f32; 4]; 4],
 ) {
-    if (!geometry.faces.is_empty() || !geometry.edges.is_empty()) && rect.is_positive() {
+    if (!geometry.faces.is_empty() || !geometry.edges.is_empty() || !geometry.mesh_edges.is_empty())
+        && rect.is_positive()
+    {
         let pixels_per_point = painter.ctx().pixels_per_point();
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -828,6 +866,7 @@ pub(super) fn paint_world(
                 deformation: false,
                 vertices: geometry.faces.clone(),
                 edges: Some(geometry.edges.clone()),
+                mesh: MeshDraw::new(geometry.mesh_edges.clone(), rect, pixels_per_point),
                 matrix,
                 edge_scale: pixels_per_point,
                 pixel: [
@@ -842,10 +881,11 @@ pub(super) fn paint_deformation(
     painter: &egui::Painter,
     rect: Rect,
     vertices: Arc<Vec<Vertex>>,
+    mesh_edges: Arc<Vec<spatial_world::MeshEdge>>,
     matrix: [[f32; 4]; 4],
     amplitude: f32,
 ) {
-    if !vertices.is_empty() && rect.is_positive() {
+    if (!vertices.is_empty() || !mesh_edges.is_empty()) && rect.is_positive() {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             WorldDraw {
@@ -854,6 +894,7 @@ pub(super) fn paint_deformation(
                 deformation: true,
                 vertices,
                 edges: None,
+                mesh: MeshDraw::new(mesh_edges, rect, painter.ctx().pixels_per_point()),
                 matrix,
                 edge_scale: amplitude,
                 pixel: [0.; 2],
@@ -906,6 +947,7 @@ pub(super) fn paint_cad(
                 clips: clips(),
                 deformation: false,
                 edge_scale: ppp,
+                mesh: None,
                 pixel: [1. / (rect.width() * ppp), 1. / (rect.height() * ppp)],
                 vertices: geometry.faces.clone(),
                 edges: Some(geometry.edges.clone()),
@@ -1299,6 +1341,7 @@ mod gpu_tests {
             ];
             let world = WorldDraw {
                 cad: None,
+                mesh: None,
                 edges: None,
                 clips: test_clips,
                 deformation: false,
@@ -1326,6 +1369,7 @@ mod gpu_tests {
             world.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
             let rotated = WorldDraw {
                 cad: None,
+                mesh: None,
                 edges: None,
                 clips: test_clips,
                 deformation: false,
@@ -1347,6 +1391,7 @@ mod gpu_tests {
             });
             let cad = WorldDraw {
                 cad: Some(17),
+                mesh: None,
                 edges: None,
                 clips: test_clips,
                 deformation: false,

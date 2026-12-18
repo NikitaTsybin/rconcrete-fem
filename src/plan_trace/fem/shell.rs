@@ -64,6 +64,7 @@ pub struct Settings {
     pub columns: BTreeMap<u64, super::beam::Section>,
     #[serde(default)]
     pub rigid_columns: bool,
+    pub independent_cuts: bool,
     #[serde(default)]
     pub automatic_building_bottom: bool,
     #[serde(default)]
@@ -83,6 +84,7 @@ impl Default for Settings {
             beam_theory: super::beam::Theory::default(),
             columns: BTreeMap::new(),
             rigid_columns: false,
+            independent_cuts: false,
             automatic_building_bottom: true,
             automatic_building_top: true,
             building_bottom_mask: 7,
@@ -1537,9 +1539,14 @@ fn prepare_load(
     g: f64,
     step: f64,
     ndof: usize,
+    independent_cuts: bool,
 ) -> Result<PreparedLoad, String> {
     crate::plan_trace::fem::progress::check_cancel()?;
-    super::cut_forces::begin(all, cells.len() + usize::from(!point_nodes.is_empty()));
+    super::cut_forces::begin(
+        all,
+        cells.len() + usize::from(!point_nodes.is_empty()),
+        independent_cuts,
+    );
     super::cut_forces::record_interface_loads();
     let mut f = vec![0.; ndof];
     let mut pressure = vec![0.; mesh.elements.len()];
@@ -1570,11 +1577,13 @@ fn prepare_load(
             match event {
                 LoadEvent::Point {
                     surface,
+                    world_m,
                     local,
                     force,
                     ..
                 } => {
                     super::cut_forces::active(surface);
+                    super::cut_forces::point(world_m, -force[2]);
                     cells[surface].force(local, force, &mut f);
                 }
                 LoadEvent::Pressure { surface, force } => {
@@ -1597,6 +1606,8 @@ fn prepare_load(
                 }
                 LoadEvent::NodeForce { owner, node, force } => {
                     super::cut_forces::active(owner);
+                    let [x, y, _] = scene.xyz[node];
+                    super::cut_forces::point_action([x, y], [force[2], 0., 0.]);
                     for a in 0..3 {
                         if force[a] != 0. {
                             let axis = std::array::from_fn(|b| if a == b { 1. } else { 0. });
@@ -1618,6 +1629,12 @@ fn prepare_load(
                         ));
                     }
                     super::cut_forces::active(owner);
+                    if axis < 2 {
+                        let [x, y, _] = scene.xyz[node];
+                        let mut action = [0.; 3];
+                        action[axis + 1] = -value;
+                        super::cut_forces::point_action([x, y], action);
+                    }
                     scatter(row, value, &mut f);
                 }
             }
@@ -1942,6 +1959,7 @@ pub(super) fn solve(
                 g,
                 step,
                 ndof,
+                false,
             )?;
             for (target, source) in beam_loads.iter_mut().zip(&prepared.beam_loads) {
                 for i in 0..12 {
@@ -2177,6 +2195,7 @@ pub(super) fn solve(
                 g,
                 step,
                 ndof,
+                settings.independent_cuts,
             )?;
             let mut rhs = Mat::<f64>::zeros(free, 1);
             let projected_f = super::rigid::gather(&projection, &f);
@@ -2218,7 +2237,9 @@ pub(super) fn solve(
             let mut slab_transfer = vec![0.; mesh.nodes.len()];
             let mut cuts = cut_planes
                 .iter()
-                .map(|(_, _, sources)| super::cut_forces::Collector::new(sources))
+                .map(|(_, _, sources)| {
+                    super::cut_forces::Collector::with_mode(sources, settings.independent_cuts)
+                })
                 .collect::<Vec<_>>();
             let mut surface_forces = Vec::with_capacity(cells.len());
             for (ci, c) in cells.iter().enumerate() {
@@ -2241,7 +2262,8 @@ pub(super) fn solve(
                             .iter()
                             .map(|&n| [scene.xyz[n][0], scene.xyz[n][1]])
                             .collect::<Vec<_>>();
-                        cuts[i].add(
+                        cuts[i].add_cell(
+                            ci,
                             &poly,
                             actions
                                 .into_iter()
@@ -3003,7 +3025,7 @@ mod nodal_action_audit {
                 };
                 marker.points = vec![[0., 0.], [1., 0.], [0., 1.]];
                 for (ci, c) in cells.iter().enumerate() {
-                    super::cut_forces::begin(&[marker.clone()], cells.len());
+                    super::cut_forces::begin(&[marker.clone()], cells.len(), false);
                     super::cut_forces::active(ci);
                     let mut f = vec![0.; ndof];
                     c.pressure([0.3, -0.8, -2.4], &mut f);

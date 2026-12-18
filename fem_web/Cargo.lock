@@ -2171,6 +2171,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2543,13 +2545,14 @@ dependencies = [
  "geo",
  "glam",
  "hayro",
+ "image",
  "kurbo",
  "lir_asp_parser",
  "lir_binary_writer",
  "lopdf",
  "lyon_tessellation",
- "mini_fem_dwg_reader",
  "plaxis_offline_writer",
+ "rconcrete-dwg",
  "rconcrete-egui-data-editor-038",
  "rfd",
  "robust",
@@ -2560,10 +2563,6 @@ dependencies = [
  "web-time",
  "zip",
 ]
-
-[[package]]
-name = "mini_fem_dwg_reader"
-version = "0.1.0"
 
 [[package]]
 name = "miniz_oxide"
@@ -3663,6 +3662,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rconcrete-dwg"
+version = "0.3.0"
+source = "git+https://github.com/NikitaTsybin/rconcrete-dwg.git?rev=0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f#0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f"
+
+[[package]]
 name = "rconcrete-egui-data-editor-038"
 version = "0.1.0"
 source = "git+https://github.com/NikitaTsybin/rconcrete-egui-data-editor.git?rev=2ec92526539113102efd3b9cc23b24646a57e601#2ec92526539113102efd3b9cc23b24646a57e601"
@@ -4037,6 +4041,7 @@ dependencies = [
  "geo",
  "glam",
  "hayro",
+ "image",
  "js-sys",
  "kurbo",
  "lir_asp_parser",
@@ -4044,9 +4049,9 @@ dependencies = [
  "lopdf",
  "lyon_tessellation",
  "mini_fem",
- "mini_fem_dwg_reader",
  "plaxis_offline_writer",
  "rayon",
+ "rconcrete-dwg",
  "rconcrete-egui-data-editor-038",
  "rfd",
  "rstar",

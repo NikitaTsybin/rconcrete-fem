@@ -29,7 +29,7 @@ pub(super) fn category(kind: Kind) -> u8 {
 }
 fn label(kind: u8) -> &'static str {
     match kind {
-        0 => "Подложки PDF",
+        0 => "Подложки PDF и изображения",
         1 => "Подложки DXF",
         2 => "Границы плит",
         3 => "Отверстия",
@@ -60,6 +60,7 @@ pub(super) struct Order {
     dragging: Option<u8>,
     recording: Cell<bool>,
     spans: RefCell<Vec<(u8, std::ops::Range<usize>)>>,
+    captions: RefCell<Vec<egui::Shape>>,
 }
 impl Default for Order {
     fn default() -> Self {
@@ -68,6 +69,7 @@ impl Default for Order {
             dragging: None,
             recording: Cell::new(false),
             spans: RefCell::new(vec![]),
+            captions: RefCell::new(vec![]),
         }
     }
 }
@@ -96,7 +98,20 @@ impl Order {
     }
     pub fn begin_frame(&self) {
         self.spans.borrow_mut().clear();
+        self.captions.borrow_mut().clear();
         self.recording.set(true);
+    }
+    pub fn recording(&self) -> bool {
+        self.recording.get()
+    }
+    pub fn defer_caption(&self, background: egui::Shape, text: egui::Shape) {
+        self.captions.borrow_mut().extend([background, text]);
+    }
+    pub fn paint_captions(&self, painter: &egui::Painter) {
+        let mut captions = self.captions.borrow_mut();
+        if !captions.is_empty() {
+            painter.extend(captions.drain(..));
+        }
     }
     pub fn start(&self, painter: &egui::Painter) -> usize {
         painter.ctx().graphics(|g| {
@@ -166,13 +181,7 @@ impl App {
                     }
                 }
                 for u in &self.underlays {
-                    present.insert(
-                        if matches!(u.data, crate::plan_trace::underlay::Data::Pdf { .. }) {
-                            0
-                        } else {
-                            1
-                        },
-                    );
+                    present.insert(if u.data.is_sheet() { 0 } else { 1 });
                 }
                 if self.drawing.is_some() {
                     present.insert(1);

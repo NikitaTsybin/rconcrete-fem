@@ -1,6 +1,9 @@
 //! Source-only building composition. Floor IDs never depend on scene/FE indices.
 use super::*;
 
+#[path = "floor_editor.rs"]
+pub(super) mod floor_editor;
+
 #[cfg(test)]
 mod common_axis_floor_tests {
     use super::*;
@@ -911,206 +914,9 @@ impl App {
         egui::CollapsingHeader::new("Этажи")
             .default_open(false)
             .show(ui, |ui| {
-                ui.add_enabled_ui(true, |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.input_locked && self.building.floors.len() < 500,
-                            egui::Button::new("Добавить этаж"),
-                        )
-                        .clicked()
-                    {
-                        let id = self.building.floors.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-                        let last = self
-                            .building
-                            .floors
-                            .iter()
-                            .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm))
-                            .unwrap();
-                        let z = last.elevation_mm + last.height_mm;
-                        self.building.floors.push(Floor {
-                            id,
-                            name: format!("Этаж {}", self.building.floors.len() + 1),
-                            elevation_mm: z,
-                            height_mm: last.height_mm,
-                        });
-                        self.building_changed();
-                        self.change_floor(id);
-                    }
-                    let previous = self.building.floors.clone();
-                    let top = self
-                        .building
-                        .floors
-                        .iter()
-                        .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm))
-                        .unwrap()
-                        .id;
-                    let heights = self
-                        .building
-                        .floors
-                        .iter()
-                        .map(|f| {
-                            let e = self.building.extent(f.id);
-                            (f.id, e[1] - e[0])
-                        })
-                        .collect::<BTreeMap<_, _>>();
-                    let mut chosen = self.building.active;
-                    let can_remove = !self.input_locked && self.building.floors.len() > 1;
-                    let mut remove = None;
-                    let mut visibility_changed = false;
-                    let mut floor_visibility_action = None;
-                    let mut all_visibility_action = None;
-                    egui::Grid::new("building_floor_table").show(ui, |ui| {
-                        let visible_count = self
-                            .building
-                            .floors
-                            .iter()
-                            .filter(|f| !self.building.hidden_floors.contains(&f.id))
-                            .count();
-                        let mut all_visible = visible_count == self.building.floors.len();
-                        let mixed = visible_count > 0 && !all_visible;
-                        if ui
-                            .add(egui::Checkbox::new(&mut all_visible, "").indeterminate(mixed))
-                            .on_hover_text("Показать / скрыть все этажи")
-                            .changed()
-                        {
-                            all_visibility_action = Some(all_visible);
-                        }
-                        ui.label("Этаж");
-                        ui.label("Z, мм");
-                        ui.label("H, мм");
-                        ui.label("");
-                        ui.end_row();
-                        for f in &mut self.building.floors {
-                            let mut visible = !self.building.hidden_floors.contains(&f.id);
-                            if ui
-                                .checkbox(&mut visible, "")
-                                .on_hover_text("Показывать этаж")
-                                .changed()
-                            {
-                                if visible {
-                                    self.building.hidden_floors.remove(&f.id);
-                                } else {
-                                    self.building.hidden_floors.insert(f.id);
-                                }
-                                visibility_changed = true;
-                            }
-                            ui.horizontal(|ui| {
-                                let row = ui.selectable_label(chosen == f.id, format!("{}", f.id));
-                                if row.clicked() {
-                                    chosen = f.id;
-                                }
-                                row.context_menu(|ui| {
-                                    if ui.button("Сделать активным").clicked() {
-                                        chosen = f.id;
-                                        ui.close();
-                                    }
-                                    if ui.button("Показать").clicked() {
-                                        floor_visibility_action = Some((f.id, true));
-                                        ui.close();
-                                    }
-                                    if ui.button("Скрыть").clicked() {
-                                        floor_visibility_action = Some((f.id, false));
-                                        ui.close();
-                                    }
-                                });
-                                let name = ui.add_enabled(
-                                    !self.input_locked,
-                                    egui::TextEdit::singleline(&mut f.name).desired_width(130.),
-                                );
-                                name.context_menu(|ui| {
-                                    if ui.button("Сделать активным").clicked() {
-                                        chosen = f.id;
-                                        ui.close();
-                                    }
-                                    if ui.button("Показать").clicked() {
-                                        floor_visibility_action = Some((f.id, true));
-                                        ui.close();
-                                    }
-                                    if ui.button("Скрыть").clicked() {
-                                        floor_visibility_action = Some((f.id, false));
-                                        ui.close();
-                                    }
-                                });
-                            });
-                            ui.add_enabled(
-                                !self.input_locked,
-                                egui::DragValue::new(&mut f.elevation_mm)
-                                    .update_while_editing(false)
-                                    .speed(100.),
-                            );
-                            if f.id == top {
-                                ui.add_enabled(
-                                    !self.input_locked,
-                                    egui::DragValue::new(&mut f.height_mm)
-                                        .range(100. ..=1e6)
-                                        .speed(100.),
-                                );
-                            } else {
-                                let mut height = heights[&f.id];
-                                ui.add_enabled_ui(false, |ui| {
-                                    ui.add_sized(
-                                        [55., ui.spacing().interact_size.y],
-                                        egui::DragValue::new(&mut height).max_decimals(1),
-                                    )
-                                })
-                                .response
-                                .on_hover_text("Вычислено по отметкам этажей");
-                            }
-                            if ui
-                                .add_enabled(can_remove, egui::Button::new("−"))
-                                .on_hover_text("Удалить этаж")
-                                .clicked()
-                            {
-                                remove = Some(f.id);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    if let Some(show) = all_visibility_action {
-                        if self.active_floor_only() {
-                            self.toggle_active_floor_only();
-                        }
-                        if show {
-                            self.building.hidden_floors.clear();
-                        } else {
-                            self.building.hidden_floors =
-                                self.building.floors.iter().map(|f| f.id).collect();
-                        }
-                        visibility_changed = true;
-                    }
-                    if previous != self.building.floors {
-                        let previous_building = Building {
-                            floors: previous.clone(),
-                            ..self.building.clone()
-                        };
-                        if let Err(e) = self.building.validate() {
-                            self.building.floors = previous;
-                            self.status = e;
-                        } else if self.floor_changes_move_locked_contours(
-                            &previous_building,
-                            &self.building,
-                            &BTreeSet::new(),
-                        ) {
-                            self.building.floors = previous;
-                            self.status =
-                                "Изменение этажа сдвинет объект с заблокированным перемещением."
-                                    .into();
-                        } else {
-                            self.building_changed();
-                            self.sync_building_objects();
-                        }
-                    }
-                    if visibility_changed {
-                        self.view_visibility_changed();
-                    }
-                    self.change_floor(chosen);
-                    if let Some((id, show)) = floor_visibility_action {
-                        self.set_floor_visibility_from_menu(id, show);
-                    }
-                    if let Some(id) = remove {
-                        self.request_delete_floor(id);
-                    }
-                });
+                let mut editor = std::mem::take(&mut self.floor_editor);
+                editor.show(self, ui);
+                self.floor_editor = editor;
             });
     }
 }
@@ -1968,6 +1774,7 @@ mod tests {
             std::sync::Arc::new(spatial_world::Geometry {
                 faces: Default::default(),
                 edges: Default::default(),
+                mesh_edges: Default::default(),
                 direction_labels: vec![],
                 slab_cuts: vec![],
             }),

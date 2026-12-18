@@ -5,6 +5,7 @@ pub(super) mod right_angle;
 
 pub(super) const ANGLES: [f64; 7] = [5., 10., 15., 22.5, 30., 45., 90.];
 const POLAR_DWELL_TIME: f64 = 1.;
+const DEFAULT_GUIDE_COLOR: [u8; 3] = [170, 185, 210];
 
 #[derive(Clone, Copy)]
 struct ViewHover {
@@ -25,6 +26,7 @@ pub(super) struct Settings {
     pub polar: bool,
     pub right_angle: bool,
     pub angle_step: f64,
+    pub guide_color: [u8; 3],
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -36,10 +38,37 @@ impl Default for Settings {
             polar: false,
             right_angle: false,
             angle_step: 45.,
+            guide_color: DEFAULT_GUIDE_COLOR,
         }
     }
 }
 impl Settings {
+    pub(super) fn guide_ink(&self) -> Color32 {
+        let [r, g, b] = self.guide_color;
+        Color32::from_rgba_unmultiplied(r, g, b, 90)
+    }
+
+    fn guide_color_menu(&mut self, ui: &mut egui::Ui) {
+        use egui::containers::menu::{MenuConfig, SubMenuButton};
+
+        SubMenuButton::new("Цвет направляющих")
+            .config(MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+            .ui(ui, |ui| {
+                let [r, g, b] = self.guide_color;
+                let mut color = Color32::from_rgb(r, g, b);
+                if egui::color_picker::color_picker_color32(
+                    ui,
+                    &mut color,
+                    egui::color_picker::Alpha::Opaque,
+                ) {
+                    self.guide_color = [color.r(), color.g(), color.b()];
+                }
+                if ui.button("Цвет по умолчанию").clicked() {
+                    self.guide_color = DEFAULT_GUIDE_COLOR;
+                }
+            });
+    }
+
     pub fn valid(self) -> bool {
         ANGLES.contains(&self.angle_step)
     }
@@ -47,7 +76,7 @@ impl Settings {
 impl App {
     pub(super) fn snap_controls(&mut self, ui: &mut egui::Ui) {
         if icon_button(ui, self.snap_settings.midpoint, 4)
-            .on_hover_text("Середина отрезка")
+            .on_hover_text("Середина отрезка объекта, DWG/DXF или векторного PDF")
             .clicked()
         {
             self.snap_settings.midpoint = !self.snap_settings.midpoint;
@@ -62,42 +91,39 @@ impl App {
             (
                 1,
                 &mut options.geometry_nodes,
-                "Узлы объектов, DXF и видимой КЭ-сетки",
+                "Узлы объектов, DWG/DXF и видимой КЭ-сетки. Узлы и пересечения векторного PDF",
             ),
             (
                 2,
                 &mut options.nearest,
-                "Ближайшие точки на линиях объектов, DXF и КЭ",
+                "Ближайшие точки на линиях объектов, DWG/DXF, векторного PDF и КЭ",
             ),
-            (3, &mut options.polar, "Угловая привязка. ПКМ — настройки"),
         ] {
-            let response = icon_button(ui, *value, icon).on_hover_text(if icon == 3 {
-                format!(
-                    "Угловая привязка · шаг {}°. ПКМ — настройки",
-                    options.angle_step
-                )
-            } else {
-                hint.into()
-            });
-            if response.clicked() {
+            if icon_button(ui, *value, icon).on_hover_text(hint).clicked() {
                 *value = !*value;
             }
-            if icon == 3 {
-                response.context_menu(|ui| {
-                    ui.checkbox(&mut options.right_angle, "Прямой угол в вершине")
-                        .on_hover_text("При перетаскивании вершины привязывает её к положению под 90° между двумя соседними отрезками. Работает независимо от шага угла.");
-                    ui.separator();
-                    for angle in ANGLES {
-                        if ui
-                            .selectable_value(&mut options.angle_step, angle, format!("{angle}°"))
-                            .clicked()
-                        {
-                            ui.close();
-                        }
-                    }
-                });
-            }
         }
+        let response = icon_button(ui, options.polar, 3).on_hover_text(format!(
+            "Угловая привязка · шаг {}°. ПКМ — шаг, цвет и прямой угол",
+            options.angle_step
+        ));
+        if response.clicked() {
+            options.polar = !options.polar;
+        }
+        response.context_menu(|ui| {
+            ui.checkbox(&mut options.right_angle, "Прямой угол в вершине")
+                .on_hover_text("При перетаскивании вершины ловит пересечение горизонтали от одного соседа и вертикали от другого. Работает независимо от шага угла.");
+            options.guide_color_menu(ui);
+            ui.separator();
+            for angle in ANGLES {
+                if ui
+                    .selectable_value(&mut options.angle_step, angle, format!("{angle}°"))
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+        });
     }
     pub(super) fn polar_anchor(&self) -> Option<Point> {
         if let Some(anchor) = self.temporary_polar_anchor {
@@ -200,6 +226,7 @@ impl App {
                     .flat_map(|path| path.windows(2).map(|p| [p[0], p[1]])),
             )
             .chain(self.index.nearby_edges(projected, radius))
+            .chain(self.plan_pdf_edges(projected, radius))
             .chain(
                 (self.show_mesh && self.fe_mesh.is_some())
                     .then(|| self.fe_snap_index.nearby_edges(projected, radius))
@@ -390,7 +417,7 @@ impl App {
                 let color = if highlighted {
                     Color32::from_rgb(255, 204, 90)
                 } else {
-                    Color32::from_rgba_unmultiplied(170, 185, 210, 60)
+                    self.snap_settings.guide_ink()
                 };
                 painter.extend(egui::Shape::dashed_line(
                     &line,

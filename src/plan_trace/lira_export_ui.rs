@@ -264,7 +264,7 @@ fn local_project_lira_wall_export() {
     {
         let path = std::path::PathBuf::from(path);
         let title = path.file_stem().unwrap().to_str().unwrap();
-        let ids = lira_export::element_section_ids(&owners, &library);
+        let ids = lira_export::element_section_ids(&owners, &library, true);
         let mut binary = lira_export::encode_with_section_ids(
             &scene,
             binary_loads,
@@ -449,7 +449,7 @@ impl App {
                     crate::plan_trace::fem::lira_foundation(&mesh, &contours, gravity)?;
                 let owners = lira_export::element_owners(&scene, &mesh, &contours, step)?;
                 let blocks = lira_export::object_block_ids(&owners);
-                let section_ids = lira_export::element_section_ids(&owners, &library);
+                let section_ids = lira_export::element_section_ids(&owners, &library, binary);
                 let mut export = crate::plan_trace::lira_export::encode_with_section_ids(
                     &scene,
                     &loads,

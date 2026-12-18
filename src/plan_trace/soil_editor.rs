@@ -1390,6 +1390,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ground_removal_preserves_other_draft_and_restores_pressures_in_order() {
+        let mut app = App::default();
+        let ctx = egui::Context::default();
+        app.soil_options.grounds = ["А", "Б"].map(|name| Ground {
+            name: name.into(),
+            visible: true,
+            ..Ground::default()
+        }).to_vec();
+        app.soil_options.grounds[0].pressures.push(Pressure {
+            xy: [3., 4.],
+            area: 1.,
+            pz: 2.,
+            rz: 2.1,
+        });
+        app.soil_options.selected = 1;
+        app.request_ground_editor_exit(EditorExit::Switch(1), &ctx);
+        app.soil_view.editor.as_mut().unwrap().draft.name = "Правка Б".into();
+        app.remove_ground(1);
+        assert_eq!(app.soil_options.grounds.len(), 2);
+        app.remove_ground(0);
+        assert_eq!(app.soil_options.grounds[app.soil_options.selected].name, "Б");
+        assert_eq!(app.soil_view.editor.as_ref().unwrap().index, 0);
+        assert!(!app.has_soil_pressure_results());
+        app.undo();
+        assert_eq!(app.soil_options.selected, 1);
+        assert_eq!(app.soil_options.grounds[0].pressures[0].rz, 2.1);
+        let editor = app.soil_view.editor.as_ref().unwrap();
+        assert_eq!(editor.index, 1);
+        assert_eq!(editor.draft.name, "Правка Б");
+    }
+
+    #[test]
+    fn last_ground_removal_closes_editor_and_pressure_window_without_clearing_mesh() {
+        let mut app = App::default();
+        app.soil_options.grounds.push(Ground::default());
+        app.request_ground_editor_exit(EditorExit::Switch(0), &egui::Context::default());
+        app.soil_view.pressure_view = PressureView::Pz;
+        let generation = app.mesh_generation;
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.soil_view.job = Some(receiver);
+        app.remove_ground(0);
+        assert_eq!(app.soil_options.grounds.len(), 1);
+        app.soil_view.job = None;
+        app.remove_ground(0);
+        assert!(app.soil_options.grounds.is_empty());
+        assert!(app.soil_view.editor.is_none() && !app.soil_view.open);
+        assert!(app.soil_view.pressure_view == PressureView::None);
+        app.undo();
+        assert_eq!(app.soil_options.grounds.len(), 1);
+        assert!(app.soil_view.pressure_view == PressureView::Pz);
+        assert_eq!(app.mesh_generation, generation);
+    }
+
+    #[test]
     fn new_ground_stays_in_the_editor_until_saved() {
         let mut app = App::default();
         let ctx = egui::Context::default();

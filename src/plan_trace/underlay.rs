@@ -22,6 +22,7 @@ pub struct Underlay {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Data {
     Dxf(Drawing),
+    Image(RasterImage),
     Pdf {
         width: u32,
         height: u32,
@@ -31,6 +32,34 @@ pub enum Data {
         #[serde(default, skip_serializing_if = "Option::is_none", with = "pdf_source")]
         source: Option<std::sync::Arc<Vec<u8>>>,
     },
+}
+
+#[path = "underlay_image.rs"]
+mod bitmap;
+pub use bitmap::RasterImage;
+
+impl Data {
+    pub fn is_sheet(&self) -> bool {
+        matches!(self, Self::Pdf { .. } | Self::Image(_))
+    }
+
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Dxf(_) => "DXF / DWG",
+            Self::Pdf { .. } => "PDF",
+            Self::Image(_) => "Изображения",
+        }
+    }
+
+    pub fn preview(&self) -> Option<([u32; 2], Point, &[u8])> {
+        match self {
+            Self::Dxf(_) => None,
+            Self::Pdf { width, height, size_mm, rgba, .. } => {
+                Some(([*width, *height], *size_mm, rgba))
+            }
+            Self::Image(image) => Some((image.size, image.size_mm, &image.rgba)),
+        }
+    }
 }
 // Binary data is base64, not millions of JSON numbers (especially costly in dirty-state snapshots).
 mod pdf_source {
@@ -45,7 +74,7 @@ mod pdf_source {
             None => s.serialize_none(),
             Some(bytes) => {
                 if bytes.len() > 64 * 1024 * 1024 {
-                    return Err(S::Error::custom("PDF превышает64МБ"));
+                    return Err(S::Error::custom("Файл подложки превышает 64 МиБ"));
                 }
                 s.serialize_some(
                     &base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()),
@@ -67,7 +96,7 @@ mod pdf_source {
         let bytes = match value {
             Encoded::Text(s) => {
                 if s.len() > ((64 * 1024 * 1024 + 2) / 3) * 4 {
-                    return Err(D::Error::custom("PDF превышает64МБ"));
+                    return Err(D::Error::custom("Файл подложки превышает 64 МиБ"));
                 }
                 base64::engine::general_purpose::STANDARD
                     .decode(s)
@@ -76,7 +105,7 @@ mod pdf_source {
             Encoded::Bytes(b) => b,
         };
         if bytes.len() > 64 * 1024 * 1024 {
-            return Err(D::Error::custom("PDF превышает64МБ"));
+            return Err(D::Error::custom("Файл подложки превышает 64 МиБ"));
         }
         Ok(Some(Arc::new(bytes)))
     }
@@ -188,6 +217,7 @@ impl Underlay {
     pub fn local_bounds(&self) -> Option<[f64; 4]> {
         match &self.data {
             Data::Dxf(drawing) => drawing.bounds(),
+            Data::Image(image) => Some([0., 0., image.size_mm[0], image.size_mm[1]]),
             Data::Pdf { size_mm, .. } => Some([0., 0., size_mm[0], size_mm[1]]),
         }
     }

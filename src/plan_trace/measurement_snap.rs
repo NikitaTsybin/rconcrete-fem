@@ -170,33 +170,12 @@ impl App {
                 }
             }
         }
-        if self.show_dxf {
-            for u in self
-                .underlays
-                .iter()
-                .filter(|u| u.visible && u.transparency < 1. && !self.underlay_hidden(u.id))
-            {
-                let frame = self.underlay_frame(u.id);
-                let Some(camera) = frame.camera(project) else {
-                    continue;
-                };
-                let transform = u.transform();
-                let local = |screen| transform.inverse(camera.world(screen, rect));
-                let center = local(pointer);
-                let radius = [egui::vec2(EDGE_PICK_PX, 0.), egui::vec2(0., EDGE_PICK_PX)]
-                    .into_iter()
-                    .map(|d| {
-                        let p = local(pointer + d);
-                        (p[0] - center[0]).hypot(p[1] - center[1])
-                    })
-                    .sum::<f64>();
-                if radius.is_finite() && center.iter().all(|v| v.is_finite()) {
-                    self.nearby_cad_edges(u, center, radius, |edge| {
-                        consider(edge.map(|p| frame.point(u.point(p))))
-                    });
-                }
+        self.spatial_pdf_edges(pointer, rect, project, None, |frame, _, edges| {
+            for edge in edges {
+                consider(edge.map(|p| frame.point(p)));
             }
-        }
+        });
+        self.spatial_cad_edges(pointer, rect, project, EDGE_PICK_PX, false, None, consider);
         best.map(|(_, _, p)| p)
     }
 }

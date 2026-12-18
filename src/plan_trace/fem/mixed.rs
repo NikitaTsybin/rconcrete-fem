@@ -806,6 +806,7 @@ fn point(
         .min_by(|a, b| a.2.total_cmp(&b.2));
     if let Some((i, node, _)) = matched {
         super::cut_forces::active(i);
+        super::cut_forces::point(p, value);
         f[3 * node] += value;
         super::cut_forces::load(3 * node, value);
         return Ok(());
@@ -828,6 +829,7 @@ fn point_optional(
 ) -> Option<()> {
     let (i, weights) = point_owner(cells, index, owner, p)?;
     super::cut_forces::active(i);
+    super::cut_forces::point(p, value);
     for (&node, weight) in cells[i].nodes().iter().zip(weights) {
         f[3 * node] += value * weight;
         super::cut_forces::load(3 * node, value * weight);
@@ -976,6 +978,7 @@ pub(super) fn solve(
     g: f64,
     size: f64,
     kind: ElementType,
+    independent_cuts: bool,
 ) -> Result<Results, String> {
     let (cells, owner) = physical_cells(mesh, geometry, g, kind)?;
     let kirchhoff = kind == ElementType::Kirchhoff;
@@ -1053,7 +1056,7 @@ pub(super) fn solve(
                 "Сборка вектора нагрузок: загружение {id}"
             ));
             crate::plan_trace::fem::progress::check_cancel()?;
-            super::cut_forces::begin(all, cells.len());
+            super::cut_forces::begin(all, cells.len(), independent_cuts);
             let (mut f, mut pressure) = loads(
                 &cells,
                 &index,
@@ -1097,7 +1100,7 @@ pub(super) fn solve(
             if q.iter().any(|v| !v.is_finite()) {
                 return Err("MITC4/DKT: нечисловое решение".into());
             }
-            let mut cuts = super::cut_forces::Collector::new(all);
+            let mut cuts = super::cut_forces::Collector::with_mode(all, independent_cuts);
             crate::plan_trace::fem::progress::stage("Восстановление усилий и реакций");
             crate::plan_trace::fem::progress::check_cancel()?;
             let mut residual = f.iter().map(|v| -v).collect::<Vec<_>>();
@@ -1123,7 +1126,8 @@ pub(super) fn solve(
                         })
                         .collect();
                     let poly: Vec<_> = cell.nodes().iter().map(|&n| mesh.nodes[n].xy).collect();
-                    cuts.add(
+                    cuts.add_cell(
+                        cell_i,
                         &poly,
                         cell.nodes().iter().enumerate().map(|(i, &n)| {
                             (

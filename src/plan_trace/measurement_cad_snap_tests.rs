@@ -62,6 +62,27 @@ fn click_points(app: &mut App, worlds: [[f64; 3]; 2], project: impl Fn([f64; 3])
     }
 }
 #[test]
+fn cad_midpoint_is_independent_of_nodes_and_nearest_on_plan_and_in_space() {
+    let mut app = fixture();
+    app.snap_settings.geometry_nodes = false;
+    app.snap_settings.nearest = false;
+    app.snap_settings.grid_nodes = false;
+    app.snap_settings.midpoint = true;
+    let [x, y] = app.underlays[0].point([500., 250.]);
+    app.camera.zoom = 1.;
+    let p = app.snap([x + 3., y], None).unwrap().point;
+    assert!((p[0] - x).hypot(p[1] - y) < 1e-8);
+    let project = |[x, y, z]: [f64; 3]| (egui::pos2(x as f32, y as f32), z);
+    let pointer = project([x + 3., y, 3500.]).0;
+    let rect = Rect::from_center_size(pointer, egui::vec2(400., 400.));
+    let hit = |app: &App| app.spatial_vertex_snap(pointer, &project, &[], rect, None);
+    let [sx, sy, sz] = hit(&app).unwrap().1;
+    assert!((sx - x).hypot(sy - y) < 1e-8 && sz == 3500.);
+    app.snap_settings.midpoint = false;
+    assert!(hit(&app).is_none());
+    assert!(app.snap([x, y], None).is_none());
+}
+#[test]
 fn measurement_cad_snap_picks_actual_transformed_xyz_on_floor() {
     let mut app = fixture();
     let transform = app.underlays[0].transform();

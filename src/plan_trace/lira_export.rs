@@ -86,13 +86,19 @@ impl CaseLoads {
         result
     }
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SectionIds {
+    section: Option<u64>,
+    material: Option<u64>,
+}
+
 pub struct Export {
     pub text: String,
     pub nodes: usize,
     pub elements: usize,
     pub rigid_bodies: usize,
     materials: Vec<(Material, Option<f64>)>,
-    section_ids: Vec<Option<u64>>,
+    section_ids: Vec<SectionIds>,
 }
 fn safe_name(s: &str) -> String {
     s.chars()
@@ -249,7 +255,7 @@ pub(super) fn encode_with_section_ids(
     title: &str,
     rigid: &[super::columns::Rigid],
     horizontal: &BTreeMap<usize, f64>,
-    section_ids: Option<&[Option<u64>]>,
+    section_ids: Option<&[SectionIds]>,
 ) -> Result<Export, String> {
     if scene.xyz.is_empty() || (scene.surfaces.is_empty() && scene.beams.is_empty()) {
         return Err("Нет КЭ для экспорта".into());
@@ -317,7 +323,7 @@ pub(super) fn encode_with_section_ids(
         if b.is_some_and(|v| !v.is_finite() || v <= 0.) {
             return Err("Некорректное сечение балки".into());
         }
-        let section = section_ids.and_then(|ids| ids[element]);
+        let section = section_ids.map(|ids| ids[element]).unwrap_or_default();
         if let Some(i) = materials
             .iter()
             .zip(&exported_ids)
@@ -623,32 +629,40 @@ impl Export {
         self.section_ids
             .iter()
             .zip(&self.materials)
-            .map(|(&id, (m, width))| {
-                let id = id?;
-                // Surface hints identify named materials. Bars keep their section IDs.
-                if width.is_none() {
-                    let h = m.thickness_mm;
-                    let mat = library.elastic.get(&id)?;
-                    let color = library
+            .map(|(ids, (m, width))| {
+                // LIRA displays the dimensions itself. Its comment is the material only.
+                let name = ids
+                    .material
+                    .and_then(|id| library.elastic.get(&id))
+                    .map(|mat| {
+                        let Some(concrete) = mat.concrete else {
+                            return mat.name.clone();
+                        };
+                        let (class, factor) = library.concrete_class_and_factor(concrete);
+                        if factor == 1. {
+                            class.to_owned()
+                        } else {
+                            format!("{class} (kE={factor})")
+                        }
+                    })
+                    .unwrap_or_default();
+                let color = if width.is_none() {
+                    library
                         .thickness_colors
-                        .get(&h.to_string())
-                        .or_else(|| library.material_colors.get(&id))
-                        .copied()?;
-                    return Some(lir_binary_writer::SectionStyle {
-                        color,
-                        name: format!("{} · {h} мм", mat.name),
-                    });
-                }
-                let entry = library.entries.get(&id)?;
-                let color = library
-                    .colors
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_else(|| entry.family.default_color());
-                Some(lir_binary_writer::SectionStyle {
-                    color,
-                    name: entry.name.clone(),
-                })
+                        .get(&m.thickness_mm.to_string())
+                        .or_else(|| ids.material.and_then(|id| library.material_colors.get(&id)))
+                        .copied()
+                        .unwrap_or(lir_binary_writer::SectionStyle::DEFAULT_PLATE_COLOR)
+                } else {
+                    ids.section
+                        .and_then(|id| {
+                            library.colors.get(&id).copied().or_else(|| {
+                                library.entries.get(&id).map(|e| e.family.default_color())
+                            })
+                        })
+                        .unwrap_or(lir_binary_writer::SectionStyle::DEFAULT_BAR_COLOR)
+                };
+                Some(lir_binary_writer::SectionStyle { color, name })
             })
             .collect()
     }
@@ -806,15 +820,27 @@ pub(super) fn element_owners(
 pub(super) fn element_section_ids(
     owners: &[u64],
     library: &super::stiffness::Library,
-) -> Vec<Option<u64>> {
+    binary: bool,
+) -> Vec<SectionIds> {
     owners
         .iter()
         .map(|id| {
-            if library.plate_thickness_mm.contains_key(id) {
-                library.material_id(*id)
+            let plate = library.plate_thickness_mm.contains_key(id);
+            let section = if plate {
+                None
             } else {
                 library.assignments.get(id).copied()
-            }
+            };
+            // Keep TXT grouping by bar section. LIR also distinguishes named
+            // materials with identical elastic properties on the same section.
+            let material = if plate || binary {
+                library.material_id(*id).or_else(|| {
+                    section.and_then(|s| library.elastic_assignments.get(&s).copied())
+                })
+            } else {
+                None
+            };
+            SectionIds { section, material }
         })
         .collect()
 }
@@ -871,7 +897,7 @@ mod tests {
             library.contour_materials.insert(id, mat);
             library.plate_thickness_mm.insert(id, 200.);
         }
-        let ids = element_section_ids(&[1, 2], &library);
+        let ids = element_section_ids(&[1, 2], &library, true);
         let export = encode_with_section_ids(
             &scene,
             &[],
@@ -887,6 +913,71 @@ mod tests {
         let styles = export.section_styles(&library);
         assert_eq!(styles[0].as_ref().unwrap().color, [17, 34, 51]);
         assert_eq!(styles[1].as_ref().unwrap().color, [68, 85, 102]);
+        library.material_colors.clear();
+        for (i, style) in export.section_styles(&library).iter().enumerate() {
+            let material = library.material_id(i as u64 + 1).unwrap();
+            assert_eq!(style.as_ref().unwrap().name, library.elastic[&material].name);
+        }
+        let id = library.material_id(1).unwrap();
+        library.elastic.get_mut(&id).unwrap().concrete =
+            Some(super::super::stiffness::DatabaseConcrete {
+                class: 3,
+                factor: 0.6,
+                alternative_factor: 1.,
+            });
+        let comment = |lib: &super::super::stiffness::Library| {
+            export.section_styles(lib)[0].as_ref().unwrap().name.clone()
+        };
+        assert_eq!(comment(&library.for_variant(1)), "B30 (kE=0.6)");
+        library.alternative_enabled = true;
+        assert_eq!(comment(&library.for_variant(0)), "B30 (kE=0.6)");
+        assert_eq!(comment(&library.for_variant(1)), "B30");
+    }
+
+    #[test]
+    fn binary_bar_comments_follow_material_even_with_one_shared_section() {
+        let mut library = super::super::stiffness::Library::default();
+        let section = library.add_bar_section();
+        let mut scene = Scene {
+            xyz: vec![[0., 0., 0.], [1000., 0., 0.], [2000., 0., 0.]],
+            ..Scene::default()
+        };
+        for (i, name) in ["Бетон В30", "Бетон В30 стен"].into_iter().enumerate() {
+            let id = i as u64 + 1;
+            let mat = library.add_material(None);
+            library.elastic.get_mut(&mat).unwrap().name = name.into();
+            library.contour_materials.insert(id, mat);
+            library.assignments.insert(id, section);
+            scene.beams.push(super::super::fem::shell::BeamGeometry {
+                id,
+                nodes: [i, i + 1],
+                section: super::super::fem::beam::Section {
+                    material: Material::default(),
+                    width_mm: 200.,
+                },
+                end_releases: [0; 2],
+                rigid_offset_mm: [0.; 2],
+                roll_angle_rad: 0.,
+            });
+        }
+        let txt = element_section_ids(&[1, 2], &library, false);
+        assert!(txt[0] == txt[1]);
+        let ids = element_section_ids(&[1, 2], &library, true);
+        let export = encode_with_section_ids(
+            &scene,
+            &[],
+            &[],
+            10.,
+            "LIR materials",
+            &[],
+            &BTreeMap::new(),
+            Some(&ids),
+        )
+        .unwrap();
+        let styles = export.section_styles(&library);
+        assert_eq!(styles.len(), 2);
+        assert_eq!(styles[0].as_ref().unwrap().name, "Бетон В30");
+        assert_eq!(styles[1].as_ref().unwrap().name, "Бетон В30 стен");
     }
 
     #[test]

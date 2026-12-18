@@ -35,7 +35,7 @@ pub(super) fn axis_intersection(
 #[derive(Default)]
 pub struct Index {
     vertices: Vec<Point>,
-    path_tags: Vec<(usize, usize)>,
+    path_tags: Vec<(usize, usize, bool)>, // path, segment, eligible for midpoint
     edges: Vec<[Point; 2]>,
     points: HashMap<(i64, i64), Vec<usize>>,
     lines: HashMap<(i64, i64), Vec<usize>>,
@@ -60,11 +60,12 @@ impl Index {
             ..Default::default()
         };
         let mut unique = HashSet::new();
+        let key = |p: Point| ((p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64);
         for (node, &p) in d.nodes.iter().enumerate() {
             if !visible(d.node_layers.get(node).map_or("0", String::as_str)) {
                 continue;
             }
-            if unique.insert(((p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64)) {
+            if unique.insert(key(p)) {
                 let i = s.vertices.len();
                 s.vertices.push(p);
                 s.points.entry(s.key(p)).or_default().push(i);
@@ -81,12 +82,34 @@ impl Index {
             } else {
                 path.points.len().saturating_sub(1)
             };
+            // Imported arcs have many display chords. Only original straight
+            // segments are midpoint targets, including the closing polyline edge.
+            use super::model::Curve;
+            let lines_only = path.curves.iter().all(|c| matches!(c, Curve::Line(..)));
+            let mixed_lines = (!lines_only && path.curves.len() > 1).then(|| {
+                path.curves
+                    .iter()
+                    .filter_map(|c| match c {
+                        Curve::Line(a, b) => Some((key(*a), key(*b))),
+                        _ => None,
+                    })
+                    .collect::<HashSet<_>>()
+            });
             for i in 0..n {
                 let a = path.points[i];
                 let b = path.points[(i + 1) % path.points.len()];
                 let j = s.edges.len();
                 s.edges.push([a, b]);
-                s.path_tags.push((path_index, i));
+                let straight = if path.curves.is_empty() {
+                    // LINE or a flattened path without analytic curve metadata.
+                    n == 1 || (unique.contains(&key(a)) && unique.contains(&key(b)))
+                } else {
+                    lines_only
+                        || mixed_lines
+                            .as_ref()
+                            .is_some_and(|lines| lines.contains(&(key(a), key(b))))
+                };
+                s.path_tags.push((path_index, i, straight && a != b));
                 let lo = s.key([a[0].min(b[0]), a[1].min(b[1])]);
                 let hi = s.key([a[0].max(b[0]), a[1].max(b[1])]);
                 if (hi.0 as i128 - lo.0 as i128 + 1) * (hi.1 as i128 - lo.1 as i128 + 1) > 4096 {
@@ -107,7 +130,7 @@ impl Index {
         ids.extend(&self.large);
         ids.into_iter()
             .filter_map(|i| {
-                let &(path, segment) = self.path_tags.get(i)?;
+                let &(path, segment, _) = self.path_tags.get(i)?;
                 let [a, b] = self.edges[i];
                 let d = [b[0] - a[0], b[1] - a[1]];
                 let len = d[0] * d[0] + d[1] * d[1];
@@ -215,9 +238,33 @@ impl Index {
         &self,
         p: Point,
         radius: f64,
+        midpoint_only: bool,
     ) -> impl Iterator<Item = (usize, [Point; 2])> + '_ {
-        self.nearby_edge_ids(p, radius)
-            .filter_map(|i| Some((self.path_tags.get(i)?.0, self.edges[i])))
+        self.nearby_edge_ids(p, radius).filter_map(move |i| {
+            let &(path, _, straight) = self.path_tags.get(i)?;
+            (!midpoint_only || straight).then_some((path, self.edges[i]))
+        })
+    }
+    pub(super) fn midpoint(
+        &self,
+        p: Point,
+        scale: f64,
+        extra_edges: &[[Point; 2]],
+    ) -> Option<Snap> {
+        let radius = 12. / scale.max(1e-12);
+        self.nearby_path_edges(p, radius, true)
+            .map(|(_, edge)| edge)
+            .chain(extra_edges.iter().copied())
+            .filter_map(|[a, b]| {
+                let point = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let distance = (point[0] - p[0]).hypot(point[1] - p[1]);
+                (a != b && distance <= radius).then_some((distance, point))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, point)| Snap {
+                point,
+                kind: Kind::Node,
+            })
     }
     fn nearby_edge_ids(&self, p: Point, radius: f64) -> impl Iterator<Item = usize> {
         let mut ids = self.nearby(p, radius, &self.lines, self.edges.len());
@@ -299,6 +346,27 @@ impl Index {
 mod tests {
     use super::super::{import::Path2, source_dxf::Color};
     use super::*;
+    #[test]
+    fn cad_midpoints_include_closing_line_and_skip_arc_chords_and_hidden_layers() {
+        use super::super::model::Curve;
+        let [a, b, m, c] = [[0., 0.], [200., 0.], [300., 100.], [200., 200.]];
+        let drawing = Drawing {
+            paths: vec![Path2 {
+                layer: "CAD".into(),
+                points: vec![a, b, m, c],
+                curves: vec![Curve::Line(a, b), Curve::Arc([b, m, c]), Curve::Line(c, a)],
+                color: Color::Aci(1),
+                closed: true,
+            }],
+            ..Default::default()
+        };
+        let index = Index::new(&drawing);
+        assert_eq!(index.midpoint([101., 98.], 2., &[]).unwrap().point, [100., 100.]);
+        assert!(index.midpoint([250., 50.], 2., &[]).is_none());
+        assert!(Index::visible(&drawing, |_| false)
+            .midpoint([100., 0.], 2., &[])
+            .is_none());
+    }
     #[test]
     fn node_priority_and_line_projection_use_screen_radius() {
         let d = Drawing {

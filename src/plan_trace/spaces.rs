@@ -50,33 +50,6 @@ impl App {
             e.material.thickness_mm = h;
         }
     }
-    pub(super) fn space_button(&self, ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new("")
-                .min_size(egui::Vec2::splat(34.))
-                .selected(self.mode == Some(Kind::Space)),
-        );
-        let r = response.rect.shrink(7.);
-        let color = if enabled {
-            self.contour_color(Kind::Space)
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        let points = vec![
-            r.left_bottom(),
-            r.left_top(),
-            r.right_top(),
-            r.right_center(),
-            r.center(),
-            r.center_bottom(),
-        ];
-        ui.painter()
-            .add(egui::Shape::closed_line(points, Stroke::new(1.8, color)));
-        ui.painter()
-            .circle_filled(r.center() + egui::vec2(-3., -3.), 2., color);
-        response
-    }
 }
 
 #[cfg(test)]

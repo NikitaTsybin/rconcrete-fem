@@ -418,6 +418,7 @@ fn point_force_optional(
         let c = &cells[i];
         let l = c.triangle.barycentric(p);
         if l.iter().all(|v| *v >= -1e-8 && *v <= 1. + 1e-8) {
+            cut_forces::point(p, force);
             for j in 0..3 {
                 rhs[3 * c.nodes[j]] += force * l[j];
                 cut_forces::load(3 * c.nodes[j], force * l[j]);
@@ -782,6 +783,7 @@ pub fn solve_with_type(
         gravity,
         mesh_step_mm,
         element_type,
+        false,
     )
 }
 /// Application entry point: automatic gravity acts only in SelfWeight cases.
@@ -793,6 +795,27 @@ pub fn solve_load_cases(
     gravity: f64,
     mesh_step_mm: f64,
     element_type: ElementType,
+) -> Result<Results, String> {
+    solve_plate_cases(
+        mesh,
+        all,
+        materials,
+        cases,
+        gravity,
+        mesh_step_mm,
+        element_type,
+        false,
+    )
+}
+fn solve_plate_cases(
+    mesh: &Mesh,
+    all: &[Contour],
+    materials: &BTreeMap<u64, Material>,
+    cases: &[super::loads::LoadCase],
+    gravity: f64,
+    mesh_step_mm: f64,
+    element_type: ElementType,
+    independent_cuts: bool,
 ) -> Result<Results, String> {
     let ids = cases.iter().map(|c| c.id).collect::<Vec<_>>();
     let own = cases
@@ -809,6 +832,7 @@ pub fn solve_load_cases(
         gravity,
         mesh_step_mm,
         element_type,
+        independent_cuts,
     )
 }
 pub fn solve_with_support_height(
@@ -881,7 +905,16 @@ pub(super) fn solve_with_buckling(
             .iter()
             .any(|c| c.kind == Kind::Slab && c.placement.slab_rigid_z_mm != 0.)
     {
-        return solve_load_cases(mesh, all, materials, cases, g, step, kind);
+        return solve_plate_cases(
+            mesh,
+            all,
+            materials,
+            cases,
+            g,
+            step,
+            kind,
+            settings.independent_cuts,
+        );
     }
     if !g.is_finite() || g <= 0. || !step.is_finite() || step < 100. {
         return Err("Проверьте g и размер КЭ".into());
@@ -913,6 +946,7 @@ fn solve_internal(
     gravity: f64,
     mesh_step_mm: f64,
     element_type: ElementType,
+    independent_cuts: bool,
 ) -> Result<Results, String> {
     if !gravity.is_finite() || gravity <= 0. || !mesh_step_mm.is_finite() || mesh_step_mm < 100. {
         return Err("Проверьте g и размер КЭ".into());
@@ -944,10 +978,20 @@ fn solve_internal(
             gravity,
             mesh_step_mm,
             element_type,
+            independent_cuts,
         );
     }
     if element_type == ElementType::MindlinCr {
-        return mindlin_cr::solve(mesh, &cells, all, cases, self_weight, gravity, mesh_step_mm);
+        return mindlin_cr::solve(
+            mesh,
+            &cells,
+            all,
+            cases,
+            self_weight,
+            gravity,
+            mesh_step_mm,
+            independent_cuts,
+        );
     }
     let ndof = mesh.nodes.len() * 3;
     let fixed = mesh
@@ -1022,7 +1066,7 @@ fn solve_internal(
                 "Сборка вектора нагрузок: загружение {id}"
             ));
             crate::plan_trace::fem::progress::check_cancel()?;
-            cut_forces::begin(all, cells.len());
+            cut_forces::begin(all, cells.len(), independent_cuts);
             let (mut f, mut loads_kn_m2) =
                 load_vector(&cells, &index, all, id, gravity, step, ndof)?;
             if self_weight.contains(&id) {
@@ -1061,7 +1105,7 @@ fn solve_internal(
             crate::plan_trace::fem::progress::stage("Восстановление усилий и реакций");
             crate::plan_trace::fem::progress::check_cancel()?;
             let mut residual = f.iter().map(|v| -v).collect::<Vec<_>>();
-            let mut cuts = cut_forces::Collector::new(all);
+            let mut cuts = cut_forces::Collector::with_mode(all, independent_cuts);
             let mut moments = vec![];
             let mut shears = vec![];
             for (ci, c) in cells.iter().enumerate() {
@@ -1083,7 +1127,8 @@ fn solve_internal(
                         })
                         .collect();
                     let poly: Vec<_> = c.nodes.iter().map(|&n| mesh.nodes[n].xy).collect();
-                    cuts.add(
+                    cuts.add_cell(
+                        ci,
                         &poly,
                         c.nodes.iter().enumerate().map(|(i, &n)| {
                             (

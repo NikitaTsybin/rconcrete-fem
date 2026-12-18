@@ -1,5 +1,7 @@
 //! Element-side cut actions; coordinates mm, force kN, couples kN m.
 use super::*;
+#[path = "free_cuts.rs"]
+mod free_cuts;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Method {
     #[default]
@@ -113,19 +115,38 @@ struct Trace {
     enabled: bool,
     active: usize,
     loads: Vec<BTreeMap<usize, f64>>,
+    points: BTreeMap<usize, Vec<(Point, [f64; 3])>>,
+    record_points: bool,
 }
 thread_local! {static TRACE:std::cell::RefCell<Trace>=std::cell::RefCell::new(Trace::default());}
-pub(super) fn begin(all: &[Contour], count: usize) {
+pub(super) fn begin(all: &[Contour], count: usize, independent: bool) {
+    let enabled = all.iter().any(is_cut);
     TRACE.with(|t| {
         *t.borrow_mut() = Trace {
-            enabled: all.iter().any(is_cut),
+            enabled,
             active: 0,
             loads: vec![BTreeMap::new(); count],
+            points: BTreeMap::new(),
+            record_points: independent && enabled,
         }
     });
 }
 pub(super) fn active(i: usize) {
     TRACE.with(|t| t.borrow_mut().active = i);
+}
+// Signed contribution to the plate element's Ku - f in the cut convention.
+// Record the actual location before scattering to the shape functions.
+pub(super) fn point(p_m: Point, downward_kn: f64) {
+    point_action(p_m.map(|v| v * 1000.), [-downward_kn, 0., 0.]);
+}
+pub(super) fn point_action(p_mm: Point, action: [f64; 3]) {
+    TRACE.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.record_points && action != [0.; 3] {
+            let i = t.active;
+            t.points.entry(i).or_default().push((p_mm, action));
+        }
+    });
 }
 pub(super) fn record_interface_loads() {
     TRACE.with(|t| t.borrow_mut().enabled = true);
@@ -242,6 +263,7 @@ fn boundary(p: Point, poly: &[Point]) -> bool {
         })
 }
 pub(super) struct Collector {
+    free: Option<free_cuts::Cuts>,
     cells: Vec<super::edge_actions::Cell>,
     direct: Vec<Option<Result<Vec<[f64; 3]>, String>>>,
     face_reference: Vec<Vec<[[f64; 3]; 2]>>,
@@ -255,8 +277,13 @@ pub(super) struct Collector {
     )>,
 }
 impl Collector {
+    #[cfg(test)]
     pub fn new(all: &[Contour]) -> Self {
+        Self::with_mode(all, false)
+    }
+    pub fn with_mode(all: &[Contour], independent: bool) -> Self {
         Self {
+            free: independent.then(|| free_cuts::Cuts::new(all)),
             cells: vec![],
             direct: vec![],
             face_reference: vec![],
@@ -267,7 +294,7 @@ impl Collector {
                 .collect(),
             regions: all
                 .iter()
-                .filter(|c| is_cut(c))
+                .filter(|c| !independent && is_cut(c))
                 .map(|c| {
                     let mut center = [0.; 2];
                     let mut length = 0.;
@@ -322,7 +349,20 @@ impl Collector {
                 .collect(),
         }
     }
+    #[cfg(test)]
     pub fn add(&mut self, poly: &[Point], actions: impl IntoIterator<Item = (Point, [f64; 3])>) {
+        self.add_cell(self.cells.len(), poly, actions);
+    }
+    pub fn add_cell(
+        &mut self,
+        index: usize,
+        poly: &[Point],
+        actions: impl IntoIterator<Item = (Point, [f64; 3])>,
+    ) {
+        if let Some(free) = &mut self.free {
+            free.start(index, poly, actions);
+            return;
+        }
         let actions: Vec<_> = actions.into_iter().collect();
         self.direct.push(None);
         self.face_reference.push(vec![]);
@@ -380,6 +420,10 @@ impl Collector {
         mut sample: impl FnMut(Point) -> Option<([f64; 3], [f64; 2])>,
         kirchhoff: bool,
     ) {
+        if let Some(free) = &mut self.free {
+            free.integrate(&mut sample, kirchhoff);
+            return;
+        }
         if let (Some(cell), Some(out)) = (self.cells.last(), self.direct.last_mut()) {
             let touches = self.regions.iter().any(|(_, _, _, r, _)| {
                 r.edge_forces
@@ -418,9 +462,14 @@ impl Collector {
         }
     }
     pub fn enabled(&self) -> bool {
-        !self.regions.is_empty()
+        self.free
+            .as_ref()
+            .map_or(!self.regions.is_empty(), |cuts| !cuts.is_empty())
     }
     pub fn finish(mut self) -> BTreeMap<u64, CutResult> {
+        if let Some(free) = self.free.take() {
+            return free.finish();
+        }
         if !self.edge_regions.is_empty() {
             let recovery = super::edge_actions::Recovery::nodal_sources(&self.cells);
             let faces = super::edge_actions::Recovery::faces(&self.cells, &self.face_reference);
@@ -619,6 +668,114 @@ mod tests {
             cut,
         ]
     }
+    #[test]
+    fn independent_cut_inside_one_quad_distinguishes_field_and_area_balance() {
+        let all = [contour(
+            4,
+            Kind::Punching,
+            vec![[100., 200.], [500., 200.], [500., 600.], [100., 600.]],
+        )];
+        let poly = [[0., 0.], [1000., 0.], [1000., 1000.], [0., 1000.]];
+        begin(&all, 1, true);
+        let mut cuts = Collector::with_mode(&all, true);
+        cuts.add_cell(0, &poly, poly.map(|p| (p, [-2.5, 0., 0.])));
+        // Synthetic Qx = x (in metres). Integral of div Q = area.
+        cuts.direct_fields(|p| Some(([0.; 3], [p[0] / 1000., 0.])), false);
+        let mut result = cuts.finish().remove(&4).unwrap();
+        assert!(result.diagnostic.is_empty(), "{result:?}");
+        assert!((result.force + 1.6).abs() < 1e-7);
+        assert!(result.mx.abs() < 1e-7 && result.my.abs() < 1e-7);
+        result.select_method(Method::ElementEdges);
+        assert!((result.force - 0.16).abs() < 1e-10);
+        result.select_edges(&[1]);
+        assert!((result.force + 0.04).abs() < 1e-10);
+    }
+
+    #[test]
+    fn independent_cut_locates_point_before_nodal_scatter() {
+        let all = [contour(
+            4,
+            Kind::Punching,
+            vec![[100., 200.], [500., 200.], [500., 600.], [100., 600.]],
+        )];
+        let poly = [[0., 0.], [1000., 0.], [1000., 1000.], [0., 1000.]];
+        begin(&all, 1, true);
+        active(0);
+        point([0.4, 0.3], 10.);
+        point([0.6, 0.7], 10.);
+        let mut cuts = Collector::with_mode(&all, true);
+        // Two symmetric loads share one cell. Only one is inside the cut.
+        cuts.add_cell(0, &poly, poly.map(|p| (p, [-5., 0., 0.])));
+        cuts.direct_fields(|_| Some(([0.; 3], [0.; 2])), false);
+        let r = cuts.finish().remove(&4).unwrap();
+        assert!(r.diagnostic.is_empty(), "{r:?}");
+        assert!((r.force + 10.).abs() < 1e-9);
+        assert!((r.mx + 1.).abs() < 1e-9 && (r.my + 1.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn independent_cut_counts_coincident_edge_once_and_reports_incomplete_coverage() {
+        let all = [
+            contour(
+                4,
+                Kind::Punching,
+                vec![[500., 800.], [500., 200.], [100., 200.], [100., 800.]],
+            ),
+            contour(
+                5,
+                Kind::Punching,
+                vec![[700., 200.], [1100., 200.], [1100., 800.], [700., 800.]],
+            ),
+        ];
+        begin(&all, 2, true);
+        let mut cuts = Collector::with_mode(&all, true);
+        for (i, x) in [0., 500.].into_iter().enumerate() {
+            let poly = [[x, 0.], [x + 500., 0.], [x + 500., 1000.], [x, 1000.]];
+            cuts.add_cell(i, &poly, poly.map(|p| (p, [0.; 3])));
+            cuts.direct_fields(|_| Some(([0.; 3], [1. + i as f64, 0.])), false);
+        }
+        let out = cuts.finish();
+        assert!(out[&4].diagnostic.is_empty(), "{:?}", out[&4]);
+        assert!((out[&4].direct_edges[0].force - 0.6).abs() < 1e-10);
+        assert!(!out[&5].diagnostic.is_empty());
+        assert!(out[&5].edge_forces.is_empty());
+    }
+
+    #[test]
+    fn independent_cut_balances_eccentric_point_without_any_fitted_mesh_edges() {
+        let mut all = fixture();
+        let cut = all.last_mut().unwrap();
+        cut.kind = Kind::Punching;
+        cut.points = vec![[913., 837.], [3087., 837.], [3087., 3163.], [913., 3163.]];
+        let mesh = super::super::super::meshing::generate(&all[..3], 500.).unwrap();
+        for enabled in [false, true] {
+            let settings = shell::Settings {
+                enabled,
+                height_mm: 1000.,
+                independent_cuts: true,
+                ..Default::default()
+            };
+            let solution = solve_with_support_height(
+                &mesh,
+                &all,
+                &BTreeMap::from([(1, Material::default())]),
+                &[super::super::super::loads::LoadCase::new(1)],
+                10.,
+                500.,
+                ElementType::Mindlin,
+                &settings,
+            )
+            .unwrap();
+            let r = &solution.cases[0].punching[&4];
+            assert!(r.diagnostic.is_empty(), "{r:?}");
+            assert!((r.force + 100.).abs() < 1e-4, "{r:?}");
+            assert!(
+                (r.mx - 20.).abs() < 1e-3 && (r.my + 50.).abs() < 1e-3,
+                "{r:?}"
+            );
+        }
+    }
+
     #[test]
     fn algorithm_switch_uses_both_cached_edge_sets_and_keeps_masks() {
         let edge = EdgeForce {

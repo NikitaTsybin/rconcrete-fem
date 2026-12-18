@@ -1,5 +1,6 @@
 //! Geometric pilot: U-shaped control lines at free ends of open wall axes.
 use super::*;
+use std::collections::BTreeSet;
 const TAG: &str = "Продавливание: торец";
 #[derive(Clone, Copy)]
 pub(super) enum SlabSide {
@@ -38,14 +39,19 @@ impl App {
             .flatten()
         {
             for case in &mut results.cases {
-                for c in self.contours.iter().filter(|c| c.kind == Kind::Punching) {
+                for c in self.contours.iter().filter(|c| {
+                    c.kind == Kind::Punching
+                        || (self.support_height.independent_cuts && is_punching(c))
+                }) {
                     if let Some(r) = case.punching.get_mut(&c.id) {
                         let inactive = c
                             .refinement
                             .as_ref()
                             .map_or(&[][..], |r| r.inactive_edges.as_slice());
                         changed |= r.select_method(self.summation_method);
-                        changed |= r.select_edges(inactive);
+                        if c.kind == Kind::Punching {
+                            changed |= r.select_edges(inactive);
+                        }
                     }
                 }
             }
@@ -57,29 +63,49 @@ impl App {
             self.invalidate_scene_buffers();
         }
     }
-    pub(super) fn punching_edge_buttons(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        if self.mode.is_some() || self.drag.is_some() || self.spatial.enabled {
+    pub(super) fn punching_edge_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        project: impl Fn(Point, f64) -> Option<Pos2>,
+    ) {
+        if self.mode.is_some()
+            || self.drag.is_some()
+            || self.scaling_op.is_some()
+            || self.clipboard_op.is_some()
+            || self.property_copy.is_some()
+            || (self.selected.is_none() && self.selection_ids.is_empty())
+        {
             return;
         }
         let mut toggle = None;
-        for c in self
-            .contours
-            .iter()
-            .filter(|c| is_punching(c) && self.is_selected(c.id) && self.contour_visible(c))
-        {
+        for c in self.contours.iter().filter(|c| {
+            c.kind == Kind::Punching && self.is_selected(c.id) && self.contour_visible(c)
+        }) {
+            let z = self.source_heights(c)[0];
             let working = super::super::fem::cut_forces::control_edges(c, &self.contours);
             for i in 0..c.points.len() {
                 let a = c.points[i];
                 let b = c.points[(i + 1) % c.points.len()];
-                let center = self
-                    .camera
-                    .screen([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], rect);
-                if !rect.contains(center) {
+                // A wall can obscure just the midpoint of the closing edge.
+                let anchor = |t: f64| {
+                    let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                    project(p, z).filter(|at| rect.contains(*at))
+                };
+                let positions: &[f64] = if self.spatial.enabled {
+                    &[0.5, 0.25, 0.75]
+                } else {
+                    &[0.5]
+                };
+                let Some(center) = positions.iter().copied().find_map(anchor) else {
                     continue;
-                }
+                };
                 let enabled = working.contains(&[a, b]);
                 egui::Area::new(egui::Id::unique(("punching_edge", c.id, i)))
                     .order(egui::Order::Foreground)
+                    .movable(false)
+                    .default_size(egui::vec2(20., 20.))
+                    .constrain_to(rect)
                     .fixed_pos(center + egui::vec2(10., 10.))
                     .show(ui.ctx(), |ui| {
                         let (r, response) =
@@ -212,16 +238,23 @@ impl App {
             .default_open(false)
             .show(ui, |ui| {
                 let previous = self.summation_method;
+                use super::super::fem::cut_forces::Method;
+                let independent = self.support_height.independent_cuts;
+                let label = |method: Method| match (independent, method) {
+                    (true, Method::NodalEquilibrium) => "С поправкой по балансу",
+                    (true, Method::ElementEdges) => "Прямое интегрирование",
+                    (false, _) => method.label(),
+                };
                 egui::ComboBox::from_id_salt("summation_method")
-                    .selected_text(self.summation_method.label())
+                    .selected_text(label(self.summation_method))
                     .show_ui(ui, |ui| {
-                        for method in [
-                            super::super::fem::cut_forces::Method::NodalEquilibrium,
-                            super::super::fem::cut_forces::Method::ElementEdges,
-                        ] {
-                            ui.selectable_value(&mut self.summation_method, method, method.label());
+                        for method in [Method::NodalEquilibrium, Method::ElementEdges] {
+                            ui.selectable_value(&mut self.summation_method, method, label(method));
                         }
                     });
+                if independent {
+                    ui.small("Эксперимент. Баланс учитывает весь замкнутый контур. Усилия отдельных сторон приближённые.");
+                }
                 if previous != self.summation_method {
                     self.refresh_summation_results();
                 }
@@ -648,16 +681,40 @@ impl App {
             format!("Созданы замкнутые области вокруг колонны: {count}. Перестройте сетку.");
     }
 
-    pub(super) fn generate_punching_contours(&mut self, support: Option<u64>, side: SlabSide) {
+    pub(super) fn punching_targets(&self) -> BTreeSet<u64> {
+        // A context click can hit another object, or nothing at all.
+        let mut targets: BTreeSet<_> = self
+            .contours
+            .iter()
+            .filter(|c| c.kind == Kind::Support && self.is_selected(c.id) && self.selectable(c))
+            .map(|c| c.id)
+            .collect();
+        if targets.is_empty() {
+            targets.extend(self.support_menu_target.filter(|&id| {
+                self.contours.iter().any(|c| {
+                    c.id == id
+                        && matches!(c.kind, Kind::Support | Kind::Column)
+                        && self.selectable(c)
+                })
+            }));
+        }
+        targets
+    }
+
+    pub(super) fn generate_punching_contours(&mut self, supports: &BTreeSet<u64>, side: SlabSide) {
         if self.input_locked {
             self.status = "Снимите блокировку исходных данных".into();
             return;
         }
-        if let Some(id) = support.filter(|id| {
-            self.contours
+        let Some(&id) = supports.first() else {
+            return;
+        };
+        if supports.len() == 1
+            && self
+                .contours
                 .iter()
-                .any(|c| c.id == *id && c.kind == Kind::Column)
-        }) {
+                .any(|c| c.id == id && c.kind == Kind::Column)
+        {
             self.generate_column_punching_contours(id, side);
             return;
         }
@@ -666,7 +723,7 @@ impl App {
         let mut generated = vec![];
         let mut skipped = 0;
         for wall in self.contours.iter().filter(|c| {
-            c.kind == Kind::Support && !c.closed() && support.is_none_or(|id| c.id == id)
+            c.kind == Kind::Support && !c.closed() && supports.contains(&c.id)
         }) {
             if wall.points.len() < 2 {
                 continue;
@@ -813,15 +870,12 @@ impl App {
                 }
             }
         }
-        if support.is_some() && generated.is_empty() {
-            self.status = "Для этой опоры не найдены свободные торцы внутри плиты с допустимой рабочей высотой".into();
+        if generated.is_empty() {
+            self.status = "У выбранных стен нет свободных торцов внутри плиты с допустимой рабочей высотой".into();
             return;
         }
         self.history.push(self.contours.clone());
         self.clear_mesh();
-        if support.is_none() {
-            self.contours.retain(|c| !is_punching(c));
-        }
         for c in &mut generated {
             c.kind = Kind::Auxiliary;
             let active = super::super::fem::cut_forces::control_edges(c, &self.contours);

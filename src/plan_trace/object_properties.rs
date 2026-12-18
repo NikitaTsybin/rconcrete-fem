@@ -1,12 +1,14 @@
 //! Common and category-specific properties of the current selection.
 use super::*;
+#[path = "element_table.rs"]
+pub(super) mod element_table;
 use crate::plan_trace::{
     model::{LevelAnchor, LevelRef},
     stiffness::Family,
     underlay::Transform,
 };
 use std::collections::BTreeSet;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub(super) enum Item {
     Contour(u64),
     Underlay(u64),
@@ -22,11 +24,22 @@ impl Item {
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    // A tree lookup must not replace or extend the scene selection.
+    tree_target: Option<(Item, u64)>,
     category: String,
     undo: BTreeMap<usize, Snapshot>,
+    ground_removals: BTreeMap<usize, soil_settings::RemovedGround>,
     last_edit: Option<(egui::Id, usize)>,
     indices: BTreeMap<u64, usize>,
     floor_copies: Option<FloorCopies>,
+}
+impl State {
+    pub(super) fn follow_selection(&mut self) {
+        if self.tree_target.take().is_some() {
+            self.last_edit = None;
+            self.floor_copies = None;
+        }
+    }
 }
 struct FloorCopies {
     ids: Vec<u64>,
@@ -108,6 +121,7 @@ fn floor_copy_range_uses_row_order_and_keeps_one_storey() {
 }
 struct Snapshot {
     load_edit: Option<rconcrete_egui_data_editor::controlled::Batch>,
+    element_edit: Option<(Kind, rconcrete_egui_data_editor::controlled::Batch)>,
     spaces: spaces::Data,
     wind: Option<wind::UndoState>,
     transfer: Option<LoadDefinitions>,
@@ -172,9 +186,12 @@ pub(super) enum Change {
     UnderlayView(Option<u64>),
     Stiffness(u64),
     Thickness(f64),
+    PhysicalAnchor(model::PhysicalAnchor),
+    PhysicalOffset(f64),
     Material(u64),
     Design(u64),
     MeshSize(f64),
+    RegionSize(f64),
     ColumnSubdivide(bool),
     ColumnAngle(f64),
     ColumnCoordinate(usize, f64),
@@ -281,6 +298,7 @@ impl App {
     fn property_snapshot(&self, keep_mesh: bool) -> Snapshot {
         Snapshot {
             load_edit: None,
+            element_edit: None,
             spaces: self.spaces.data.clone(),
             wind: None,
             transfer: None,
@@ -305,6 +323,27 @@ impl App {
     }
     pub(super) fn push_contour_metadata_undo(&mut self) {
         self.push_property_snapshot(self.property_snapshot(true));
+    }
+    pub(super) fn push_ground_removal(&mut self, removed: soil_settings::RemovedGround) {
+        self.properties.ground_removals.insert(self.history.len(), removed);
+        // Reserve the normal undo position without copying the entire building.
+        self.history.push(Vec::new());
+        self.properties.last_edit = None;
+    }
+    pub(super) fn undo_ground_removal(&mut self) -> bool {
+        let Some(index) = self.history.len().checked_sub(1) else { return false };
+        if !self.properties.ground_removals.contains_key(&index) {
+            return false;
+        }
+        if self.soil_progress_status().is_some() {
+            self.status = "Дождитесь завершения расчёта основания.".into();
+            return true;
+        }
+        let removed = self.properties.ground_removals.remove(&index).unwrap();
+        self.history.pop();
+        self.properties.last_edit = None;
+        self.restore_ground(removed);
+        true
     }
     pub(super) fn remove_unused_sections(&mut self, ids: &BTreeSet<u64>) -> usize {
         let used = self.used_section_ids();
@@ -337,6 +376,15 @@ impl App {
             active_combination: self.active_combination,
         });
         self.push_property_snapshot(snapshot);
+    }
+    pub(super) fn transfer_undo_case(&self, index: usize) -> Option<u64> {
+        let transfer = self.properties.undo.get(&index)?.transfer.as_ref()?;
+        let id = self.load_cases.last()?.id;
+        self.analysis_input
+            .as_ref()?
+            .transferred_case(id)
+            .then_some(id)
+            .filter(|_| self.load_cases.len() == transfer.cases.len() + 1)
     }
     pub(super) fn push_space_types_undo(&mut self) {
         let snapshot = self.property_snapshot(true);
@@ -721,7 +769,40 @@ impl App {
             Item::Dimension(_) => None,
         }
     }
+    pub(super) fn inspect_tree_item(&mut self, item: Item) {
+        self.properties.tree_target = Some((item, self.fe_selection.pick_revision));
+        self.properties.last_edit = None;
+        self.properties.floor_copies = None;
+        self.properties.category.clear();
+        self.properties.open = true;
+        self.fe_properties.open = false;
+    }
+
+    pub(super) fn sync_property_target(&mut self) {
+        if !self.properties.open {
+            self.properties.follow_selection();
+            return;
+        }
+        if let Some((item, revision)) = self.properties.tree_target {
+            let exists = match item {
+                Item::Contour(id) => self.property_contour(id).is_some(),
+                Item::Underlay(id) => self.underlays.iter().any(|u| u.id == id),
+                Item::Dimension(id) => self.measurements.items.iter().any(|m| m.id == id),
+            };
+            if exists && revision == self.fe_selection.pick_revision {
+                return;
+            }
+            self.properties.follow_selection();
+        }
+        if !self.fe_selection.items.is_empty() {
+            self.open_properties_window();
+        }
+    }
+
     fn property_items(&self) -> Vec<Item> {
+        if let Some((item, _)) = self.properties.tree_target {
+            return vec![item];
+        }
         self.contours
             .iter()
             .filter(|c| self.is_selected(c.id))
@@ -747,13 +828,10 @@ impl App {
     fn property_category(&self, item: Item) -> String {
         match item {
             Item::Contour(id) => self.property_contour(id).unwrap().kind.label().into(),
-            Item::Underlay(id) => if matches!(
-                self.underlays.iter().find(|u| u.id == id).unwrap().data,
-                crate::plan_trace::underlay::Data::Dxf(_)
-            ) {
-                "Подложки DXF"
-            } else {
-                "Подложки PDF"
+            Item::Underlay(id) => match &self.underlays.iter().find(|u| u.id == id).unwrap().data {
+                crate::plan_trace::underlay::Data::Dxf(_) => "Подложки DXF",
+                crate::plan_trace::underlay::Data::Pdf { .. } => "Подложки PDF",
+                crate::plan_trace::underlay::Data::Image(_) => "Изображения",
             }
             .into(),
             Item::Dimension(_) => "Размеры".into(),
@@ -902,9 +980,7 @@ impl App {
                 let Item::Underlay(id) = *item else {
                     return;
                 };
-                let Some(index) = self.underlays.iter().position(|u| {
-                    u.id == id && matches!(u.data, crate::plan_trace::underlay::Data::Pdf { .. })
-                }) else {
+                let Some(index) = self.underlays.iter().position(|u| u.id == id && u.data.is_sheet()) else {
                     return;
                 };
                 if self.underlays[index].transparency != value {
@@ -981,6 +1057,28 @@ impl App {
         }
         if let Change::MeshSize(v) = change {
             if !v.is_finite() || v != 0. && !(100. ..=1e6).contains(&v) {
+                return;
+            }
+        }
+        if let Change::RegionSize(size) = change {
+            if !(100. ..=1e6).contains(&size) {
+                return;
+            }
+            let mut changed = false;
+            for item in items {
+                let Item::Contour(id) = *item else {
+                    return;
+                };
+                let Some(region) = self
+                    .property_contour(id)
+                    .filter(|c| c.kind == Kind::MeshRegion)
+                    .and_then(|c| c.refinement.as_ref())
+                else {
+                    return;
+                };
+                changed |= region.size != size;
+            }
+            if !changed {
                 return;
             }
         }
@@ -1162,6 +1260,19 @@ impl App {
                 return;
             }
         }
+        if matches!(
+            change,
+            Change::PhysicalAnchor(_) | Change::PhysicalOffset(_)
+        ) {
+            if matches!(change, Change::PhysicalOffset(mm) if !mm.is_finite() || mm.abs() > 1e6) {
+                self.status = "Смещение физики должно быть в пределах ±1000000 мм".into();
+                return;
+            }
+            if !items.iter().all(|item| matches!(item, Item::Contour(id)
+                if self.property_contour(*id).is_some_and(|c| matches!(c.kind, Kind::Slab | Kind::Support)))) {
+                return;
+            }
+        }
         if let Change::Thickness(h) = change {
             if !h.is_finite() || h<=0. || items.iter().any(|item| !matches!(item,Item::Contour(id) if self.property_contour(*id).is_some_and(|c|matches!(c.kind,Kind::Slab|Kind::Support)))) {
                 self.status="Толщина плиты или стены должна быть положительной".into();
@@ -1252,6 +1363,8 @@ impl App {
             change,
             Change::MovementLock(_)
                 | Change::ReceivesWind(_)
+                | Change::PhysicalAnchor(_)
+                | Change::PhysicalOffset(_)
                 | Change::SpaceType(_)
                 | Change::SpaceTypeId(_)
         ) {
@@ -1348,6 +1461,8 @@ impl App {
                     c.placement.space_type.clear();
                 }
                 Change::ReceivesWind(enabled) => c.placement.receives_wind = *enabled,
+                Change::PhysicalAnchor(anchor) => c.placement.physical_anchor = *anchor,
+                Change::PhysicalOffset(mm) => c.placement.physical_offset_mm = *mm,
                 Change::WallRigidZones(enabled) => {
                     if c.kind == Kind::Support {
                         c.placement.wall_rigid_zones = *enabled;
@@ -1428,6 +1543,11 @@ impl App {
                     }
                 }
                 Change::MeshSize(value) => c.mesh_size_mm = *value,
+                Change::RegionSize(value) => {
+                    if let Some(region) = &mut c.refinement {
+                        region.size = *value;
+                    }
+                }
                 Change::ColumnSubdivide(enabled) => c.placement.column_subdivide = *enabled,
                 Change::ColumnAngle(angle) => c.column_angle = *angle,
                 Change::ColumnCoordinate(axis, value) => {
@@ -1534,7 +1654,12 @@ impl App {
     }
 
     fn refresh_property_values(&mut self, change: &Change) {
-        if matches!(change, Change::RestraintDof(..)) {
+        if matches!(
+            change,
+            Change::PhysicalAnchor(_) | Change::PhysicalOffset(_)
+        ) {
+            self.spatial.cache_reset();
+        } else if matches!(change, Change::RestraintDof(..)) {
             self.poll_analysis();
             self.alternative_cache = Default::default();
             self.spatial.cache_reset();
@@ -1657,9 +1782,7 @@ impl App {
     }
     pub(super) fn object_properties_window(&mut self, ctx: &egui::Context) {
         use super::inspector_dock::Inspector;
-        if self.properties.open && !self.fe_selection.items.is_empty() {
-            self.open_properties_window();
-        }
+        self.sync_property_target();
         if !self.properties.open {
             self.properties.floor_copies = None;
             return;
@@ -1691,6 +1814,7 @@ impl App {
             self.property_floor_copies_window(ctx);
         } else {
             self.properties.floor_copies = None;
+            self.properties.follow_selection();
         }
     }
 
@@ -1702,6 +1826,22 @@ impl App {
             .map(|(i, c)| (c.id, i))
             .collect();
         let items = self.property_items();
+        if let Some((item, _)) = self.properties.tree_target {
+            let label = match item {
+                Item::Contour(id) => format!("{} · № {id}", self.property_category(item)),
+                Item::Underlay(id) => format!("Подложка · № {id}"),
+                Item::Dimension(id) => format!("Размер · № {id}"),
+            };
+            ui.horizontal(|ui| {
+                ui.strong(label);
+                if ui.small_button("К выделению").clicked() {
+                    self.properties.follow_selection();
+                }
+            });
+            if self.properties.tree_target.is_none() {
+                return;
+            }
+        }
         let mut groups = BTreeMap::<String, Vec<Item>>::new();
         for &item in &items {
             groups
@@ -2002,7 +2142,8 @@ impl App {
             }
             ui.end_row();
         }
-        if items.iter().all(|item|matches!(item, Item::Underlay(id) if self.underlays.iter().any(|u|u.id==*id && matches!(u.data,crate::plan_trace::underlay::Data::Pdf{..})))) {
+        if items.iter().all(|item| matches!(item, Item::Underlay(id)
+            if self.underlays.iter().any(|u| u.id == *id && u.data.is_sheet()))) {
             ui.label("Прозрачность, %");
             let shared=common(items.iter().filter_map(|item|match item {Item::Underlay(id)=>self.underlays.iter().find(|u|u.id==*id).map(|u|u.transparency),_=>None}));
             let mut value=shared.unwrap_or(0.) as f64*100.;
@@ -2034,7 +2175,7 @@ impl App {
         let can_move = items
             .iter()
             .all(|item| !matches!(item, Item::Contour(id) if locked.contains(id)));
-        ui.push_id((&ids,general,specific),|ui|{
+        ui.push_id((items,general,specific),|ui|{
             let editable=self.property_editable(items);let mut patches=vec![];
             let mut finished_offset_edits = vec![];
             ui.add_enabled_ui(editable,|ui|{
@@ -2239,6 +2380,35 @@ impl App {
                                     patches.push((Change::Thickness(h),id));
                                 }
                                 ui.end_row();
+                                if let Some(kind) = common(contours.iter().map(|c| c.kind)) {
+                                    use model::PhysicalAnchor::{Center, NegativeFace, PositiveFace};
+                                    let (choices, hint) = if kind == Kind::Slab {
+                                        ([(Center, "По центру"), (PositiveFace, "По верхней"), (NegativeFace, "По нижней")],
+                                         "Только для объёма плиты. Положительное смещение направлено вверх. Учитывается жёсткая вставка Z.")
+                                    } else {
+                                        ([(Center, "По центру"), (NegativeFace, "По внутренней"), (PositiveFace, "По внешней")],
+                                         "Только для объёма стены. Положительное смещение направлено наружу. У открытой стены внутренняя сторона слева по ходу построения, у замкнутой — внутри контура.")
+                                    };
+                                    ui.label("Привязка физики").on_hover_text(hint);
+                                    let shared = common(contours.iter().map(|c| c.placement.physical_anchor));
+                                    let mut value = shared;
+                                    let label = choices.iter().find(|(a,_)| Some(*a) == shared).map_or("Различные", |(_,s)| *s);
+                                    let response = egui::ComboBox::from_id_salt("physical_anchor").selected_text(label).show_ui(ui, |ui| {
+                                        for (anchor, text) in choices {
+                                            ui.selectable_value(&mut value, Some(anchor), text);
+                                        }
+                                    }).response.on_hover_text(hint);
+                                    if let Some(anchor) = value.filter(|_| value != shared) {
+                                        patches.push((Change::PhysicalAnchor(anchor), response.id));
+                                    }
+                                    ui.end_row();
+                                    ui.label("Смещение физики, мм").on_hover_text(hint);
+                                    let value = common(contours.iter().map(|c| c.placement.physical_offset_mm));
+                                    if let Some((mm,id)) = column_number_edit(ui,"physical_offset",value,3,true,hint) {
+                                        patches.push((Change::PhysicalOffset(mm),id));
+                                    }
+                                    ui.end_row();
+                                }
                             } else if contours.iter().all(|c|matches!(c.kind,Kind::Beam|Kind::Column)){
                             ui.label("Сечение");
                             let kinds=common(contours.iter().map(|c|family(c.kind).unwrap().section_family()));
@@ -2327,6 +2497,22 @@ impl App {
                             let response=ui.add(egui::Checkbox::without_text(&mut value).indeterminate(shared.is_none()))
                                 .on_hover_text("Равномерно делить колонну по размеру КЭ. Узлы сопряжений и приложения сил сохраняются независимо от этой галочки.");
                             if response.changed(){patches.push((Change::ColumnSubdivide(value),response.id));}ui.end_row();
+                        }
+                        if specific && contours.iter().all(|c| c.kind == Kind::MeshRegion) {
+                            ui.label("Размер КЭ, мм");
+                            let shared = common(contours.iter().filter_map(|c| c.refinement.as_ref().map(|r| r.size)));
+                            let mut size = shared.unwrap_or(self.mesh_size);
+                            let mut field = egui::DragValue::new(&mut size)
+                                .range(100. ..=1e6).speed(10.).update_while_editing(false);
+                            if shared.is_none() {
+                                field = field.custom_formatter(|_, _| "Различные".into());
+                            }
+                            let response = ui.add(field)
+                                .on_hover_text("Локальный шаг сетки внутри области плиты, от 100 мм.");
+                            if response.changed() {
+                                patches.push((Change::RegionSize(size), response.id));
+                            }
+                            ui.end_row();
                         }
                         if contours.iter().all(|c| matches!(c.kind,Kind::Slab|Kind::Support|Kind::Beam|Kind::Column)) {
                             ui.label("Размер КЭ, мм");
@@ -2575,6 +2761,46 @@ fn level_ref_read(c: &Contour, slot: usize) -> &LevelRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_positions_are_saved_and_undoable_without_changing_mesh_input() {
+        let mut app = App::default();
+        app.contours = vec![c(1, Kind::Support), c(2, Kind::Support), c(3, Kind::Slab)];
+        let before = app.contours.clone();
+        app.mesh_input = before.clone();
+        let walls = [Item::Contour(1), Item::Contour(2)];
+        let anchor = model::PhysicalAnchor::NegativeFace;
+        app.property_apply(
+            &walls,
+            Change::PhysicalAnchor(anchor),
+            egui::Id::unique("wall_anchor"),
+        );
+        app.property_apply(
+            &walls,
+            Change::PhysicalOffset(-35.),
+            egui::Id::unique("wall_offset"),
+        );
+        app.property_apply(
+            &walls,
+            Change::PhysicalOffset(f64::NAN),
+            egui::Id::unique("invalid"),
+        );
+        for wall in &app.contours[..2] {
+            assert_eq!(wall.placement.physical_anchor, anchor);
+            assert_eq!(wall.placement.physical_offset_mm, -35.);
+            let saved = serde_json::to_vec(wall).unwrap();
+            assert_eq!(&serde_json::from_slice::<Contour>(&saved).unwrap(), wall);
+        }
+        assert_eq!(app.contours[2], before[2]);
+        assert!(model::same_mesh_input(&before, &app.contours));
+        assert_eq!(app.mesh_input, before);
+        assert!(app.undo_contour_edit());
+        assert_eq!(app.contours[0].placement.physical_offset_mm, 0.);
+        assert_eq!(app.contours[0].placement.physical_anchor, anchor);
+        assert!(app.undo_contour_edit());
+        assert_eq!(app.contours, before);
+        assert_eq!(app.mesh_input, before);
+    }
+
     #[test]
     fn wall_rigid_zone_property_is_individual_saved_and_undoable() {
         let mut app = App::default();

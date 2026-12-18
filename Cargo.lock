@@ -2133,6 +2133,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2505,13 +2507,14 @@ dependencies = [
  "geo",
  "glam",
  "hayro",
+ "image",
  "kurbo",
  "lir_asp_parser",
  "lir_binary_writer",
  "lopdf",
  "lyon_tessellation",
- "mini_fem_dwg_reader",
  "plaxis_offline_writer",
+ "rconcrete-dwg",
  "rconcrete-egui-data-editor-038",
  "rfd",
  "robust",
@@ -2522,10 +2525,6 @@ dependencies = [
  "web-time",
  "zip",
 ]
-
-[[package]]
-name = "mini_fem_dwg_reader"
-version = "0.1.0"
 
 [[package]]
 name = "miniz_oxide"
@@ -3595,6 +3594,11 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
 ]
+
+[[package]]
+name = "rconcrete-dwg"
+version = "0.3.0"
+source = "git+https://github.com/NikitaTsybin/rconcrete-dwg.git?rev=0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f#0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f"
 
 [[package]]
 name = "rconcrete-egui-data-editor-038"

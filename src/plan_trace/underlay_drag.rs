@@ -16,7 +16,7 @@ pub(super) struct Change {
     replaced: Option<(Drawing, BTreeMap<String, LayerStyle>)>,
 }
 pub(super) struct Drag {
-    before: Change,
+    pub(super) before: Change,
     anchor: Point,
     corner: Option<usize>,
     bounds: [Point; 4],

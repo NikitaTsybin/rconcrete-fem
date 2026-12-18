@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum KindLabel {
+    Metric,
     Element,
     Node,
 }
@@ -85,6 +86,10 @@ fn element_anchor(
 }
 
 impl App {
+    fn metric_labels(&self) -> bool {
+        self.element_mosaic() && self.show_result_values
+    }
+
     fn mesh_number_labels(
         &self,
         rect: Rect,
@@ -94,23 +99,19 @@ impl App {
         spatial: bool,
     ) -> Vec<Label> {
         let flags = self.drawing_visibility;
-        if !flags.node_numbers && !flags.element_numbers {
+        let metrics = self.metric_labels();
+        if !flags.node_numbers && !flags.element_numbers && !metrics {
             return vec![];
         }
         let draw = self.spatial_draw_list(scene);
         // Bound text layout work by the viewport, rather than the model size.
         // One frontmost candidate per screen cell and label kind is retained.
-        let mut cells = BTreeMap::<(KindLabel, i32, i32), Label>::new();
+        let mut cells = BTreeMap::<(KindLabel, i32, i32), Vec<Label>>::new();
         let width = (self.display_text.size * 6.).max(48.);
         let height = self.display_text.size + 7.;
         let mut include = |kind, number, xyz| {
             let (at, depth) = project(xyz);
-            if !depth.is_finite()
-                || !at.x.is_finite()
-                || !at.y.is_finite()
-                || !rect.contains(at)
-                || !visible(at, depth)
-            {
+            if !depth.is_finite() || !at.x.is_finite() || !at.y.is_finite() || !rect.contains(at) {
                 return;
             }
             let key = (
@@ -118,17 +119,12 @@ impl App {
                 ((at.x - rect.left()) / width) as i32,
                 ((at.y - rect.top()) / height) as i32,
             );
-            if cells.get(&key).is_none_or(|old| depth > old.depth) {
-                cells.insert(
-                    key,
-                    Label {
-                        kind,
-                        number,
-                        at,
-                        depth,
-                    },
-                );
-            }
+            cells.entry(key).or_default().push(Label {
+                kind,
+                number,
+                at,
+                depth,
+            });
         };
         let mut nodes = vec![
             false;
@@ -159,9 +155,18 @@ impl App {
                     nodes[n] = true;
                 }
             }
-            if flags.element_numbers {
+            let metric = metrics && !self.bar_mosaic() && self.metric_visible(i);
+            if flags.element_numbers || metric {
                 if let Some(p) = element_anchor(scene, &surface.nodes, sections) {
-                    include(KindLabel::Element, i + 1, p);
+                    include(
+                        if metric {
+                            KindLabel::Metric
+                        } else {
+                            KindLabel::Element
+                        },
+                        i + 1,
+                        p,
+                    );
                 }
             }
         }
@@ -180,9 +185,23 @@ impl App {
                     nodes[n] = true;
                 }
             }
-            if flags.element_numbers {
-                if let Some(p) = element_anchor(scene, &scene.beams[i].nodes, sections) {
-                    include(KindLabel::Element, scene.surfaces.len() + i + 1, p);
+            let metric = metrics && self.bar_mosaic() && self.metric_visible(i);
+            if flags.element_numbers || metric {
+                if let Some(mut p) = element_anchor(scene, &beam.nodes, sections) {
+                    if metric && spatial {
+                        if let Ok(arm) = beam.rigid_arm(&scene.xyz) {
+                            p = std::array::from_fn(|k| p[k] + arm[k]);
+                        }
+                    }
+                    include(
+                        if metric {
+                            KindLabel::Metric
+                        } else {
+                            KindLabel::Element
+                        },
+                        scene.surfaces.len() + i + 1,
+                        p,
+                    );
                 }
             }
         }
@@ -198,7 +217,17 @@ impl App {
                 }
             }
         }
-        let mut labels = cells.into_values().collect::<Vec<_>>();
+        // Test the nearest candidates first. Once a label is visible, nothing
+        // behind it in this cell can win, even on a densely overlaid building.
+        let mut labels = cells
+            .into_values()
+            .filter_map(|mut candidates| {
+                candidates.sort_unstable_by(|a, b| {
+                    b.depth.total_cmp(&a.depth).then(a.number.cmp(&b.number))
+                });
+                candidates.into_iter().find(|l| visible(l.at, l.depth))
+            })
+            .collect::<Vec<_>>();
         labels.sort_by(|a, b| {
             b.depth
                 .total_cmp(&a.depth)
@@ -207,18 +236,38 @@ impl App {
         });
         labels
     }
-    fn paint_mesh_number_labels(&self, painter: &egui::Painter, rect: Rect, labels: Vec<Label>) {
+    fn paint_mesh_number_labels(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        labels: Vec<Label>,
+        surface_count: usize,
+    ) {
         let mut occupied = HashSet::new();
         let font = egui::FontId::proportional(self.display_text.size);
         let ink = self.display_text.ink();
         let bg = self.canvas_background();
         for label in labels {
             let text = match label.kind {
+                KindLabel::Metric => {
+                    let bar = self.bar_mosaic();
+                    let index = label.number - 1 - if bar { surface_count } else { 0 };
+                    let Some(text) = self.element_caption(bar, index) else {
+                        continue;
+                    };
+                    if self.drawing_visibility.element_numbers {
+                        format!("КЭ {} · {text}", label.number)
+                    } else {
+                        text
+                    }
+                }
                 KindLabel::Node => format!("У{}", label.number),
                 KindLabel::Element => format!("КЭ {}", label.number),
             };
             let galley = painter.layout_no_wrap(text, font.clone(), ink);
-            let at = if label.kind == KindLabel::Node {
+            let at = if label.kind == KindLabel::Metric && self.bar_mosaic() {
+                label.at + egui::vec2(6., -galley.size().y * 0.5)
+            } else if label.kind == KindLabel::Node {
                 label.at + egui::vec2(4., -galley.size().y - 3.)
             } else {
                 label.at - galley.size() * 0.5
@@ -244,7 +293,10 @@ impl App {
         rect: Rect,
         camera: Camera,
     ) {
-        if !self.drawing_visibility.node_numbers && !self.drawing_visibility.element_numbers {
+        if !self.drawing_visibility.node_numbers
+            && !self.drawing_visibility.element_numbers
+            && !self.metric_labels()
+        {
             return;
         }
         if self.fe_mesh.is_none()
@@ -266,7 +318,7 @@ impl App {
                 |_, _| true,
                 false,
             );
-            self.paint_mesh_number_labels(painter, rect, labels);
+            self.paint_mesh_number_labels(painter, rect, labels, scene.surfaces.len());
         });
     }
     pub(super) fn paint_mesh_numbers_3d(
@@ -277,7 +329,10 @@ impl App {
         project: &impl Fn([f64; 3]) -> (Pos2, f64),
         occlusion: Option<&spatial_results::Occlusion>,
     ) {
-        if !self.drawing_visibility.node_numbers && !self.drawing_visibility.element_numbers {
+        if !self.drawing_visibility.node_numbers
+            && !self.drawing_visibility.element_numbers
+            && !self.metric_labels()
+        {
             return;
         }
         let labels = self.mesh_number_labels(
@@ -287,7 +342,7 @@ impl App {
             |p, d| occlusion.is_none_or(|o| o.visible(p, d)),
             true,
         );
-        self.paint_mesh_number_labels(painter, rect, labels);
+        self.paint_mesh_number_labels(painter, rect, labels, scene.surfaces.len());
     }
 }
 
@@ -430,6 +485,40 @@ mod tests {
         );
     }
     #[test]
+    fn labels_stop_at_the_first_visible_candidate_in_each_cell() {
+        let (mut app, mut scene) = fixture();
+        app.spatial.enabled = true;
+        app.drawing_visibility.element_numbers = true;
+        app.drawing_visibility.node_numbers = false;
+        scene.beams.clear();
+        for i in 1..100 {
+            let start = scene.xyz.len();
+            scene.xyz.extend([
+                [0., 0., i as f64],
+                [1000., 0., i as f64],
+                [1000., 1000., i as f64],
+                [0., 1000., i as f64],
+            ]);
+            let mut face = scene.surfaces[0].clone();
+            face.nodes = (start..start + 4).collect();
+            scene.surfaces.push(face);
+        }
+        let calls = std::cell::Cell::new(0);
+        let labels = app.mesh_number_labels(
+            rect(),
+            &scene,
+            project,
+            |_, z| {
+                calls.set(calls.get() + 1);
+                z < 99.
+            },
+            true,
+        );
+        assert_eq!(elements(&labels), [99]);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
     fn mesh_numbers_hide_occluded_nodes_and_label_clipped_parts() {
         let (mut app, mut scene) = fixture();
         app.spatial.enabled = true;
@@ -513,6 +602,49 @@ mod tests {
         assert!(
             !other.drawing_visibility.node_numbers && !other.drawing_visibility.element_numbers
         );
+    }
+    #[test]
+    fn element_mosaics_use_one_physical_quad_without_solving_and_reset_with_mesh() {
+        use schema_analysis::Mode;
+        let (mut app, _) = fixture();
+        app.spatial.enabled = false;
+        app.camera.center = [500., 500.];
+        app.camera.zoom = 0.8;
+        app.show_result_values = true;
+        app.display_text.decimals = 3;
+        app.set_schema_analysis_mode(Some(Mode::ElementArea));
+        app.schema_refresh();
+        assert!(app.element_ink(false, 0).is_some());
+        assert!(app.element_ink(false, 1).is_none());
+        assert!(app.element_ink(true, 0).is_none());
+        let ctx = egui::Context::default();
+        let out = crate::plan_trace::headless::pass(&ctx, egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("element_plan"),
+            ));
+            app.paint_analysis(&painter, rect());
+            app.paint_mesh_numbers_2d(&painter, rect(), app.camera);
+        });
+        assert!(out
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,egui::Shape::Mesh(m) if m.indices.len()==6)));
+        assert!(out
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text=="1.000")));
+        app.set_schema_analysis_mode(Some(Mode::MinEdge));
+        app.schema_refresh();
+        assert_eq!(
+            app.element_caption(false, 0),
+            Some(app.display_text.number(1000.))
+        );
+        app.clear_mesh();
+        app.schema_refresh();
+        assert!(!app.element_mosaic());
+        app.set_schema_analysis_mode(Some(Mode::BarLength));
+        assert!(app.schema_analysis.mode.is_none());
     }
     #[test]
     fn mesh_numbers_plan_paint_reuses_scene_and_clear_is_safe() {

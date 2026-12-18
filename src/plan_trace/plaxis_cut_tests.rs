@@ -145,14 +145,23 @@ fn selected_column_actions_create_a_fixed_combination_and_export_only_selection(
     app.combination_variant = Variant::NormativeLong;
     let source_combination = app.active_combination;
     solve(&mut app);
+    app.mesh_column_signature = app.column_signature();
+    app.sync_combination_result();
+    let displacements = app.selected_full_result().unwrap().w_mm.clone();
     app.remember_manual_locks();
+    app.set_contour_lock(true);
     app.input_locked = true;
     app.select_ids([2], egui::Modifiers::NONE);
     let message = app.create_reaction_load_case().unwrap();
     assert!(message.contains("Нагрузок 6, узлов 1"));
     assert!(!app.input_locked);
+    app.poll_mesh();
+    app.poll_analysis();
+    app.sync_combination_result();
     assert!(app.fe_mesh.is_some());
-    assert!(app.analysis.is_none());
+    assert!(app.analysis.is_some());
+    assert!(app.selected_full_result().is_none());
+    assert!(app.combination_error.contains("PLAXIS"));
     let generated = app.load_cases.last().unwrap();
     assert_eq!((generated.gamma_f, generated.gamma_l), (1., 1.));
     let case = generated.id;
@@ -212,12 +221,61 @@ fn selected_column_actions_create_a_fixed_combination_and_export_only_selection(
         std::fs::write(path.join("SelectedCantilever.txt"), &selected.text).unwrap();
     }
     assert!(app.undo_contour_edit());
+    app.poll_analysis();
+    app.combination_variant = Variant::NormativeLong;
+    app.sync_combination_result();
+    assert!(app.fe_mesh.is_some());
+    assert_eq!(app.selected_full_result().unwrap().w_mm, displacements);
     assert_eq!(app.load_cases.len(), 1);
     assert_eq!(app.active_combination, source_combination);
     assert!(!app
         .contours
         .iter()
         .any(|c| c.load.as_ref().is_some_and(|l| l.case_id == case)));
+}
+
+#[test]
+fn transfer_keeps_original_combinations_but_never_supplies_missing_results() {
+    let mut app = cantilever();
+    app.result_by_combinations = true;
+    let original = app.active_combination;
+    solve(&mut app);
+    app.mesh_column_signature = app.column_signature();
+    app.select_ids([2], egui::Modifiers::NONE);
+    app.loads_locked = true;
+    app.remember_manual_locks();
+    assert!(app
+        .create_reaction_load_case()
+        .unwrap_err()
+        .contains("заблокированы"));
+    app.loads_locked = false;
+    app.remember_load_lock_choice(false);
+    for _ in 0..2 {
+        app.active_combination = original;
+        app.sync_combination_result();
+        assert!(app.selected_full_result().is_some());
+        app.select_ids([2], egui::Modifiers::NONE);
+        app.create_reaction_load_case().unwrap();
+        app.poll_mesh();
+        app.poll_analysis();
+        assert!(app.analysis.is_some());
+        app.sync_combination_result();
+        assert!(app.selected_full_result().is_none());
+    }
+    assert_eq!(app.analysis.as_ref().unwrap().cases.len(), 1);
+    assert_eq!(app.load_cases.len(), 3);
+    app.active_combination = original;
+    app.sync_combination_result();
+    assert!(app.selected_full_result().is_some());
+    app.contours
+        .iter_mut()
+        .filter_map(|c| c.load.as_mut())
+        .find(|l| l.case_id == 1)
+        .unwrap()
+        .magnitude
+        .value += 1.;
+    app.poll_analysis();
+    assert!(app.analysis.is_none());
 }
 
 #[test]
