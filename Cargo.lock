@@ -3613,7 +3613,7 @@ dependencies = [
 [[package]]
 name = "rconcrete-rc-shell"
 version = "0.1.0"
-source = "git+https://github.com/NikitaTsybin/rconcrete-rc-shell.git?rev=969e4f202c73c2d31a4804098f29e511fd6caa18#969e4f202c73c2d31a4804098f29e511fd6caa18"
+source = "git+https://github.com/NikitaTsybin/rconcrete-rc-shell.git?rev=505a320fa7a1dcebc3bc11cc566d1a491064dad9#505a320fa7a1dcebc3bc11cc566d1a491064dad9"
 dependencies = [
  "faer",
  "flate2",

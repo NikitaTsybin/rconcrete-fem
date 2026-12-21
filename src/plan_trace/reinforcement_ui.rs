@@ -99,15 +99,35 @@ mod tests {
         assert!(wall_groups
             .iter()
             .all(|wall| (wall.effective_m - 0.9).abs() < 1e-9 && wall.height_m == 1.5));
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&app.reinforcement_snapshot().unwrap()).unwrap();
+        assert_eq!(snapshot["format"], "rconcrete.fem.shell.v1");
+        assert_eq!(
+            snapshot["object_ids"].as_array().unwrap().len(),
+            input.groups.len()
+        );
         let first = &input.cases[&app.load_cases[0].id];
         let plate_count = app.fe_mesh.as_ref().unwrap().elements.len();
         assert!(first[plate_count..].iter().any(|f| f.n[1] < 0.));
+        let wi = input
+            .groups
+            .iter()
+            .position(|g| g.wall.is_some() && first[g.displays[0]].n[1] < -1e-8)
+            .unwrap();
+        assert!(snapshot["object_ids"][wi].is_u64());
+        let (section, demands) = input.section(wi).unwrap();
+        let display = input.groups[wi].displays[0];
         let output = rc::run(
             input,
             Arc::new(rc::Progress::default()),
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
+        let check = section
+            .check(&demands, output.cells[display].areas)
+            .unwrap();
+        assert!(check.passed());
+        assert!(!check.wall_effects.is_empty());
         assert_eq!(output.wall_displays.len(), wall_groups.len());
         assert!(
             output
@@ -539,7 +559,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
             }
         });
         ui.checkbox(&mut settings.wall_height, "Учитывать высоту стены")
-            .on_hover_text("Для стен и пилонов учитывает случайный эксцентриситет и продольный изгиб при проверке прочности.");
+            .on_hover_text("Учитывает случайный эксцентриситет. При сжатии по местной Y жёсткость, Ncr и момент уточняются по арматуре обеих граней. В геометрически нелинейном расчёте момент повторно не увеличивается.");
         if settings.wall_height {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Коэф. длины μ");
@@ -937,6 +957,38 @@ impl App {
             });
         });
     }
+    fn reinforcement_snapshot(&self) -> Result<Vec<u8>, String> {
+        #[derive(serde::Serialize)]
+        struct Snapshot {
+            format: &'static str,
+            object_ids: Vec<Option<u64>>,
+            input: rc::Input,
+        }
+        let input = self.reinforcement_input()?;
+        let shell = self
+            .analysis
+            .as_ref()
+            .and_then(|a| a.cases.first())
+            .and_then(|c| c.shell.as_ref());
+        let building = self.fe_mesh.as_ref().and_then(|m| m.building.as_ref());
+        let object_ids = input
+            .groups
+            .iter()
+            .map(|g| {
+                if let Some(w) = g.wall {
+                    shell?.surface_forces.get(w.surface)?.support
+                } else {
+                    building?.element_slabs.get(*g.displays.first()?).copied()
+                }
+            })
+            .collect();
+        serde_json::to_vec(&Snapshot {
+            format: "rconcrete.fem.shell.v1",
+            object_ids,
+            input,
+        })
+        .map_err(|e| e.to_string())
+    }
     pub(super) fn reinforcement_controls(&mut self, ui: &mut egui::Ui) {
         let enabled = self.analysis.is_some()
             && self.analysis_job.is_none()
@@ -963,6 +1015,21 @@ impl App {
 
                 }
                 Err(error)=>self.reinforcement.error=error,
+            }
+        }
+        if ui.add_enabled(enabled, egui::Button::new("Снимок для MCP"))
+            .on_hover_text("Сохранить усилия, сочетания и параметры плит и стен для автономного анализа. В файл входят все расчётные загружения.")
+            .clicked() {
+            if let Some(path) = crate::plan_trace::platform::dialog::FileDialog::new()
+                .add_filter("FEM MCP", &["json"])
+                .set_file_name("model.fem-mcp.json")
+                .save_file()
+            {
+                self.status = match self.reinforcement_snapshot().and_then(|data|
+                    crate::plan_trace::platform::write(&path,data).map_err(|e|e.to_string())) {
+                    Ok(()) => "Снимок усилий для MCP сохранён".into(),
+                    Err(e) => format!("Ошибка сохранения снимка MCP: {e}"),
+                };
             }
         }
     }
