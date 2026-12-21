@@ -290,7 +290,7 @@ impl App {
                     egui::ComboBox::from_id_salt("support_height_direction").selected_text(self.support_height.direction.label()).show_ui(ui,|ui|{
                         for d in [Direction::Up,Direction::Down,Direction::Both]{ui.selectable_value(&mut self.support_height.direction,d,d.label());}
                     });
-                    ui.label("Высота, мм");ui.add(egui::DragValue::new(&mut self.support_height.height_mm).range(100.0..=1_000_000.).speed(100.));
+                    ui.label("Высота, мм");ui.add(mini_fem::numeric::drag(&mut self.support_height.height_mm).range(100.0..=1_000_000.).speed(100.));
                 });
                 ui.small("Вверх+вниз: указанная высота в каждую сторону. Низ: X,Y,Z; верх: X,Y. Повороты свободны.");
 

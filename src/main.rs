@@ -858,7 +858,7 @@ impl App {
                                 ui.checkbox(&mut self.display.nodes, "Показывать узлы");
                                 ui.checkbox(&mut self.display.node_numbers, "Номера узлов");
                                 ui.add(
-                                    egui::Slider::new(&mut self.display.node_size, 1.5..=7.)
+                                    mini_fem::numeric::slider(&mut self.display.node_size, 1.5..=7.)
                                         .text("Размер точки"),
                                 );
                                 ui.small(
@@ -904,7 +904,7 @@ impl App {
                                     ui.color_edit_button_srgba(&mut self.display.background);
                                 });
                                 ui.add(
-                                    egui::Slider::new(
+                                    mini_fem::numeric::slider(
                                         &mut self.zoom,
                                         self.import.default_zoom * 0.02
                                             ..=self.import.default_zoom * 20.,

@@ -291,7 +291,7 @@ impl App {
                                     coefficients_changed |= ui
                                         .add_sized(
                                             [combination_width, row_height],
-                                            egui::DragValue::new(
+                                            mini_fem::numeric::drag(
                                                 combo.coefficients.entry(case.id).or_insert(1.),
                                             )
                                             .speed(0.05),

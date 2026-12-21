@@ -317,10 +317,7 @@ impl Field {
         };
         let flag = || raw.parse::<bool>().map_err(|_| "Укажите состояние флажка");
         let number = |min: f64, max: f64| {
-            raw.trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .ok()
+            mini_fem::numeric::parse(raw)
                 .filter(|x| (min..=max).contains(x))
                 .ok_or("Недопустимое число или значение вне диапазона")
         };
@@ -473,16 +470,13 @@ impl Filter {
             return true;
         }
         if self.op == Op::Contains {
+            if self.field.numeric() {
+                return text.replace(',', ".").contains(&self.value.replace(',', "."));
+            }
             return text.to_lowercase().contains(&self.value.to_lowercase());
         }
         let ordering = if self.field.numeric() {
-            let parse = |s: &str| {
-                s.trim()
-                    .replace(',', ".")
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-            };
+            let parse = mini_fem::numeric::parse;
             let (Some(a), Some(b)) = (parse(text), parse(&self.value)) else {
                 return false;
             };
@@ -588,8 +582,7 @@ impl<'a> Source<'a> {
                         .map(|id| {
                             (
                                 *id,
-                                f.value(self.app, self.rows[id])
-                                    .parse::<f64>()
+                                mini_fem::numeric::parse(&f.value(self.app, self.rows[id]))
                                     .unwrap_or_default(),
                             )
                         })
@@ -656,11 +649,14 @@ impl<'a> Source<'a> {
                                 }
                             });
                         if f.field.numeric() || f.field == Name {
-                            ui.add(
+                            let response = ui.add(
                                 egui::TextEdit::singleline(&mut f.value)
                                     .desired_width(100.)
                                     .hint_text("Значение"),
                             );
+                            if response.changed() && f.field.numeric() && f.value.contains(',') {
+                                f.value = f.value.replace(',', ".");
+                            }
                         } else {
                             let bools =
                                 vec![("true".into(), "Да".into()), ("false".into(), "Нет".into())];
@@ -813,7 +809,7 @@ impl DataSource for Source<'_> {
             cell.choices = Some(self.choices[i].clone());
         }
         if f.numeric() && !matches!(f, Id | Parent) {
-            if let Ok(v) = cell.value.parse::<f64>() {
+            if let Some(v) = mini_fem::numeric::parse(&cell.value) {
                 cell.display = Some(self.app.display_text.number(v));
             }
         }

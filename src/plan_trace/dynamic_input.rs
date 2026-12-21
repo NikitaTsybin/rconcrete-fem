@@ -99,10 +99,7 @@ impl App {
             let size = if self.dynamic_rectangle[axis].is_empty() {
                 delta.abs()
             } else {
-                self.dynamic_rectangle[axis]
-                    .replace(',', ".")
-                    .parse::<f64>()
-                    .ok()?
+                mini_fem::numeric::parse(&self.dynamic_rectangle[axis])?
             };
             if !size.is_finite() || size <= 0. {
                 return None;
@@ -164,7 +161,7 @@ impl App {
                         }
                         for c in chars.chars() {
                             if value.len() < 32 {
-                                value.push(c);
+                                value.push(if c == ',' { '.' } else { c });
                             }
                         }
                     }
@@ -219,7 +216,7 @@ impl App {
         }
         let aim = self.polar_snap(aim).map_or(aim, |s| s.point);
         let a = self.dynamic_anchor()?;
-        let length = self.dynamic_length.replace(',', ".").parse::<f64>().ok()?;
+        let length = mini_fem::numeric::parse(&self.dynamic_length)?;
         let d = [aim[0] - a[0], aim[1] - a[1]];
         let norm = d[0].hypot(d[1]);
         (length.is_finite() && length > 0. && norm > 1e-9)
@@ -257,7 +254,7 @@ impl App {
                     .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
                 {
                     if self.dynamic_length.len() < 32 {
-                        self.dynamic_length.push(c);
+                        self.dynamic_length.push(if c == ',' { '.' } else { c });
                     }
                 }
             }
@@ -366,9 +363,9 @@ mod tests {
                 screen_rect: Some(rect),
                 events: vec![
                     egui::Event::PointerMoved(pointer),
-                    egui::Event::Text("1500".into()),
+                    egui::Event::Text("1500,5".into()),
                     key(egui::Key::Tab),
-                    egui::Event::Text("800".into()),
+                    egui::Event::Text("800.25".into()),
                     key(egui::Key::Enter),
                 ],
                 ..Default::default()
@@ -381,9 +378,9 @@ mod tests {
         );
         assert_eq!(a.contours.len(), 1);
         let points = &a.contours[0].points;
-        assert!(points.contains(&[-1400., -600.]));
+        assert!(points.contains(&[-1400.5, -600.25]));
         assert!(points.contains(&[100., 200.]));
-        assert!((crate::plan_trace::geometry::area(points) - 1_200_000.).abs() < 1e-8);
+        assert!((crate::plan_trace::geometry::area(points) - 1500.5 * 800.25).abs() < 1e-8);
         assert_eq!(a.mode, Some(Kind::Slab));
         assert!(a.dynamic_rectangle.iter().all(|s| s.is_empty()));
     }

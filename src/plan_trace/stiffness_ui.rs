@@ -203,12 +203,13 @@ impl App {
                                     self.stiffnesses.material_colors.insert(id, color);
                                 }
                                 let fields_width = match (enabled, material.concrete.is_some()) {
-                                    (true, _) => 157.,
-                                    (false, true) => 100.,
+                                    (true, true) => 213.,
+                                    (true, false) => 157.,
+                                    (false, true) => 156.,
                                     (false, false) => 145.,
                                 };
                                 let margin = egui::vec2(2.,2.);
-                                let name_width = (ui.available_width() - fields_width - margin.x * 2.).clamp(30.,160.);
+                                let name_width = (ui.available_width() - fields_width - margin.x * 2.).clamp(21.,112.);
                                 ui.add(egui::TextEdit::singleline(&mut material.name).margin(margin).desired_width(name_width))
                                     .on_hover_text("Имя материала");
                                 if let Some(concrete) = &mut material.concrete {
@@ -222,12 +223,13 @@ impl App {
                                                 ui.selectable_value(&mut concrete.class, index, class.0);
                                             }
                                         }).response.on_hover_text("Класс бетона");
-                                    ui.add(egui::DragValue::new(&mut concrete.factor).prefix(if enabled { "kE₁ " } else { "kE " }).range(0.001..=10.).speed(0.01).update_while_editing(false))
+                                    ui.add(mini_fem::numeric::drag(&mut concrete.factor).prefix(if enabled { "kE₁ " } else { "kE " }).range(0.001..=10.).speed(0.01).update_while_editing(false))
                                         .on_hover_text("Коэффициент к начальному модулю упругости");
                                     if enabled {
-                                        ui.add(egui::DragValue::new(&mut concrete.alternative_factor).prefix("kE₂ ").range(0.001..=10.).speed(0.01).update_while_editing(false))
+                                        ui.add(mini_fem::numeric::drag(&mut concrete.alternative_factor).prefix("kE₂ ").range(0.001..=10.).speed(0.01).update_while_editing(false))
                                             .on_hover_text("Коэффициент к начальному модулю для альтернативного материала");
                                     }
+                                    weight_field(ui, &mut concrete.weight, self.load_units, self.gravity, "ρ ");
                                 } else {
                                     elastic_controls(ui, &mut material.primary, self.load_units, self.gravity, enabled.then_some("1"));
                                 }
@@ -291,9 +293,9 @@ impl App {
                             ui.add_enabled_ui(!self.input_locked,|ui|{
                                 ui.horizontal_wrapped(|ui| {
                                     ui.weak("Стержень");
-                                    ui.add(egui::DragValue::new(&mut e.width_mm).prefix("b ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
+                                    ui.add(mini_fem::numeric::drag(&mut e.width_mm).prefix("b ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
                                         .on_hover_text("Ширина сечения");
-                                    ui.add(egui::DragValue::new(&mut e.material.thickness_mm).prefix("h ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
+                                    ui.add(mini_fem::numeric::drag(&mut e.material.thickness_mm).prefix("h ").suffix(" мм").update_while_editing(false).range(1. ..=10000.))
                                         .on_hover_text("Высота сечения");
                                 });
                             });
@@ -426,7 +428,7 @@ impl App {
             ui.horizontal(|ui| {
                 if family.is_plate() {
                     ui.label("Толщина, мм");
-                    ui.add(egui::DragValue::new(&mut h).range(0.001..=f64::MAX));
+                    ui.add(mini_fem::numeric::drag(&mut h).range(0.001..=f64::MAX));
                     return;
                 }
                 ui.label("Сечение");
@@ -522,31 +524,42 @@ pub(super) fn elastic_fields(
     labels: [&str; 3],
 ) {
     ui.add(
-        egui::DragValue::new(&mut m.e_mpa)
+        mini_fem::numeric::drag(&mut m.e_mpa)
             .prefix(labels[0])
             .update_while_editing(false)
             .range(1. ..=1e6),
     )
     .on_hover_text("Модуль упругости, МПа");
     ui.add(
-        egui::DragValue::new(&mut m.nu)
+        mini_fem::numeric::drag(&mut m.nu)
             .prefix(labels[1])
             .update_while_editing(false)
             .range(-0.99..=0.49),
     )
     .on_hover_text("Коэффициент Пуассона");
-    let mut rho = m.rho.in_units(units, gravity);
+    weight_field(ui, &mut m.rho, units, gravity, labels[2]);
+}
+
+fn weight_field(
+    ui: &mut egui::Ui,
+    weight: &mut crate::plan_trace::loads::Magnitude,
+    units: crate::plan_trace::loads::ForceUnits,
+    gravity: f64,
+    label: &str,
+) {
+    let mut rho = weight.in_units(units, gravity);
     if ui
         .add(
-            egui::DragValue::new(&mut rho)
-                .prefix(labels[2])
+            mini_fem::numeric::drag(&mut rho)
+                .prefix(label)
+                .speed(0.01)
                 .update_while_editing(false)
                 .range(0. ..=1e6),
         )
         .on_hover_text(format!("Объёмный вес, {}/м³", units.label()))
         .changed()
     {
-        m.rho = crate::plan_trace::loads::Magnitude { value: rho, units };
+        *weight = crate::plan_trace::loads::Magnitude { value: rho, units };
     }
 }
 
@@ -558,13 +571,13 @@ fn material_header(
 ) -> (egui::Response, bool) {
     let size = egui::vec2(24., 20.);
     let width = (ui.available_width() - size.x - ui.spacing().item_spacing.x).max(1.);
-    let title = ui.add_sized(
-        [width, size.y],
-        egui::Label::new(name)
-            .sense(egui::Sense::click())
-            .truncate()
-            .halign(egui::Align::Min),
-    );
+    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight)
+        .with_main_align(egui::Align::Min);
+    let title = ui
+        .allocate_ui_with_layout(egui::vec2(width, size.y), layout, |ui| {
+            ui.add(egui::Label::new(name).sense(egui::Sense::click()).truncate())
+        })
+        .inner;
     let delete = if unused {
         ui.add_enabled(enabled, egui::Button::new("−").min_size(size))
             .on_hover_text("Удалить материал")
@@ -581,6 +594,7 @@ fn unused_material_header_stays_left_aligned_and_within_sidebar() {
     for width in [280., 400., 560.] {
         let ctx = egui::Context::default();
         let mut positions = Vec::new();
+        let mut left = 0.;
         for _ in 0..2 {
             let output = crate::plan_trace::headless::ui(
                 &ctx,
@@ -597,10 +611,11 @@ fn unused_material_header_stays_left_aligned_and_within_sidebar() {
                         .show(root, |ui| {
                             for (name, unused) in [
                                 ("Material1", false),
-                                ("Material2", false),
+                                ("B30", false),
                                 ("Material3", true),
                             ] {
                                 ui.horizontal(|ui| {
+                                    left = ui.cursor().left();
                                     material_header(ui, name, unused, true);
                                 });
                             }
@@ -611,7 +626,7 @@ fn unused_material_header_stays_left_aligned_and_within_sidebar() {
             positions.clear();
             for s in output.shapes {
                 if let egui::Shape::Text(t) = s.shape {
-                    if ["Material1", "Material2", "Material3"].contains(&t.galley.job.text.as_str())
+                    if ["Material1", "B30", "Material3"].contains(&t.galley.job.text.as_str())
                     {
                         positions.push(t.pos.x);
                     }
@@ -619,6 +634,6 @@ fn unused_material_header_stays_left_aligned_and_within_sidebar() {
             }
         }
         assert_eq!(positions.len(), 3);
-        assert!((positions[0] - positions[2]).abs() < 1., "{positions:?}");
+        assert!(positions.iter().all(|x| (x - left).abs() < 1.), "{positions:?}");
     }
 }

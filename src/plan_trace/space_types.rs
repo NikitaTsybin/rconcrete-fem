@@ -168,7 +168,7 @@ impl App {
                                     }).response.on_hover_text(label);
                                     if before!=l.case {edit=Some(response.id);}
                                     let mut value=l.magnitude.in_units(self.load_units,self.gravity);
-                                    let response=ui.push_id(("value",l.id),|ui|ui.add_sized([value_width,ui.spacing().interact_size.y],egui::DragValue::new(&mut value).speed(0.01).range(-1e6..=1e6).max_decimals(4).update_while_editing(false))).inner.on_hover_text("Расчётная интенсивность; положительное значение — вниз по Z");
+                                    let response=ui.push_id(("value",l.id),|ui|ui.add_sized([value_width,ui.spacing().interact_size.y],mini_fem::numeric::drag(&mut value).speed(0.01).range(-1e6..=1e6).max_decimals(4).update_while_editing(false))).inner.on_hover_text("Расчётная интенсивность; положительное значение — вниз по Z");
                                     if response.changed(){l.magnitude=Magnitude{value,units:self.load_units};edit=Some(response.id);}
                                     if ui.small_button("−").on_hover_text("Удалить нагрузку типа").clicked(){delete=Some(l.id);}
                                     ui.end_row();

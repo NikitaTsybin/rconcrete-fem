@@ -8,7 +8,7 @@ default-run = "mini_fem"
 
 [dependencies]
 rconcrete-egui-data-editor = { package = "rconcrete-egui-data-editor-038", git = "https://github.com/NikitaTsybin/rconcrete-egui-data-editor.git", rev = "2ec92526539113102efd3b9cc23b24646a57e601", default-features = false }
-mini_fem_dwg_reader = { package = "rconcrete-dwg", git = "https://github.com/NikitaTsybin/rconcrete-dwg.git", rev = "0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f" }
+mini_fem_dwg_reader = { package = "rconcrete-dwg", git = "https://github.com/NikitaTsybin/rconcrete-dwg.git", rev = "6c99b39577d30e78fb9d2057107d823602ba716d" }
 lir_asp_parser = { path = "extra/lir_asp_rust" }
 lir_binary_writer = { path = "extra/lir_binary_writer" }
 plaxis_offline_writer = { path = "extra/plaxis_offline_writer" }

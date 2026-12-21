@@ -227,7 +227,7 @@ impl Scale {
             }
         }
         for row in &mut self.rows {
-            if let Ok(value) = row.upper.trim().replace(',', ".").parse::<f64>() {
+            if let Some(value) = mini_fem::numeric::parse(&row.upper) {
                 row.upper = (value * factor).to_string();
             }
         }
@@ -943,7 +943,7 @@ impl Scale {
                     let response =
                         ui.add_sized([110., 22.], egui::TextEdit::singleline(&mut text).id(id));
                     if response.changed() {
-                        self.rows[i].upper = text;
+                        self.rows[i].upper = text.replace(',', ".");
                     }
                     if response.gained_focus() {
                         ui.ctx().request_repaint();

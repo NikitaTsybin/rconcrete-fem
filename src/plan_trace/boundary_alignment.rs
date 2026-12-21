@@ -758,8 +758,8 @@ impl App {
     pub(super) fn boundary_alignment_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Допуск границ");
-            ui.add(egui::DragValue::new(&mut self.boundary_alignment.options.tolerance_mm).range(0.001..=1000.).speed(0.1).suffix(" мм"));
-            ui.add(egui::DragValue::new(&mut self.boundary_alignment.options.angle_deg).range(0. ..=5.).speed(0.1).suffix("°"))
+            ui.add(mini_fem::numeric::drag(&mut self.boundary_alignment.options.tolerance_mm).range(0.001..=1000.).speed(0.1).suffix(" мм"));
+            ui.add(mini_fem::numeric::drag(&mut self.boundary_alignment.options.angle_deg).range(0. ..=5.).speed(0.1).suffix("°"))
                 .on_hover_text("Максимальный угол между почти совпадающими рёбрами");
             if ui.add_enabled(self.boundary_alignment_ready(), egui::Button::new("Согласовать границы"))
                 .on_hover_text("Предварительный просмотр привязки близких прямых границ и вершин к рёбрам. Выделенные объекты, иначе видимые объекты текущего вида. Заблокированные и невыделенные объекты — ориентиры. Z сохраняется; связанные этажи изменяются вместе. Ctrl+Z — отмена.")

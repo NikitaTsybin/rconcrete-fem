@@ -617,7 +617,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label("Порог, мм");
             ui.add(
-                egui::DragValue::new(&mut self.intersections.tolerance)
+                mini_fem::numeric::drag(&mut self.intersections.tolerance)
                     .update_while_editing(false)
                     .range(0.001..=10000.),
             );

@@ -482,12 +482,7 @@ impl State {
     }
 
     fn area_limit(&self) -> Option<f64> {
-        self.value
-            .trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
-            .filter(|limit| limit.is_finite() && *limit >= 0.)
+        mini_fem::numeric::parse(&self.value).filter(|limit| *limit >= 0.)
     }
 
     fn area_controls(&mut self, ui: &mut egui::Ui) {
@@ -517,6 +512,9 @@ impl State {
                     .desired_width(64.)
                     .hint_text("м²"),
             );
+            if response.changed() && self.value.contains(',') {
+                self.value = self.value.replace(',', ".");
+            }
             if response.changed() || previous != self.comparison {
                 self.matched = None;
             }

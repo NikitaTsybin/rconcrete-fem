@@ -391,7 +391,7 @@ impl App {
         let mut open = true;
         let mut create = false;
         egui::Window::new("Объекты из DXF / DWG").open(&mut open).default_width(500.).resizable(true).show(ctx,|ui|{
-            ui.horizontal(|ui|{ui.label("Допуск соединения, мм");ui.add(egui::DragValue::new(&mut dialog.tolerance).range(0.000001..=100.).speed(0.1));});
+            ui.horizontal(|ui|{ui.label("Допуск соединения, мм");ui.add(mini_fem::numeric::drag(&mut dialog.tolerance).range(0.000001..=100.).speed(0.1));});
             egui::ScrollArea::vertical().max_height(420.).show(ui,|ui|{egui::Grid::new("dxf_layer_roles").striped(true).show(ui,|ui|{
                 ui.strong("Слой");ui.strong("Использовать как");ui.end_row();
                 for(name,role)in &mut dialog.layers{ui.label(name);egui::ComboBox::from_id_salt(("dxf_role",name)).selected_text(role.map_or("—",Kind::label)).show_ui(ui,|ui|{ui.selectable_value(role,None,"—");for kind in [Kind::Slab,Kind::Hole,Kind::Support,Kind::Beam,Kind::Triangulation,Kind::Auxiliary,Kind::Axis,Kind::LoadLine,Kind::LoadArea]{ui.selectable_value(role,Some(kind),kind.label());}});ui.end_row();}

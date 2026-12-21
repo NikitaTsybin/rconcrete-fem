@@ -501,7 +501,7 @@ impl App {
         if (17..=22).contains(&self.result_field) && self.beam_diagrams.enabled() {
             ui.horizontal(|ui| {
                 ui.label("Высота эпюры, мм");
-                ui.add(egui::DragValue::new(&mut self.beam_diagrams.height_mm).speed(10.).range(10. ..=100_000.))
+                ui.add(mini_fem::numeric::drag(&mut self.beam_diagrams.height_mm).speed(10.).range(10. ..=100_000.))
                     .on_hover_text("Высота ординаты при наибольшем по модулю усилии текущего вида. Цвет соответствует шкале; знак определяет сторону от оси стержня.");
             });
         }
@@ -1263,7 +1263,7 @@ impl App {
                             }
                         }
                         ui.add(
-                            egui::DragValue::new(&mut scale)
+                            mini_fem::numeric::drag(&mut scale)
                                 .range(1. ..=10000.)
                                 .prefix("× "),
                         )
@@ -1554,7 +1554,7 @@ impl App {
 
     fn shape_amplitude_controls(ui: &mut egui::Ui, view: &mut ModalView) {
         ui.label("Амплитуда, мм");
-        ui.add(egui::DragValue::new(&mut view.amplitude).range(0. ..=100000.));
+        ui.add(mini_fem::numeric::drag(&mut view.amplitude).range(0. ..=100000.));
         Self::shape_play_button(ui, view);
     }
 
@@ -1620,7 +1620,7 @@ impl App {
                             let mut hide = false;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Амплитуда, мм");
-                                ui.add(egui::DragValue::new(&mut amplitude).range(0. ..=100000.));
+                                ui.add(mini_fem::numeric::drag(&mut amplitude).range(0. ..=100000.));
                                 if let Some(view) = &mut active {
                                     view.amplitude = amplitude;
                                     Self::shape_play_button(ui, view);
@@ -2127,9 +2127,9 @@ impl App {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Число форм");
-                ui.add(egui::DragValue::new(&mut options.forms).range(1..=30));
+                ui.add(mini_fem::numeric::drag(&mut options.forms).range(1..=30));
                 ui.label("Предел КЗУ");
-                ui.add(egui::DragValue::new(&mut options.max_factor).range(0.0001..=1e9).speed(0.1))
+                ui.add(mini_fem::numeric::drag(&mut options.max_factor).range(0.0001..=1e9).speed(0.1))
                     .on_hover_text("Искать формы с положительным коэффициентом запаса устойчивости до этого значения включительно");
             });
             ui.small("Линейная потеря устойчивости при пропорциональном росте выбранных нагрузок.");

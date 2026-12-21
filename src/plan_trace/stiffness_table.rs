@@ -96,7 +96,7 @@ impl Field {
     fn editable(self, tab: Tab) -> bool {
         use Field::*;
         !matches!(self, Object | Type | Count)
-            && !(tab == Tab::Concrete && matches!(self, Modulus | Nu | Weight))
+            && !(tab == Tab::Concrete && matches!(self, Modulus | Nu))
     }
 }
 
@@ -204,7 +204,7 @@ impl Value {
     }
     fn contains(&self, text: &str) -> bool {
         match self {
-            Self::Number(n) => n.to_string().contains(text),
+            Self::Number(n) => n.to_string().contains(&text.replace(',', ".")),
             Self::Text(s) | Self::Choice(_, s) => s.to_lowercase().contains(text),
             Self::Color(_) => false,
         }
@@ -258,7 +258,7 @@ fn prepare_rows(
     units: ForceUnits,
     gravity: f64,
 ) {
-    let query = page.query.trim().to_lowercase().replace(',', ".");
+    let query = page.query.trim().to_lowercase();
     rows.retain(|row| {
         (query.is_empty() || row.values.iter().any(|v| v.contains(&query)))
             && filters
@@ -567,7 +567,7 @@ impl App {
                                     };
                                     if ui
                                         .add(
-                                            egui::DragValue::new(&mut display)
+                                            mini_fem::numeric::drag(&mut display)
                                                 .speed(
                                                     if matches!(
                                                         f.field,
@@ -695,7 +695,7 @@ impl App {
                     _ => return,
                 };
                 let response = ui.add(
-                    egui::DragValue::new(&mut value)
+                    mini_fem::numeric::drag(&mut value)
                         .range(range)
                         .speed(speed)
                         .update_while_editing(false),
@@ -776,9 +776,14 @@ impl App {
                     (Field::Modulus, Value::Number(v)) => elastic.e_mpa = *v,
                     (Field::Nu, Value::Number(v)) => elastic.nu = *v,
                     (Field::Weight, Value::Number(v)) => {
-                        elastic.rho = Magnitude {
+                        let weight = Magnitude {
                             value: *v,
                             units: self.load_units,
+                        };
+                        if let Some(c) = &mut m.concrete {
+                            c.weight = weight;
+                        } else {
+                            elastic.rho = weight;
                         }
                     }
                     (Field::Class, Value::Choice(class, _)) => {
@@ -1246,6 +1251,19 @@ mod tests {
             egui::Id::unique(11),
         );
         assert_eq!(app.stiffnesses.elastic[&id].concrete.unwrap().factor, 0.7);
+        app.edit_stiffness_cell(
+            Tab::Concrete,
+            true,
+            &[id],
+            Field::Weight,
+            Value::Number(2.45),
+            egui::Id::unique(13),
+        );
+        for alternate in [false, true] {
+            let rho = app.stiffnesses.elastic[&id].resolve(alternate).rho;
+            assert_eq!(rho.value, 2.45);
+            assert_eq!(rho.units, app.load_units);
+        }
         app.edit_stiffness_cell(
             Tab::Bars,
             false,

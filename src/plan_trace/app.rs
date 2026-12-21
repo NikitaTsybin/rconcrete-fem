@@ -1153,7 +1153,7 @@ impl App {
             if ui
                 .add_enabled(
                     !self.input_locked,
-                    egui::DragValue::new(&mut value).speed(0.1),
+                    mini_fem::numeric::drag(&mut value).speed(0.1),
                 )
                 .changed()
             {
@@ -2193,7 +2193,7 @@ impl App {
                                 ] {
                                     for (label, help, value) in [(lx, hx, x), (ly, hy, y)] {
                                         ui.label(label).on_hover_text(help);
-                                        let mut edit = egui::DragValue::new(value).speed(if positive { 10. } else { 100. });
+                                        let mut edit = mini_fem::numeric::drag(value).speed(if positive { 10. } else { 100. });
                                         if positive { edit = edit.range(0.1..=1e7); }
                                         ui.add_sized([72., 20.], edit).on_hover_text(help);
                                     }
@@ -2203,8 +2203,6 @@ impl App {
                         let rgb = self.construction_grid.color;
                         let mut color = Color32::from_rgb(rgb[0],rgb[1],rgb[2]);
                         if egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque) { self.construction_grid.color = [color.r(),color.g(),color.b()]; }
-                        ui.label("Цвет RGB");
-                        ui.horizontal(|ui| { for c in &mut self.construction_grid.color { ui.add(egui::DragValue::new(c).range(0..=255)); } });
                         if ui.button("Указать базовую точку").clicked() { self.grid_pick_origin = true; ui.close(); }
                     });
                 ui.separator();
@@ -2668,7 +2666,7 @@ impl App {
                         if self.arc_end_radius {
                             ui.horizontal(|ui| {
                                 ui.label("Радиус, мм");
-                                ui.add(egui::DragValue::new(&mut self.arc_radius).range(0.001..=1e12));
+                                ui.add(mini_fem::numeric::drag(&mut self.arc_radius).range(0.001..=1e12));
                             });
                             ui.small("Укажите начало и конец, задайте радиус. Курсор выбирает сторону дуги; ЛКМ — подтвердить.");
                         }
@@ -3453,7 +3451,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Размер КЭ, мм");
                 ui.add(
-                    egui::DragValue::new(&mut self.mesh_size)
+                    mini_fem::numeric::drag(&mut self.mesh_size)
                         .range(100.0..=1_000_000.)
                         .speed(10.),
                 );
@@ -3645,7 +3643,7 @@ impl App {
                         let mut size = region.size;
                         let response = ui.add_enabled(
                             !locked,
-                            egui::DragValue::new(&mut size)
+                            mini_fem::numeric::drag(&mut size)
                                 .range(100.0..=1_000_000.)
                                 .speed(10.)
                                 .update_while_editing(false),

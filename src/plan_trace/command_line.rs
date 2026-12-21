@@ -204,10 +204,7 @@ fn parse_point(text: &str, base: Option<Point>) -> Result<Point, &'static str> {
     };
     let mut result = offset;
     for (value, field) in result.iter_mut().zip(fields) {
-        *value += field
-            .replace(',', ".")
-            .parse::<f64>()
-            .map_err(|_| "Некорректные координаты")?;
+        *value += mini_fem::numeric::parse(field).ok_or("Некорректные координаты")?;
         if !value.is_finite() {
             return Err("Координаты должны быть конечными");
         }
@@ -670,6 +667,8 @@ mod tests {
 
     #[test]
     fn coordinates_accept_absolute_and_relative_inputs_and_reject_extra_components() {
+        assert_eq!(parse_point("1200,500", None), Ok([1200., 500.]));
+        assert_eq!(parse_point("@2,5; -3.25", Some([10., 20.])), Ok([12.5, 16.75]));
         assert_eq!(parse_point("12.5, -3", None), Ok([12.5, -3.]));
         assert_eq!(parse_point("12,5 -3,25", None), Ok([12.5, -3.25]));
         assert_eq!(parse_point("12,5; -3,25", None), Ok([12.5, -3.25]));

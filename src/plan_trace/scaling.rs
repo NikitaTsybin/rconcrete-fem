@@ -1144,7 +1144,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label("Коэффициент");
                 ui.add(
-                    egui::DragValue::new(&mut op.factor)
+                    mini_fem::numeric::drag(&mut op.factor)
                         .range(1e-9..=1e9)
                         .speed(0.01),
                 );

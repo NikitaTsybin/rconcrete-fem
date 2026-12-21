@@ -1128,7 +1128,7 @@ impl App {
                     if o.discretization == Discretization::Regular {
                         let help = "Размер ячейки плана для усреднения давления и расчёта осадки и C1.";
                         ui.label("Шаг основания, мм").on_hover_text(help);
-                        ui.add(egui::DragValue::new(&mut o.step).range(100.0..=10000.).speed(1.)).on_hover_text(help);
+                        ui.add(mini_fem::numeric::drag(&mut o.step).range(100.0..=10000.).speed(1.)).on_hover_text(help);
                         ui.end_row();
                     }
                     let min_depth = o.solver.min_depth;
@@ -1143,12 +1143,12 @@ impl App {
                         ("Допуск, доля", &mut o.solver.tolerance, 0.001..=0.1, "Предел максимального относительного расхождения между текущим и пересчитанным C1. 0,02 соответствует 2 %."),
                     ] {
                         ui.label(label).on_hover_text(help);
-                        ui.add(egui::DragValue::new(value).range(range).speed(0.01)).on_hover_text(help);
+                        ui.add(mini_fem::numeric::drag(value).range(range).speed(0.01)).on_hover_text(help);
                         ui.end_row();
                     }
                     let help = "Число итераций за один запуск. При достижении лимита последнее приближение C1 сохраняется.";
                     ui.label("Лимит итераций").on_hover_text(help);
-                    ui.add(egui::DragValue::new(&mut o.solver.max_iterations).range(1..=1000)).on_hover_text(help);
+                    ui.add(mini_fem::numeric::drag(&mut o.solver.max_iterations).range(1..=1000)).on_hover_text(help);
                     ui.end_row();
                 });
                 #[cfg(not(target_arch = "wasm32"))]

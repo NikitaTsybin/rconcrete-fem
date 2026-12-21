@@ -924,6 +924,7 @@ mod tests {
                 class: 3,
                 factor: 0.6,
                 alternative_factor: 1.,
+                ..Default::default()
             });
         let comment = |lib: &super::super::stiffness::Library| {
             export.section_styles(lib)[0].as_ref().unwrap().name.clone()

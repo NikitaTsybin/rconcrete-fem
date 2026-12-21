@@ -54,26 +54,26 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label("dx, мм");
                     ui.add(
-                        egui::DragValue::new(&mut self.triangulation_grid.dx)
+                        mini_fem::numeric::drag(&mut self.triangulation_grid.dx)
                             .range(1.0..=1_000_000.)
                             .speed(10.),
                     );
                 });
                 ui.vertical(|ui| {
                     ui.label("nx");
-                    ui.add(egui::DragValue::new(&mut self.triangulation_grid.nx).range(1..=500));
+                    ui.add(mini_fem::numeric::drag(&mut self.triangulation_grid.nx).range(1..=500));
                 });
                 ui.vertical(|ui| {
                     ui.label("dy, мм");
                     ui.add(
-                        egui::DragValue::new(&mut self.triangulation_grid.dy)
+                        mini_fem::numeric::drag(&mut self.triangulation_grid.dy)
                             .range(1.0..=1_000_000.)
                             .speed(10.),
                     );
                 });
                 ui.vertical(|ui| {
                     ui.label("ny");
-                    ui.add(egui::DragValue::new(&mut self.triangulation_grid.ny).range(1..=500));
+                    ui.add(mini_fem::numeric::drag(&mut self.triangulation_grid.ny).range(1..=500));
                 });
             });
             ui.small("nx, ny — число ячеек. Укажите нижний левый угол сетки; Esc — отмена.");
@@ -150,11 +150,8 @@ impl Editor {
     }
     fn apply(&self) -> Result<model::GridSpec, String> {
         let parse = |i: usize| {
-            self.values[i]
-                .trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .map_err(|_| "Введите положительное число".to_owned())
+            mini_fem::numeric::parse(&self.values[i])
+                .ok_or_else(|| "Введите положительное число".to_owned())
         };
         let dx = parse(0)?;
         let dy = parse(1)?;

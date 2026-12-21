@@ -179,10 +179,8 @@ impl App {
             return;
         }
         let edit = self.load_value_edit.as_ref().unwrap();
-        let value = match edit.text.trim().replace(',', ".").parse::<f64>() {
-            Ok(value) if value.is_finite() && (value / edit.factor).is_finite() => {
-                value / edit.factor
-            }
+        let value = match mini_fem::numeric::parse(&edit.text) {
+            Some(value) if (value / edit.factor).is_finite() => value / edit.factor,
             _ => {
                 self.status = "Введите конечное числовое значение нагрузки".into();
                 return;

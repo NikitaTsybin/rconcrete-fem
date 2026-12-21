@@ -336,27 +336,13 @@ fn wall_end_guides(
     guides
 }
 
-fn seed_rectangular_lattice(
-    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
-    region: &Polygon<f64>,
-    origin: Point,
-    size: f64,
-    node_budget: usize,
-    reserved: &fronts::Cells,
-    spacing_at: impl Fn(&mini_fem::geo::Point<f64>) -> Option<f64>,
-) -> Result<Option<f64>, String> {
+// All pitch changes are constrained edges. Index the mandatory geometry once,
+// before inserting any of the mutually exclusive lattices.
+fn lattice_clearance(
+    cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
+) -> impl Fn(Point, f64) -> bool {
     use rstar::{primitives::Line, PointDistance, RTree};
 
-    let Some(bounds) = region.bounding_rect() else {
-        return Ok(None);
-    };
-    let [nx, ny] = [bounds.width(), bounds.height()].map(|length| (length / size).round() as usize);
-    if nx == 0 || ny == 0 || nx.checked_mul(ny).is_none_or(|count| count > node_budget) {
-        return Ok(None);
-    }
-    let dx = bounds.width() / nx as f64;
-    let dy = bounds.height() / ny as f64;
-    let min_distance_squared = (0.2 * dx.min(dy)).powi(2);
     let lines = cdt
         .undirected_edges()
         .filter(|edge| edge.is_constraint_edge())
@@ -374,23 +360,56 @@ fn seed_rectangular_lattice(
             })
             .collect(),
     );
+    move |local: Point, pitch: f64| {
+        let min_distance_squared = (0.2 * pitch).powi(2);
+        constraints
+            .nearest_neighbor(&local)
+            .is_none_or(|edge| edge.distance_2(&local) >= min_distance_squared)
+            && existing
+                .nearest_neighbor(&local)
+                .is_none_or(|point| point.distance_2(&local) >= min_distance_squared)
+    }
+}
+
+fn local_divisions(length: f64, step: f64) -> usize {
+    ((length / step - 1e-8).ceil() as usize).max(1)
+}
+
+fn seed_rectangular_lattice(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    region: &Polygon<f64>,
+    origin: Point,
+    size: f64,
+    local_pitch: bool,
+    node_budget: usize,
+    clear: impl Fn(Point, f64) -> bool,
+    allowed: impl Fn(&mini_fem::geo::Point<f64>) -> bool,
+) -> Result<Option<f64>, String> {
+    let Some(bounds) = region.bounding_rect() else {
+        return Ok(None);
+    };
+    let [nx, ny] = [bounds.width(), bounds.height()].map(|length| {
+        if local_pitch {
+            local_divisions(length, size)
+        } else {
+            (length / size).round() as usize
+        }
+    });
+    if nx == 0 || ny == 0 || nx.checked_mul(ny).is_none_or(|count| count > node_budget) {
+        return Ok(None);
+    }
+    let dx = bounds.width() / nx as f64;
+    let dy = bounds.height() / ny as f64;
     for i in 1..nx {
         for j in 1..ny {
             let x = bounds.min().x + i as f64 * dx;
             let y = bounds.min().y + j as f64 * dy;
             let local = [x - origin[0], y - origin[1]];
-            if reserved.covers_with_margin(local, fronts::TRANSITION_CLEARANCE_RATIO * dx.min(dy))
-                || constraints
-                    .nearest_neighbor(&local)
-                    .is_some_and(|edge| edge.distance_2(&local) < min_distance_squared)
-                || existing
-                    .nearest_neighbor(&local)
-                    .is_some_and(|point| point.distance_2(&local) < min_distance_squared)
-            {
+            if !clear(local, dx.min(dy)) {
                 continue;
             }
             let world = mini_fem::geo::Point::new(x, y);
-            if region.contains(&world) && spacing_at(&world) == Some(size) {
+            if region.contains(&world) && allowed(&world) {
                 cdt.insert(Point2::new(local[0], local[1]))
                     .map_err(|e| format!("Узел регулярной сетки: {e:?}"))?;
             }
@@ -685,9 +704,13 @@ pub(super) fn generate_with_contacts_and_pins(
                 constraints.push([*points.last().unwrap(), points[0]]);
             }
         }
-        for (area, _) in &sizing {
+        let mut local_lattices = Vec::new();
+        for (area, step) in &sizing {
             for clipped in area.intersection(&region).0 {
                 constraints.extend(segments(&clipped));
+                if backend == Backend::SpadeRegular {
+                    local_lattices.push((clipped, *step));
+                }
             }
         }
         let boundary = segments(&region);
@@ -773,17 +796,13 @@ pub(super) fn generate_with_contacts_and_pins(
                 || grid_area_at([midpoint.x(), midpoint.y()]).is_some()
             {
                 1
+            } else if fixed_contact || requested.is_some() {
+                local_divisions(length, step)
             } else {
                 // A geometric intersection may be a whole multi-metre line,
                 // unlike a previously sampled wall-contact fragment. Keeping
                 // it as one edge creates thin fans alongside a plate boundary.
-                let divisions = length / step;
-                (if fixed_contact || requested.is_some() {
-                    (divisions - 1e-8).ceil()
-                } else {
-                    divisions.round()
-                } as usize)
-                    .max(1)
+                ((length / step).round() as usize).max(1)
             };
             if count > MAX_NODES || mesh.nodes.len() + cdt.num_vertices() + count + 1 > MAX_NODES {
                 return Err("Превышен лимит исходных узлов".into());
@@ -852,19 +871,48 @@ pub(super) fn generate_with_contacts_and_pins(
         } else {
             fronts::Cells::default()
         };
+        // The clipped pieces inherit ascending step order from sizing. A point
+        // belongs to just one lattice, including overlaps with identical steps.
+        let local_at = |p: &mini_fem::geo::Point<f64>| {
+            local_lattices.iter().position(|(piece, _)| piece.contains(p))
+        };
+        let mut local_areas = Vec::with_capacity(local_lattices.len());
         let regular_area = if matches!(backend, Backend::SpadeRegular | Backend::SpadeFront) {
-            let budget = MAX_NODES.saturating_sub(mesh.nodes.len() + cdt.num_vertices());
+            let clearance = lattice_clearance(&cdt);
+            let clear = |p, pitch| {
+                !reserved.covers_with_margin(p, fronts::TRANSITION_CLEARANCE_RATIO * pitch)
+                    && clearance(p, pitch)
+            };
+            let budget = |used: usize| MAX_NODES.saturating_sub(mesh.nodes.len() + used);
+            for (index, (piece, step)) in local_lattices.iter().enumerate() {
+                let available = budget(cdt.num_vertices());
+                local_areas.push(seed_rectangular_lattice(
+                    &mut cdt,
+                    piece,
+                    origin,
+                    *step,
+                    true,
+                    available,
+                    clear,
+                    |p| grid_area_at([p.x(), p.y()]).is_none() && local_at(p) == Some(index),
+                )?);
+            }
+            let available = budget(cdt.num_vertices());
             seed_rectangular_lattice(
                 &mut cdt,
                 &region,
                 origin,
                 size,
-                budget,
-                &reserved,
-                |point| {
-                    grid_area_at([point.x(), point.y()])
-                        .is_none()
-                        .then(|| step_at(point))
+                false,
+                available,
+                clear,
+                |p| {
+                    grid_area_at([p.x(), p.y()]).is_none()
+                        && if backend == Backend::SpadeRegular {
+                            local_at(p).is_none()
+                        } else {
+                            step_at(p) == size
+                        }
                 },
             )?
         } else {
@@ -886,10 +934,17 @@ pub(super) fn generate_with_contacts_and_pins(
         }
         // Parity-based exclude_outer_faces would incorrectly remove support interiors.
         // Refine the CDT, then classify by the actual slab-minus-holes domain.
+        // Each intended rectangle enters the CDT as two triangles. Preserve
+        // both halves through Spade refinement and the per-face size check.
+        let max_lattice_area = local_areas
+            .iter()
+            .flatten()
+            .copied()
+            .fold(regular_area.unwrap_or(0.), f64::max);
         let max_area = grids
             .iter()
             .fold(
-                (3_f64.sqrt() * 0.25 * max_size * max_size).max(regular_area.unwrap_or(0.)),
+                (3_f64.sqrt() * 0.25 * max_size * max_size).max(max_lattice_area),
                 |area, grid| area.max(grid.cell_area() * 0.5 * (1. + 1e-8)),
             )
             .max(reserved.max_triangle_area())
@@ -968,11 +1023,24 @@ pub(super) fn generate_with_contacts_and_pins(
                         );
                         let world =
                             mini_fem::geo::Point::new(center.x + origin[0], center.y + origin[1]);
-                        let step = step_at(&world);
+                        let target = if backend == Backend::SpadeRegular {
+                            if let Some(i) = local_at(&world) {
+                                // A narrow clipped strip must not impose a much
+                                // smaller area than the requested local step.
+                                let step = local_lattices[i].1;
+                                (3_f64.sqrt() * 0.25 * step * step).max(local_areas[i].unwrap_or(0.))
+                            } else {
+                                regular_area.unwrap_or(3_f64.sqrt() * 0.25 * size * size)
+                            }
+                        } else {
+                            let step = step_at(&world);
+                            regular_area
+                                .filter(|_| step == size)
+                                .unwrap_or(3_f64.sqrt() * 0.25 * step * step)
+                        };
                         let target_area = grid_area_at([world.x(), world.y()])
                             .or_else(|| reserved.triangle_area([center.x, center.y]))
-                            .or(regular_area.filter(|_| step == size))
-                            .unwrap_or(3_f64.sqrt() * 0.25 * step * step);
+                            .unwrap_or(target);
                         (area > target_area * 1.000001
                             && region.contains(&world)
                             && !seams.contains(f.vertices().map(|v| v.index())))
@@ -1977,6 +2045,55 @@ mod tests {
         );
         assert!(mesh.elements.len() > 100);
     }
+    #[test]
+    fn regular_mesh_fits_local_rows_to_the_region_edges() {
+        use super::super::quad_mesh::{process, Options};
+
+        // Neither the origin nor the width is aligned with the background
+        // lattice. The local pitch is a maximum, including on the perimeter.
+        for (global, step, nx, ny) in [(500., 100., 23, 18), (200., 500., 5, 4)] {
+            let slab = rect(1, Kind::Slab, None, 0., 0., 6000., 5000.);
+            let mut zone = rect(2, Kind::MeshRegion, Some(1), 1120., 1340., 2300., 1800.);
+            zone.refinement = Some(model::Refinement {
+                name: "Local".into(),
+                size: step,
+                inactive_edges: Vec::new(),
+            });
+            let options = Options {
+                backend: Backend::SpadeRegular,
+                optimise: true,
+                ..Options::default()
+            };
+            let mesh = process(
+                generate_backend(&[slab, zone], global, options.backend).unwrap(),
+                options,
+            )
+            .unwrap();
+            let mut cells = BTreeSet::new();
+            for quad in &mesh.quads {
+                let points = quad.nodes.map(|n| {
+                    let [x, y] = mesh.nodes[n].xy;
+                    [
+                        (x - 1120.) * nx as f64 / 2300.,
+                        (y - 1340.) * ny as f64 / 1800.,
+                    ]
+                });
+                let [cx, cy] = [0, 1].map(|k| points.iter().map(|p| p[k]).sum::<f64>() / 4.);
+                if !(0.0..nx as f64).contains(&cx) || !(0.0..ny as f64).contains(&cy) {
+                    continue;
+                }
+                for [i, j] in [[0., 0.], [1., 0.], [1., 1.], [0., 1.]] {
+                    let corner = [cx.floor() + i, cy.floor() + j];
+                    assert!(points.iter().any(|p| {
+                        (p[0] - corner[0]).abs() < 1e-5 && (p[1] - corner[1]).abs() < 1e-5
+                    }), "missing {corner:?} in {points:?}");
+                }
+                assert!(cells.insert((cx as usize, cy as usize)));
+            }
+            assert_eq!(cells.len(), nx * ny, "global={global}, local={step}");
+        }
+    }
+
     #[test]
     fn local_regions_keep_conformity_and_use_smaller_size_in_overlap() {
         let mut a = rect(2, Kind::MeshRegion, Some(1), 1000., 1000., 2000., 2000.);

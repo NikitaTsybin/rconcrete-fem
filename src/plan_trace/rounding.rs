@@ -274,7 +274,7 @@ impl App {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Округление, мм").on_hover_text("Округление X/Y всех исходных объектов и нагрузок до ближайшего кратного шага. У кривых округляются управляющие точки");
-            ui.add(egui::DragValue::new(&mut self.rounding_step).speed(1.).range(0.001..=1_000_000.));
+            ui.add(mini_fem::numeric::drag(&mut self.rounding_step).speed(1.).range(0.001..=1_000_000.));
             if ui.add_enabled(self.rounding_ready(),egui::Button::new("Применить"))
                 .on_disabled_hover_text("Снимите блокировку исходных данных и типов объектов; завершите текущую операцию")
                 .clicked(){if let Err(e)=self.round_coordinates(){self.status=e;}}
@@ -282,14 +282,14 @@ impl App {
         ui.horizontal_wrapped(|ui|{
             ui.checkbox(&mut self.rounding_options.cluster,"По радиусу")
                 .on_hover_text("Привязывать к ближайшей заблокированной вершине в радиусе. Остальные близкие вершины объединяются и округляются.");
-            ui.add_enabled(self.rounding_options.cluster,egui::DragValue::new(&mut self.rounding_options.radius_mm).range(0.001..=1e6).suffix(" мм"));
+            ui.add_enabled(self.rounding_options.cluster,mini_fem::numeric::drag(&mut self.rounding_options.radius_mm).range(0.001..=1e6).suffix(" мм"));
             egui::ComboBox::from_id_salt("round_scope").selected_text(if self.rounding_options.by_floor{"По этажам"}else{"По всей модели"}).show_ui(ui,|ui|{ui.selectable_value(&mut self.rounding_options.by_floor,true,"По этажам");ui.selectable_value(&mut self.rounding_options.by_floor,false,"По всей модели");});
         }).response.on_hover_text("Близкие вершины объединяются вокруг опорной точки без цепного слияния удалённых точек. Центр группы округляется один раз. По всей модели выравнивает XY также между разными этажами. Учитывается выделение.");
         self.wall_connection_controls(ui);
         self.boundary_alignment_controls(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label("Отклонение, мм").on_hover_text("Максимальное расстояние исходных вершин до нового прямого отрезка. 0 — только строго прямолинейные участки");
-            ui.add(egui::DragValue::new(&mut self.simplify_tolerance).speed(0.1).range(0. ..=1000.));
+            ui.add(mini_fem::numeric::drag(&mut self.simplify_tolerance).speed(0.1).range(0. ..=1000.));
             let enabled = self.rounding_ready();
             let button = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::Vec2::splat(crate::plan_trace::app::ICON_BUTTON_SIZE)));
             button.widget_info(|| egui::WidgetInfo::labeled(
@@ -319,7 +319,7 @@ impl App {
             .on_hover_text("Объединить совпадающие стены/колонны соседних этажей с одинаковыми жёсткостями, если на стыке нет плиты, примыкающей стены, балки или явной опоры. Ctrl+Z — отменить")
             .clicked(){if let Err(e)=self.merge_vertical_members(){self.status=e;}}
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::DragValue::new(&mut self.rectify_angle_deg)
+            ui.add(mini_fem::numeric::drag(&mut self.rectify_angle_deg)
                 .range(0. ..=15.).speed(0.1).suffix("°"))
                 .on_hover_text("Отклонение ребра от X или Y");
             if ui.add_enabled(self.rounding_ready(), egui::Button::new("Исправить углы"))

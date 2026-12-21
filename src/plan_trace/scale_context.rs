@@ -151,7 +151,7 @@ impl App {
                     *value *= factor;
                 }
                 for label in &mut entry.bounds.labels {
-                    if let Ok(v) = label.replace(',', ".").parse::<f64>() {
+                    if let Some(v) = mini_fem::numeric::parse(label) {
                         *label = (v * factor).to_string();
                     }
                 }

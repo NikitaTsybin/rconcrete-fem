@@ -228,9 +228,9 @@ impl App {
                     }
                     ui.label(["Объединить","Разбить","Фаска","Смещение"][index]);
                     if index==2 {
-                        ui.add(egui::DragValue::new(&mut self.cad_edit.radius).range(0. ..=1e6).speed(10.).prefix("R ").suffix(" мм")).on_hover_text("R = 0 — острый угол. R > 0 — радиус новой дуги, в том числе вместо существующего скругления.");
+                        ui.add(mini_fem::numeric::drag(&mut self.cad_edit.radius).range(0. ..=1e6).speed(10.).prefix("R ").suffix(" мм")).on_hover_text("R = 0 — острый угол. R > 0 — радиус новой дуги, в том числе вместо существующего скругления.");
                     }else if index==3{
-                        ui.add(egui::DragValue::new(&mut self.cad_edit.distance).range(0.1..=1e6).speed(10.).suffix(" мм")).on_hover_text("Расстояние по нормали к исходной линии");
+                        ui.add(mini_fem::numeric::drag(&mut self.cad_edit.distance).range(0.1..=1e6).speed(10.).suffix(" мм")).on_hover_text("Расстояние по нормали к исходной линии");
                         ui.checkbox(&mut self.cad_edit.copy,"Копия");
                     }
                 });

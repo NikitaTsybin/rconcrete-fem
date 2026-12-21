@@ -77,6 +77,8 @@ pub struct DatabaseConcrete {
     pub class: usize,
     pub factor: f64,
     pub alternative_factor: f64,
+    #[serde(default = "DatabaseConcrete::legacy_weight")]
+    pub weight: super::loads::Magnitude,
 }
 impl Default for DatabaseConcrete {
     fn default() -> Self {
@@ -84,11 +86,20 @@ impl Default for DatabaseConcrete {
             class: super::reinforcement::Settings::default().concrete,
             factor: 1.,
             alternative_factor: 1.,
+            weight: Material::default().weight,
         }
     }
 }
 
 impl DatabaseConcrete {
+    // Old projects used this fixed weight regardless of the custom material fields.
+    fn legacy_weight() -> super::loads::Magnitude {
+        super::loads::Magnitude {
+            value: 2.5,
+            units: super::loads::ForceUnits::TonForce,
+        }
+    }
+
     fn modulus_data(self, alternative: bool) -> (&'static str, f64, f64) {
         let classes = &super::reinforcement::CONCRETE;
         let (class, _, initial, _, _) = classes[self.class.min(classes.len() - 1)];
@@ -123,10 +134,7 @@ impl NamedMaterial {
         ElasticMaterial {
             e_mpa: initial * factor,
             nu: 0.2,
-            rho: super::loads::Magnitude {
-                value: 2.5,
-                units: super::loads::ForceUnits::TonForce,
-            },
+            rho: concrete.weight,
         }
     }
 }
@@ -689,6 +697,11 @@ impl Library {
                 elastic.apply(&mut material);
                 material.validate()?;
             }
+            if let Some(concrete) = record.concrete {
+                if !concrete.weight.value.is_finite() || concrete.weight.value < 0. {
+                    return Err("Некорректный объёмный вес бетона".into());
+                }
+            }
         }
         for record in self.designs.values() {
             record.settings.validate_source()?;
@@ -828,6 +841,10 @@ mod tests {
             class: 3,
             factor: 0.8,
             alternative_factor: 0.45,
+            weight: super::super::loads::Magnitude {
+                value: 24.,
+                units: super::super::loads::ForceUnits::KiloNewton,
+            },
         });
         library.alternative_enabled = true;
         let data = serde_json::to_vec(&library).unwrap();
@@ -837,8 +854,24 @@ mod tests {
         assert_eq!(first.e_mpa, 32500. * 0.8);
         assert_eq!(second.e_mpa, 32500. * 0.45);
         assert_eq!(first.nu, second.nu);
+        assert_eq!(first.weight.value, 24.);
+        assert_eq!(first.weight.units, super::super::loads::ForceUnits::KiloNewton);
         assert_eq!(first.weight, second.weight);
         assert_eq!(first.thickness_mm, second.thickness_mm);
+    }
+
+    #[test]
+    fn new_concrete_uses_design_weight_and_legacy_concrete_keeps_its_original_weight() {
+        let new_weight = DatabaseConcrete::default().weight;
+        assert_eq!(new_weight, Material::default().weight);
+        assert_eq!(new_weight.value, 2.75);
+        assert_eq!(new_weight.units, super::super::loads::ForceUnits::TonForce);
+        let concrete: DatabaseConcrete = serde_json::from_str(
+            r#"{"class":3,"factor":0.8,"alternative_factor":0.45}"#,
+        )
+        .unwrap();
+        assert_eq!(concrete.weight.value, 2.5);
+        assert_eq!(concrete.weight.units, super::super::loads::ForceUnits::TonForce);
     }
 
     #[test]

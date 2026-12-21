@@ -301,7 +301,7 @@ impl App {
                         p.kind = Some(kind);
                         if kind == Kind::VerticalAngle {
                             ui.add(
-                                egui::DragValue::new(&mut p.alpha_deg)
+                                mini_fem::numeric::drag(&mut p.alpha_deg)
                                     .prefix("α ")
                                     .suffix("°")
                                     .range(-360. ..=360.)
@@ -309,7 +309,7 @@ impl App {
                             );
                         } else {
                             ui.add(
-                                egui::DragValue::new(&mut p.offset_mm)
+                                mini_fem::numeric::drag(&mut p.offset_mm)
                                     .suffix(" мм")
                                     .range(-1e9..=1e9)
                                     .speed(100.)

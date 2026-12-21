@@ -252,11 +252,7 @@ fn column_number_edit(
     let change = commit.then(|| {
         dirty = false;
         (
-            draft
-                .trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .unwrap_or(f64::NAN),
+            mini_fem::numeric::parse(&draft).unwrap_or(f64::NAN),
             response.id,
         )
     });
@@ -2081,7 +2077,7 @@ impl App {
         }));
         let mut value = shared.unwrap_or(0.);
         let response = ui.add(
-            egui::DragValue::new(&mut value)
+            mini_fem::numeric::drag(&mut value)
                 .range(-1e8..=1e8)
                 .speed(1.)
                 .update_while_editing(false)
@@ -2124,7 +2120,7 @@ impl App {
             ui.label(label);
             let shared = common(transforms.iter().copied().map(|t| property.read(t)));
             let mut value = shared.unwrap_or(default);
-            let mut control = egui::DragValue::new(&mut value)
+            let mut control = mini_fem::numeric::drag(&mut value)
                 .speed(speed)
                 .update_while_editing(false)
                 .custom_formatter(move |number, decimals| {
@@ -2147,7 +2143,7 @@ impl App {
             ui.label("Прозрачность, %");
             let shared=common(items.iter().filter_map(|item|match item {Item::Underlay(id)=>self.underlays.iter().find(|u|u.id==*id).map(|u|u.transparency),_=>None}));
             let mut value=shared.unwrap_or(0.) as f64*100.;
-            let response=ui.add(egui::DragValue::new(&mut value).range(0. ..=100.).speed(1.).update_while_editing(false)
+            let response=ui.add(mini_fem::numeric::drag(&mut value).range(0. ..=100.).speed(1.).update_while_editing(false)
                 .custom_formatter(move|v,_|shared.map_or_else(||"Различные".into(), |_|format!("{v:.0}"))));
             if response.changed() {patches.push((Change::UnderlayTransparency((value/100.) as f32),response.id));}
             ui.end_row();
@@ -2218,7 +2214,7 @@ impl App {
                             ui.label("Толщина линии, пкс");
                             let shared = common(styles.iter().map(|style| style.width));
                             let mut width = shared.unwrap_or(styles[0].width);
-                            let response = ui.add(egui::DragValue::new(&mut width).range(0.1..=20.).speed(0.1)
+                            let response = ui.add(mini_fem::numeric::drag(&mut width).range(0.1..=20.).speed(0.1)
                                 .update_while_editing(false).custom_formatter(move |value,_| shared.map_or_else(|| "Различные".into(), |_| format!("{value:.1}"))))
                                 .on_hover_text("Экранная толщина линии, не зависит от масштаба модели");
                             if response.changed() { patches.push((Change::AuxiliaryWidth(width), response.id)); }
@@ -2228,7 +2224,7 @@ impl App {
                             ui.label("Продление осей, мм");
                             let shared=common(items.iter().map(|i|self.property_contour(i.id()).unwrap().placement.axis_extension_mm));
                             let mut value=shared.unwrap_or(2000.);
-                            let response=ui.add(egui::DragValue::new(&mut value).range(0. ..=1e6).speed(100.).update_while_editing(false).custom_formatter(move|v,_|shared.map_or_else(||"Различные".into(),|_|format!("{v:.1}")))).on_hover_text("Продление линии и вынос марки от каждого конца. Исходные точки и привязки сохраняются.");
+                            let response=ui.add(mini_fem::numeric::drag(&mut value).range(0. ..=1e6).speed(100.).update_while_editing(false).custom_formatter(move|v,_|shared.map_or_else(||"Различные".into(),|_|format!("{v:.1}")))).on_hover_text("Продление линии и вынос марки от каждого конца. Исходные точки и привязки сохраняются.");
                             if response.changed(){patches.push((Change::AxisExtension(value),response.id));}ui.end_row();
                         }
                         ui.label(if items.iter().all(|i|matches!(i,Item::Contour(id) if self.property_contour(*id).is_some_and(|c|c.kind==Kind::Axis))) { "Размещение" } else if items.iter().all(|i|matches!(i,Item::Underlay(_))) { "Отображать на этаже" } else { "Этаж" });
@@ -2323,7 +2319,7 @@ impl App {
                                 ui.label(format!("Интенсивность (расчётная), {}", self.load_units.intensity_label(dimension)));
                                 let value=common(contours.iter().map(|c|c.load.as_ref().unwrap().magnitude.in_units(self.load_units,self.gravity)));
                                 let mut number=value.unwrap_or(0.);
-                                let response=ui.add(egui::DragValue::new(&mut number).speed(0.1).update_while_editing(false)
+                                let response=ui.add(mini_fem::numeric::drag(&mut number).speed(0.1).update_while_editing(false)
                                     .custom_formatter(move|v,_|value.map_or_else(||"Различные".into(),|_|format!("{v:.4}"))));
                                 if response.changed() {patches.push((Change::LoadMagnitude(crate::plan_trace::loads::Magnitude {value:number,units:self.load_units}),response.id));}ui.end_row();
                                 if dimension == 2 {
@@ -2352,7 +2348,7 @@ impl App {
                                 ui.label(label);
                                 let shared = common(contours.iter().map(|c| if bottom { c.placement.wall_opening_bottom_mm } else { c.placement.wall_opening_height_mm }));
                                 let mut value = shared.unwrap_or(if bottom { 0. } else { 2100. });
-                                let response = ui.add_enabled(can_move, egui::DragValue::new(&mut value)
+                                let response = ui.add_enabled(can_move, mini_fem::numeric::drag(&mut value)
                                     .range(if bottom {-1e6..=1e6} else {0.001..=1e6})
                                     .speed(10.).update_while_editing(false)
                                     .custom_formatter(move|v,_|shared.map_or_else(||"Различные".into(), |_|format!("{v:.1}"))))
@@ -2368,7 +2364,7 @@ impl App {
                         if contours.iter().all(|c| c.kind == Kind::Slab) {
                             ui.label("Абсолютно жёсткая вставка Z, мм");
                             let mut value = common(contours.iter().map(|c| c.placement.slab_rigid_z_mm)).unwrap_or(0.);
-                            let r = ui.add_enabled(can_move, egui::DragValue::new(&mut value).range(-1e6..=1e6).update_while_editing(false));
+                            let r = ui.add_enabled(can_move, mini_fem::numeric::drag(&mut value).range(-1e6..=1e6).update_while_editing(false));
                             if r.changed() { patches.push((Change::SlabRigidZ(value), r.id)); }
                             ui.end_row();
                         }
@@ -2485,7 +2481,7 @@ impl App {
                                 ui.label(label);
                                 let shared=common(contours.iter().map(|c|c.placement.rigid_yz_mm[axis]));
                                 let mut value=shared.unwrap_or(0.);
-                                let response=ui.add_enabled(can_move, egui::DragValue::new(&mut value).range(-1e6..=1e6).speed(1.).update_while_editing(false))
+                                let response=ui.add_enabled(can_move, mini_fem::numeric::drag(&mut value).range(-1e6..=1e6).speed(1.).update_while_editing(false))
                                     .on_hover_text("От узлов схемы к упругой оси стержня, по местным осям сечения с учётом поворота. Одинаково на обоих концах каждого КЭ. Плюс — по направлению оси.");
                                 if response.changed(){patches.push((Change::RigidOffset(axis,value),response.id));}ui.end_row();
                             }
@@ -2502,7 +2498,7 @@ impl App {
                             ui.label("Размер КЭ, мм");
                             let shared = common(contours.iter().filter_map(|c| c.refinement.as_ref().map(|r| r.size)));
                             let mut size = shared.unwrap_or(self.mesh_size);
-                            let mut field = egui::DragValue::new(&mut size)
+                            let mut field = mini_fem::numeric::drag(&mut size)
                                 .range(100. ..=1e6).speed(10.).update_while_editing(false);
                             if shared.is_none() {
                                 field = field.custom_formatter(|_, _| "Различные".into());
@@ -2518,7 +2514,7 @@ impl App {
                             ui.label("Размер КЭ, мм");
                             let value=common(contours.iter().map(|c|c.mesh_size_mm));let mut size=value.unwrap_or(0.);
                             let enabled=contours.iter().any(|c| c.kind!=Kind::Column || c.placement.column_subdivide);
-                            let response=ui.add_enabled(enabled,egui::DragValue::new(&mut size).range(0. ..=1e6).speed(50.).custom_formatter(move|v,_|value.map_or_else(||"Различные".into(), |_|format!("{v:.0}")))).on_hover_text("0 — общий размер КЭ из проекта; индивидуальный размер не менее 100 мм")
+                            let response=ui.add_enabled(enabled,mini_fem::numeric::drag(&mut size).range(0. ..=1e6).speed(50.).custom_formatter(move|v,_|value.map_or_else(||"Различные".into(), |_|format!("{v:.0}")))).on_hover_text("0 — общий размер КЭ из проекта; индивидуальный размер не менее 100 мм")
                                 .on_disabled_hover_text("Включите «Разбивать на КЭ». Сохранённый размер применяется только при включённой галочке.");
                             if response.changed(){patches.push((Change::MeshSize(if size>0. {size.max(100.)} else {0.}),response.id));}ui.end_row();
                         }
@@ -2657,7 +2653,7 @@ impl App {
                                     let value=common(contours.iter().map(|c|level_ref_read(c,slot).offset_mm));
                                     let original=value.unwrap_or(0.);
                                     let mut offset=original;
-                                    let response=ui.add_enabled(can_move, egui::DragValue::new(&mut offset).speed(10.).range(-1e6..=1e6).update_while_editing(false).custom_formatter(move|v,_|if value.is_none(){"Различные".into()}else{format!("{v:.1}")}))
+                                    let response=ui.add_enabled(can_move, mini_fem::numeric::drag(&mut offset).speed(10.).range(-1e6..=1e6).update_while_editing(false).custom_formatter(move|v,_|if value.is_none(){"Различные".into()}else{format!("{v:.1}")}))
                                         .on_hover_text("Смещение по Z относительно выбранной привязки, мм");
                                     ui.label("мм");
                                     let applied=offset!=original || value.is_none() && response.changed() && response.lost_focus();
@@ -2692,7 +2688,7 @@ impl App {
                                     let original = value.unwrap_or(0.);
                                     let mut offset = original;
                                     ui.horizontal(|ui| {
-                                        let response = ui.add_enabled(can_move, egui::DragValue::new(&mut offset).speed(10.)
+                                        let response = ui.add_enabled(can_move, mini_fem::numeric::drag(&mut offset).speed(10.)
                                             .range(-1e6..=1e6).update_while_editing(false)
                                             .custom_formatter(move |v, _| value.map_or_else(|| "Различные".into(), |_| format!("{v:.1}"))))
                                             .on_hover_text("Смещение по Z относительно выбранной привязки, мм");

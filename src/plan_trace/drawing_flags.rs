@@ -355,11 +355,9 @@ impl TextStyle {
         }
     }
     pub fn numeric_text(self, raw: &str) -> String {
-        raw.trim()
-            .replace(',', ".")
-            .parse::<f64>()
+        mini_fem::numeric::parse(raw)
             .map(|v| self.number(v))
-            .unwrap_or_else(|_| raw.to_owned())
+            .unwrap_or_else(|| raw.to_owned())
     }
 }
 impl App {
@@ -610,7 +608,7 @@ impl App {
             ui.label("g, м/с²");
             ui.add_enabled(
                 !self.input_locked,
-                egui::DragValue::new(&mut self.gravity)
+                mini_fem::numeric::drag(&mut self.gravity)
                     .range(0.001..=1000.)
                     .speed(0.01),
             );
@@ -629,7 +627,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.label("Кегль");
                 ui.add(
-                    egui::DragValue::new(&mut self.display_text.size)
+                    mini_fem::numeric::drag(&mut self.display_text.size)
                         .range(6. ..=48.)
                         .speed(0.5),
                 );
@@ -701,7 +699,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Размер точки");
             ui.add(
-                egui::DragValue::new(&mut self.point_size)
+                mini_fem::numeric::drag(&mut self.point_size)
                     .range(1. ..=30.)
                     .speed(0.5)
                     .suffix(" px"),
@@ -814,7 +812,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Прозрачность пространств");
             ui.add(
-                egui::Slider::new(&mut self.drawing_visibility.space_transparency, 0. ..=1.)
+                mini_fem::numeric::slider(&mut self.drawing_visibility.space_transparency, 0. ..=1.)
                     .fixed_decimals(2),
             )
             .on_hover_text(
@@ -1032,7 +1030,7 @@ fn rigid_color() -> [u8; 3] {
 fn opacity_control(ui: &mut egui::Ui, value: &mut f32) {
     ui.scope(|ui| {
         ui.spacing_mut().slider_width = 62.;
-        ui.add(egui::Slider::new(value, 0.05..=1.).fixed_decimals(2))
+        ui.add(mini_fem::numeric::slider(value, 0.05..=1.).fixed_decimals(2))
             .on_hover_text("Непрозрачность");
     });
 }

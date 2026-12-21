@@ -379,7 +379,7 @@ impl App {
                                     let mut percent = object.transparency * 100.;
                                     if ui
                                         .add(
-                                            egui::Slider::new(&mut percent, 0. ..=100.)
+                                            mini_fem::numeric::slider(&mut percent, 0. ..=100.)
                                                 .text("Прозрачность, %"),
                                         )
                                         .changed()
@@ -399,7 +399,7 @@ impl App {
                                                 if ui
                                                     .add_sized(
                                                         [70., 20.],
-                                                        egui::DragValue::new(&mut scale)
+                                                        mini_fem::numeric::drag(&mut scale)
                                                             .speed(0.01)
                                                             .range(1e-9..=1e9),
                                                     )
@@ -416,14 +416,14 @@ impl App {
                                                 changed |= ui
                                                     .add_sized(
                                                         [70., 20.],
-                                                        egui::DragValue::new(&mut object.origin[0])
+                                                        mini_fem::numeric::drag(&mut object.origin[0])
                                                             .speed(10.),
                                                     )
                                                     .changed();
                                                 changed |= ui
                                                     .add_sized(
                                                         [70., 20.],
-                                                        egui::DragValue::new(&mut object.origin[1])
+                                                        mini_fem::numeric::drag(&mut object.origin[1])
                                                             .speed(10.),
                                                     )
                                                     .changed();
@@ -721,7 +721,7 @@ fn layer_controls(ui: &mut egui::Ui, layers: &mut BTreeMap<String, LayerStyle>, 
                             style.color = Some(color);
                         }
                         ui.add(
-                            egui::DragValue::new(&mut style.width)
+                            mini_fem::numeric::drag(&mut style.width)
                                 .speed(0.1)
                                 .range(0.1..=12.),
                         );

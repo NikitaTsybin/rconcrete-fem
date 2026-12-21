@@ -30,14 +30,14 @@ impl App {
                         ui.selectable_value(&mut settings.structure,Structure::Building,"Здание");
                         ui.selectable_value(&mut settings.structure,Structure::Tower,"Башня");
                     });
-                    ui.label("Уровень земли, мм");ui.add(egui::DragValue::new(&mut settings.ground_mm).speed(50.).range(-1e9..=1e9));ui.end_row();
-                    ui.label("Аэродинамический c");ui.add(egui::DragValue::new(&mut settings.coefficient).speed(0.05).range(0.01..=10.))
+                    ui.label("Уровень земли, мм");ui.add(mini_fem::numeric::drag(&mut settings.ground_mm).speed(50.).range(-1e9..=1e9));ui.end_row();
+                    ui.label("Аэродинамический c");ui.add(mini_fem::numeric::drag(&mut settings.coefficient).speed(0.05).range(0.01..=10.))
                         .on_hover_text("Суммарный коэффициент сопротивления задаётся пользователем по СП. По умолчанию 1,3 = 0,8 + 0,5. Эквивалентная нагрузка целиком прикладывается к наветренному контуру, второй раз на подветренную сторону не добавляется.");
-                    ui.label("γf");ui.add(egui::DragValue::new(&mut settings.gamma_f).speed(0.05).range(0.01..=10.));ui.end_row();
-                    ui.label("H здания, м");ui.add(egui::DragValue::new(&mut settings.height_m).speed(0.5).range(0. ..=300.));
+                    ui.label("γf");ui.add(mini_fem::numeric::drag(&mut settings.gamma_f).speed(0.05).range(0.01..=10.));ui.end_row();
+                    ui.label("H здания, м");ui.add(mini_fem::numeric::drag(&mut settings.height_m).speed(0.5).range(0. ..=300.));
                     ui.label("w₀, кПа");ui.label(format!("{:.2}",norm::REGIONS[settings.region].1));ui.end_row();
-                    ui.label("Lx, м");ui.add(egui::DragValue::new(&mut settings.lx_m).speed(0.5).range(0. ..=10000.));
-                    ui.label("Ly, м");ui.add(egui::DragValue::new(&mut settings.ly_m).speed(0.5).range(0. ..=10000.));ui.end_row();
+                    ui.label("Lx, м");ui.add(mini_fem::numeric::drag(&mut settings.lx_m).speed(0.5).range(0. ..=10000.));
+                    ui.label("Ly, м");ui.add(mini_fem::numeric::drag(&mut settings.ly_m).speed(0.5).range(0. ..=10000.));ui.end_row();
                 });
                 ui.small("H, Lx, Ly: 0 — по модели. H над землёй; габариты для ze — без стилобата, их можно уточнить вручную.");
                 ui.horizontal(|ui|{ui.label("Направления:");for(a,label)in LABELS.iter().enumerate(){ui.checkbox(&mut settings.directions[a],*label);}});

@@ -548,7 +548,7 @@ impl App {
                                     let mut value = limit.in_units(self.load_units, self.gravity);
                                     if ui
                                         .add(
-                                            egui::DragValue::new(&mut value)
+                                            mini_fem::numeric::drag(&mut value)
                                                 .speed(0.1)
                                                 .update_while_editing(false),
                                         )

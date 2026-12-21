@@ -528,13 +528,13 @@ pub(super) fn parameters(ui: &mut egui::Ui, n: &mut Node) -> bool {
     match n.kind {
         NodeKind::Integer => {
             changed |= property_row(ui, "Число", |ui| {
-                ui.add(egui::DragValue::new(&mut n.value.integer)).changed()
+                ui.add(mini_fem::numeric::drag(&mut n.value.integer)).changed()
             });
         }
         NodeKind::Float => {
             changed |= property_row(ui, "Число", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut n.value.number)
+                    mini_fem::numeric::drag(&mut n.value.number)
                         .range(-1e15..=1e15)
                         .speed(0.1),
                 )

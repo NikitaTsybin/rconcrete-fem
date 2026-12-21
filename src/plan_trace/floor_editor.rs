@@ -135,12 +135,7 @@ pub(in crate::plan_trace::app) struct Editor {
 }
 
 fn number(text: &str) -> Result<f64, String> {
-    text.trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| "Введите число в миллиметрах".into())
+    mini_fem::numeric::parse(text).ok_or_else(|| "Введите число в миллиметрах".into())
 }
 
 // Check every cell against the same original floor layout before committing a paste.

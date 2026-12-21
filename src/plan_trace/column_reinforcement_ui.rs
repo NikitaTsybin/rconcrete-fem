@@ -108,7 +108,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, settings: &mut reinforcement:
             ] {
                 ui.label(label);
                 ui.add(
-                    egui::DragValue::new(value)
+                    mini_fem::numeric::drag(value)
                         .range(range)
                         .speed(speed)
                         .update_while_editing(false),

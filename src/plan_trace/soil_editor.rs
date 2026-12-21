@@ -191,17 +191,17 @@ impl Editor {
                     for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                         ui.label(axis);
                         changed |= ui
-                            .add(egui::DragValue::new(&mut self.draft.ground[i]).speed(0.1))
+                            .add(mini_fem::numeric::drag(&mut self.draft.ground[i]).speed(0.1))
                             .changed();
                         changed |= ui
-                            .add(egui::DragValue::new(&mut self.draft.model[i]).speed(0.1))
+                            .add(mini_fem::numeric::drag(&mut self.draft.model[i]).speed(0.1))
                             .changed();
                         ui.end_row();
                     }
                 });
                 changed |= ui
                     .add(
-                        egui::DragValue::new(&mut self.draft.angle)
+                        mini_fem::numeric::drag(&mut self.draft.angle)
                             .prefix("α ")
                             .suffix("°"),
                     )
@@ -274,12 +274,12 @@ impl Editor {
                             ui.label(id.to_string());
                             const MPA_PER_TF_M2: f64 = 0.00980665;
                             let mut e = m.e * MPA_PER_TF_M2;
-                            if ui.add(egui::DragValue::new(&mut e).speed(0.1)).changed() {
+                            if ui.add(mini_fem::numeric::drag(&mut e).speed(0.1)).changed() {
                                 m.e = e / MPA_PER_TF_M2;
                                 changed = true;
                             }
                             changed |= ui
-                                .add(egui::DragValue::new(&mut m.gamma).speed(0.01))
+                                .add(mini_fem::numeric::drag(&mut m.gamma).speed(0.01))
                                 .changed();
                             if ui
                                 .add_enabled(!used.contains(&id), egui::Button::new("−"))
@@ -368,7 +368,7 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .add(
-                    egui::DragValue::new(&mut h.id)
+                    mini_fem::numeric::drag(&mut h.id)
                         .range(1..=u32::MAX)
                         .prefix("№ "),
                 )
@@ -379,7 +379,7 @@ impl Editor {
                     .zip(["X ", "Y ", "Устье Z "])
             {
                 changed |= ui
-                    .add(egui::DragValue::new(v).speed(0.1).prefix(axis).suffix(" м"))
+                    .add(mini_fem::numeric::drag(v).speed(0.1).prefix(axis).suffix(" м"))
                     .changed();
             }
         });
@@ -422,7 +422,7 @@ impl Editor {
                             changed |= l.material_id != before;
                             ui.label(format!("{top:.3}"));
                             changed |= ui
-                                .add(egui::DragValue::new(&mut l.bottom_z).speed(0.1))
+                                .add(mini_fem::numeric::drag(&mut l.bottom_z).speed(0.1))
                                 .changed();
                             top = l.bottom_z;
                             if ui.small_button("−").on_hover_text("Удалить слой").clicked()
@@ -797,7 +797,7 @@ impl App {
                     ui.checkbox(&mut editor.excavate, "Выдавливание фундаментом")
                         .on_hover_text("Показать выемки над плитами с учётом основания");
                     ui.label("Непрозрачность грунта");
-                    ui.add(egui::Slider::new(
+                    ui.add(mini_fem::numeric::slider(
                         &mut self.drawing_visibility.ground_opacity,
                         0.05..=1.,
                     ));

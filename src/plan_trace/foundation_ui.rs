@@ -133,7 +133,7 @@ impl App {
                     ui.label(format!("C1, {}/м³", units.label()));
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
-                            egui::DragValue::new(&mut self.foundation_round_step)
+                            mini_fem::numeric::drag(&mut self.foundation_round_step)
                                 .range(0.01..=10000.)
                                 .suffix(" мм")
                                 .update_while_editing(false),
@@ -148,7 +148,7 @@ impl App {
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
-                            egui::DragValue::new(&mut self.foundation_value_round_step)
+                            mini_fem::numeric::drag(&mut self.foundation_value_round_step)
                                 .range(0.01..=1e12)
                                 .suffix(format!(" {}/м³", units.label()))
                                 .update_while_editing(false),
@@ -194,7 +194,7 @@ impl App {
                                             let mut v = data.value(row).in_units(units, gravity);
                                             if ui
                                                 .add(
-                                                    egui::DragValue::new(&mut v)
+                                                    mini_fem::numeric::drag(&mut v)
                                                         .update_while_editing(false)
                                                         .range(0. ..=1e12),
                                                 )
@@ -218,7 +218,7 @@ impl App {
                                             for xy in &mut p.xy {
                                                 changed |= ui
                                                     .add(
-                                                        egui::DragValue::new(xy)
+                                                        mini_fem::numeric::drag(xy)
                                                             .update_while_editing(false)
                                                             .speed(10.),
                                                     )
@@ -227,7 +227,7 @@ impl App {
                                             let mut v = p.c1.in_units(units, gravity);
                                             if ui
                                                 .add(
-                                                    egui::DragValue::new(&mut v)
+                                                    mini_fem::numeric::drag(&mut v)
                                                         .update_while_editing(false)
                                                         .range(0. ..=1e12),
                                                 )
@@ -273,7 +273,7 @@ impl App {
                     let mut v = data.horizontal.in_units(units, gravity);
                     if ui
                         .add(
-                            egui::DragValue::new(&mut v)
+                            mini_fem::numeric::drag(&mut v)
                                 .update_while_editing(false)
                                 .range(0. ..=1e12),
                         )
@@ -900,7 +900,7 @@ impl App {
         if !accept {
             return;
         }
-        let Ok(value) = edit.text.trim().replace(',', ".").parse::<f64>() else {
+        let Some(value) = mini_fem::numeric::parse(&edit.text) else {
             self.status = "Введите неотрицательное значение C1".into();
             return;
         };

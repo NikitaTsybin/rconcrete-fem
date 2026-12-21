@@ -291,7 +291,7 @@ impl App {
             ui.add_enabled_ui(self.diagnostics.rx.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Зазор или длина сегмента меньше, мм");
-                    ui.add(egui::DragValue::new(&mut self.diagnostics.gap_mm).range(0.0..=10000.).speed(1.));
+                    ui.add(mini_fem::numeric::drag(&mut self.diagnostics.gap_mm).range(0.0..=10000.).speed(1.));
                 });
             });
             ui.horizontal(|ui|{refresh=ui.add_enabled(self.diagnostics.rx.is_none(),egui::Button::new("Проверить заново")).clicked();if self.diagnostics.rx.is_some(){ui.spinner();ctx.request_repaint_after(Duration::from_millis(100));}});

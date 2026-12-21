@@ -1818,7 +1818,7 @@ fn generator_properties(
                     changed |=
                         property_row(ui, "Округление координат, мм", |ui| {
                             ui.add(
-                                egui::DragValue::new(&mut node.coordinate_step_mm)
+                                mini_fem::numeric::drag(&mut node.coordinate_step_mm)
                                     .range(0. ..=1000.)
                                     .speed(0.1)
                                     .max_decimals(3),
@@ -2141,7 +2141,7 @@ fn property_table(ui: &mut egui::Ui, rows: impl FnOnce(&mut egui::Ui)) {
 fn number(ui: &mut egui::Ui, label: &str, value: &mut f64, min: f64, max: f64) -> bool {
     property_row(ui, label, |ui| {
         ui.add(
-            egui::DragValue::new(value)
+            mini_fem::numeric::drag(value)
                 .range(min..=max)
                 .speed(if max < 1. { 0.01 } else { 10. }),
         )
@@ -2155,7 +2155,7 @@ fn integer(
     range: std::ops::RangeInclusive<usize>,
 ) -> bool {
     property_row(ui, label, |ui| {
-        ui.add(egui::DragValue::new(value).range(range)).changed()
+        ui.add(mini_fem::numeric::drag(value).range(range)).changed()
     })
 }
 fn source_draft(paths: Vec<DxfGeometry>) -> Draft {

@@ -3663,8 +3663,8 @@ dependencies = [
 
 [[package]]
 name = "rconcrete-dwg"
-version = "0.3.0"
-source = "git+https://github.com/NikitaTsybin/rconcrete-dwg.git?rev=0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f#0963c2337642f8e7c8adcdaf6ce44d6ad8cd0b8f"
+version = "0.3.1"
+source = "git+https://github.com/NikitaTsybin/rconcrete-dwg.git?rev=6c99b39577d30e78fb9d2057107d823602ba716d#6c99b39577d30e78fb9d2057107d823602ba716d"
 
 [[package]]
 name = "rconcrete-egui-data-editor-038"

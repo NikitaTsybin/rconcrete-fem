@@ -56,6 +56,7 @@ fn apply(cases: &mut [LoadCase], batch: Batch, new_edit: bool) -> Result<Batch, 
         return Err("Сначала добавьте загружение");
     }
     let mut next = cases.to_vec();
+    let mut explicit_gamma_f = BTreeSet::new();
     for change in batch.changes {
         let col = change.key.column;
         let i = cases
@@ -75,15 +76,11 @@ fn apply(cases: &mut [LoadCase], batch: Batch, new_edit: bool) -> Result<Batch, 
                     .ok_or("Неизвестный тип загружения")?
             }
             GAMMA_F | GAMMA_L => {
-                let n = change
-                    .new
-                    .trim()
-                    .replace(',', ".")
-                    .parse::<f64>()
-                    .ok()
+                let n = mini_fem::numeric::parse(&change.new)
                     .filter(|n| (0.0..=100.).contains(n))
                     .ok_or("Коэффициент должен быть от 0 до 100")?;
                 if col == GAMMA_F {
+                    explicit_gamma_f.insert(case.id);
                     case.gamma_f = n
                 } else {
                     case.gamma_l = n
@@ -95,6 +92,10 @@ fn apply(cases: &mut [LoadCase], batch: Batch, new_edit: bool) -> Result<Batch, 
     let mut inverse = Batch::default();
     for (a, b) in cases.iter_mut().zip(next.iter_mut()) {
         if new_edit && a.kind != b.kind && b.kind == LoadType::SelfWeight {
+            // A pasted coefficient takes precedence over the type's default.
+            if !explicit_gamma_f.contains(&b.id) {
+                b.gamma_f = 1.1;
+            }
             b.gamma_l = 1.;
         }
         for column in [NAME, KIND, GAMMA_F, GAMMA_L] {
@@ -264,7 +265,7 @@ impl Editors {
 mod tests {
     use super::*;
     #[test]
-    fn atomic_edits_follow_case_ids_and_undo_implicit_duration() {
+    fn atomic_edits_follow_case_ids_and_undo_self_weight_defaults() {
         let mut cases = [LoadCase::new(90), LoadCase::new(4)];
         cases[0].kind = LoadType::Temporary;
         cases[0].gamma_l = 0.4;
@@ -289,15 +290,32 @@ mod tests {
         assert!(cases[0].kind == LoadType::Temporary);
         batch.changes[1].new = "1,4".into();
         let inverse = apply(&mut cases, batch, true).unwrap();
+        assert_eq!(cases[0].gamma_f, 1.1);
         assert_eq!(cases[0].gamma_l, 1.);
         assert_eq!(cases[1].gamma_f, 1.4);
+        let mut manual = Batch::default();
+        manual.changes.push(change(90, GAMMA_F, "1.1", "1,15"));
+        let undo_manual = apply(&mut cases, manual, true).unwrap();
+        assert_eq!(cases[0].gamma_f, 1.15);
+        apply(&mut cases, undo_manual, false).unwrap();
         cases.reverse();
         let redo = apply(&mut cases, inverse, false).unwrap();
+        assert_eq!(cases[1].gamma_f, 1.);
         assert_eq!(cases[1].gamma_l, 0.4);
         assert_eq!(cases[0].gamma_f, 1.2);
         cases[0].gamma_f = 1.1;
         assert!(apply(&mut cases, redo, false).is_err());
         assert!(cases[1].kind == LoadType::Temporary);
+        let mut paste = Batch::default();
+        paste.changes.push(change(90, GAMMA_F, "1", "1.25"));
+        paste.changes.push(change(
+            90,
+            KIND,
+            LoadType::Temporary.label(),
+            LoadType::SelfWeight.label(),
+        ));
+        apply(&mut cases, paste, true).unwrap();
+        assert_eq!(cases[1].gamma_f, 1.25);
     }
     #[test]
     fn shared_grid_displays_cases_without_reordering_the_model() {

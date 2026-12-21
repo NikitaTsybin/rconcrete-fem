@@ -230,7 +230,7 @@ fn direction_ui(ui: &mut egui::Ui, d: &mut Direction, index: usize) {
                             ui.push_id(row, |ui| {
                                 ui.add_sized(
                                     [80., 20.],
-                                    egui::DragValue::new(&mut d.intervals[row - 1])
+                                    mini_fem::numeric::drag(&mut d.intervals[row - 1])
                                         .range(1. ..=1e6)
                                         .speed(100.)
                                         .max_decimals(2)
@@ -259,12 +259,12 @@ fn direction_ui(ui: &mut egui::Ui, d: &mut Direction, index: usize) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Шаг, мм");
         ui.add(
-            egui::DragValue::new(&mut d.step)
+            mini_fem::numeric::drag(&mut d.step)
                 .range(1. ..=1e6)
                 .speed(100.),
         );
         ui.label("×");
-        ui.add(egui::DragValue::new(&mut d.count).range(1..=MAX_INTERVALS));
+        ui.add(mini_fem::numeric::drag(&mut d.count).range(1..=MAX_INTERVALS));
         if ui
             .add_enabled(
                 d.intervals.len() + d.count <= MAX_INTERVALS,
@@ -358,7 +358,7 @@ impl App {
                             for (index, label) in ["X, мм", "Y, мм"].into_iter().enumerate() {
                                 ui.label(label);
                                 ui.add(
-                                    egui::DragValue::new(&mut state.config.origin[index])
+                                    mini_fem::numeric::drag(&mut state.config.origin[index])
                                         .speed(100.)
                                         .max_decimals(2)
                                         .update_while_editing(false),
@@ -367,13 +367,13 @@ impl App {
                             ui.end_row();
                             ui.label("Угол, °");
                             ui.add(
-                                egui::DragValue::new(&mut state.config.angle)
+                                mini_fem::numeric::drag(&mut state.config.angle)
                                     .range(-360. ..=360.)
                                     .speed(1.),
                             );
                             ui.label("Продление, мм");
                             ui.add(
-                                egui::DragValue::new(&mut state.config.extension)
+                                mini_fem::numeric::drag(&mut state.config.extension)
                                     .range(0. ..=1e6)
                                     .speed(100.)
                                     .update_while_editing(false),

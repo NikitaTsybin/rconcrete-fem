@@ -659,7 +659,7 @@ impl App {
                         if k == sections::Kind::VerticalAngle {
                             ui.label("Угол, °");
                             ui.add(
-                                egui::DragValue::new(&mut p.alpha_deg)
+                                mini_fem::numeric::drag(&mut p.alpha_deg)
                                     .range(-360. ..=360.)
                                     .update_while_editing(false),
                             );
@@ -669,7 +669,7 @@ impl App {
                             {
                                 ui.label(*label);
                                 ui.add(
-                                    egui::DragValue::new(&mut xy[i])
+                                    mini_fem::numeric::drag(&mut xy[i])
                                         .range(-1e9..=1e9)
                                         .update_while_editing(false),
                                 );
@@ -682,7 +682,7 @@ impl App {
                                 _ => "X, мм",
                             });
                             ui.add(
-                                egui::DragValue::new(&mut p.offset_mm)
+                                mini_fem::numeric::drag(&mut p.offset_mm)
                                     .range(-1e9..=1e9)
                                     .speed(100.)
                                     .update_while_editing(false),
@@ -699,7 +699,7 @@ impl App {
                         ui.end_row();
                         ui.label("Глубина, мм");
                         ui.add(
-                            egui::DragValue::new(&mut v.depth_mm)
+                            mini_fem::numeric::drag(&mut v.depth_mm)
                                 .range(0.001..=1e9)
                                 .speed(100.)
                                 .update_while_editing(false),

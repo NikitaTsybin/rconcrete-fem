@@ -141,11 +141,7 @@ impl<'a> Source<'a> {
                 ),
                 INTENSITY => {
                     let v = Magnitude {
-                        value: new
-                            .trim()
-                            .replace(',', ".")
-                            .parse()
-                            .map_err(|_| "Введите число")?,
+                        value: mini_fem::numeric::parse(new).ok_or("Введите число")?,
                         units: self.app.load_units,
                     };
                     if !v.value.is_finite()

@@ -3136,11 +3136,11 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         egui::ComboBox::from_label("Координаты").selected_text(if dialog.unit_mm==1000. {"м"}else if dialog.unit_mm==10. {"см"}else{"мм"}).show_ui(ui,|ui|{for(label,scale)in[("м",1000.),("см",10.),("мм",1.)]{ui.selectable_value(&mut dialog.unit_mm,scale,label);}});
                         egui::ComboBox::from_label("Усилия LIR").selected_text(dialog.units.label()).show_ui(ui,|ui|{for units in [crate::plan_trace::loads::ForceUnits::TonForce,crate::plan_trace::loads::ForceUnits::KiloNewton]{ui.selectable_value(&mut dialog.units,units,units.label());}});
-                        ui.label("g");ui.add(egui::DragValue::new(&mut dialog.gravity).range(0.01..=100.));
+                        ui.label("g");ui.add(mini_fem::numeric::drag(&mut dialog.gravity).range(0.01..=100.));
                     });
-                    ui.horizontal_wrapped(|ui|{ui.checkbox(&mut dialog.round_coordinates,"Округлить координаты");ui.add_enabled(dialog.round_coordinates,egui::DragValue::new(&mut dialog.round_mm).range(0.01..=1e6).suffix(" мм"));});
-                    ui.horizontal(|ui|{ui.label("Допуск объединения, мм");ui.add(egui::DragValue::new(&mut dialog.merge_tolerance_mm).range(0.01..=100.).speed(0.1));});
-                    ui.horizontal(|ui|{ui.label("Отклонение от вертикали, мм");ui.add(egui::DragValue::new(&mut dialog.vertical_tolerance_mm).range(0.05..=1000.).speed(0.1));}).response.on_hover_text("Допустимое смещение вертикальных конструкций: колонны выпрямляются по нижней точке, стены проецируются на вертикальную плоскость. Округление координат не требуется.");
+                    ui.horizontal_wrapped(|ui|{ui.checkbox(&mut dialog.round_coordinates,"Округлить координаты");ui.add_enabled(dialog.round_coordinates,mini_fem::numeric::drag(&mut dialog.round_mm).range(0.01..=1e6).suffix(" мм"));});
+                    ui.horizontal(|ui|{ui.label("Допуск объединения, мм");ui.add(mini_fem::numeric::drag(&mut dialog.merge_tolerance_mm).range(0.01..=100.).speed(0.1));});
+                    ui.horizontal(|ui|{ui.label("Отклонение от вертикали, мм");ui.add(mini_fem::numeric::drag(&mut dialog.vertical_tolerance_mm).range(0.05..=1000.).speed(0.1));}).response.on_hover_text("Допустимое смещение вертикальных конструкций: колонны выпрямляются по нижней точке, стены проецируются на вертикальную плоскость. Округление координат не требуется.");
                     if old!=(dialog.unit_mm,dialog.units,dialog.gravity,dialog.round_coordinates,dialog.round_mm,dialog.merge_tolerance_mm,dialog.vertical_tolerance_mm){dialog.preview=None;dialog.floor_choices=None;}
                     let mut invalid_floor_selection = None;
                     if let Some(choices)=&mut dialog.floor_choices {

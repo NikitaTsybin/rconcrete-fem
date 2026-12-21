@@ -77,7 +77,7 @@ impl App {
             }
             if let Some(h) = &mut choice.thickness_mm {
                 ui.label("Толщина, мм");
-                ui.add(egui::DragValue::new(h).range(0.001..=f64::MAX).speed(1.));
+                ui.add(mini_fem::numeric::drag(h).range(0.001..=f64::MAX).speed(1.));
                 return;
             }
             ui.label("Сечение");

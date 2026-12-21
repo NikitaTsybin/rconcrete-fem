@@ -487,7 +487,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
             });
             ui.vertical(|ui| {
                 ui.label("min, %");
-                ui.add_sized([58.,20.],egui::DragValue::new(&mut settings.minimum_percent).range(0.01..=10.).speed(0.01));
+                ui.add_sized([58.,20.],mini_fem::numeric::drag(&mut settings.minimum_percent).range(0.01..=10.).speed(0.01));
             });
             ui.vertical(|ui| {
                 ui.label("max, %").on_hover_text(
@@ -496,7 +496,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
                 let mut maximum = settings.maximum_percent.unwrap_or(0.);
                 if ui.add_sized(
                     [58., 20.],
-                    egui::DragValue::new(&mut maximum)
+                    mini_fem::numeric::drag(&mut maximum)
                         .range(0. ..=100.)
                         .speed(0.01)
                         .update_while_editing(false),
@@ -517,7 +517,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
                         .on_hover_text(format!("{hint}: расстояние от грани до оси арматуры, мм"));
                     ui.add_sized(
                         [58., 20.],
-                        egui::DragValue::new(value).range(1. ..=5000.).speed(1.),
+                        mini_fem::numeric::drag(value).range(1. ..=5000.).speed(1.),
                     );
                 });
             }
@@ -525,7 +525,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label("d, мм").on_hover_text("Принятый диаметр периодической арматуры для расчёта расстояния между трещинами");
-                ui.add_sized([70.,20.],egui::DragValue::new(&mut settings.diameter_mm).range(6. ..=40.));
+                ui.add_sized([70.,20.],mini_fem::numeric::drag(&mut settings.diameter_mm).range(6. ..=40.));
             });
             for (label,value,hint) in [
                 ("acrcl, мм",&mut settings.acrcl,"Допустимое продолжительное раскрытие"),
@@ -533,7 +533,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
             ] {
                 ui.vertical(|ui| {
                     ui.label(label).on_hover_text(hint);
-                    ui.add_sized([70.,20.],egui::DragValue::new(value).range(0.001..=5.).speed(0.01));
+                    ui.add_sized([70.,20.],mini_fem::numeric::drag(value).range(0.001..=5.).speed(0.01));
                 });
             }
         });
@@ -542,7 +542,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
         if settings.wall_height {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Коэф. длины μ");
-                ui.add(egui::DragValue::new(&mut settings.wall_length_factor).range(0.01..=10.).speed(0.01).update_while_editing(false));
+                ui.add(mini_fem::numeric::drag(&mut settings.wall_length_factor).range(0.01..=10.).speed(0.01).update_while_editing(false));
                 ui.checkbox(&mut settings.wall_length_from_analysis, "Брать из расчёта")
                     .on_hover_text("Использует μ из расчёта длин из плоскости стены, если он найден. Иначе используется введённое значение.");
             });
@@ -552,7 +552,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::S
                     settings.wall_height_mm = manual.then_some(3000.);
                 }
                 if let Some(height) = &mut settings.wall_height_mm {
-                    ui.add(egui::DragValue::new(height).range(100. ..=100000.).speed(10.).update_while_editing(false));
+                    ui.add(mini_fem::numeric::drag(height).range(100. ..=100000.).speed(10.).update_while_editing(false));
                 } else {
                     ui.weak("По геометрии стены");
                 }
