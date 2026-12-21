@@ -2516,6 +2516,7 @@ dependencies = [
  "plaxis_offline_writer",
  "rconcrete-dwg",
  "rconcrete-egui-data-editor-038",
+ "rconcrete-rc-shell",
  "rfd",
  "robust",
  "rstar",
@@ -3607,6 +3608,19 @@ source = "git+https://github.com/NikitaTsybin/rconcrete-egui-data-editor.git?rev
 dependencies = [
  "csv",
  "egui",
+]
+
+[[package]]
+name = "rconcrete-rc-shell"
+version = "0.1.0"
+source = "git+https://github.com/NikitaTsybin/rconcrete-rc-shell.git?rev=969e4f202c73c2d31a4804098f29e511fd6caa18#969e4f202c73c2d31a4804098f29e511fd6caa18"
+dependencies = [
+ "faer",
+ "flate2",
+ "serde",
+ "serde_json",
+ "web-time",
+ "zip",
 ]
 
 [[package]]

@@ -2554,6 +2554,7 @@ dependencies = [
  "plaxis_offline_writer",
  "rconcrete-dwg",
  "rconcrete-egui-data-editor-038",
+ "rconcrete-rc-shell",
  "rfd",
  "robust",
  "rstar",
@@ -3676,6 +3677,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rconcrete-rc-shell"
+version = "0.1.0"
+source = "git+https://github.com/NikitaTsybin/rconcrete-rc-shell.git?rev=969e4f202c73c2d31a4804098f29e511fd6caa18#969e4f202c73c2d31a4804098f29e511fd6caa18"
+dependencies = [
+ "faer",
+ "flate2",
+ "serde",
+ "serde_json",
+ "web-time",
+ "zip",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.39.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4053,6 +4067,7 @@ dependencies = [
  "rayon",
  "rconcrete-dwg",
  "rconcrete-egui-data-editor-038",
+ "rconcrete-rc-shell",
  "rfd",
  "rstar",
  "serde",

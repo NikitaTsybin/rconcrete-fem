@@ -88,7 +88,7 @@ pub(super) fn property_controls(ui: &mut egui::Ui, settings: &mut reinforcement:
                 ),
                 (
                     "Мин. армирование, %",
-                    &mut settings.minimum_percent,
+                    &mut settings.shell.minimum_percent,
                     0.01..=10.,
                     0.01,
                 ),
@@ -100,11 +100,11 @@ pub(super) fn property_controls(ui: &mut egui::Ui, settings: &mut reinforcement:
                 ),
                 (
                     "Трещины кратковр., мм",
-                    &mut settings.acrcsh,
+                    &mut settings.shell.acrcsh,
                     0.01..=1.,
                     0.01,
                 ),
-                ("Трещины длит., мм", &mut settings.acrcl, 0.01..=1., 0.01),
+                ("Трещины длит., мм", &mut settings.shell.acrcl, 0.01..=1., 0.01),
             ] {
                 ui.label(label);
                 ui.add(

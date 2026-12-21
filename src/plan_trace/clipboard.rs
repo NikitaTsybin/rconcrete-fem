@@ -2116,7 +2116,10 @@ mod tests {
                 name: "Индивидуальное конструирование стены".into(),
                 bar: false,
                 settings: crate::plan_trace::reinforcement::Settings {
-                    minimum_percent: 0.3,
+                    shell: crate::plan_trace::reinforcement::ShellSettings {
+                        minimum_percent: 0.3,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             },
@@ -2457,7 +2460,10 @@ mod tests {
             name: "Конструирование стены из буфера".into(),
             bar: false,
             settings: crate::plan_trace::reinforcement::Settings {
-                minimum_percent: 0.25,
+                shell: crate::plan_trace::reinforcement::ShellSettings {
+                    minimum_percent: 0.25,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         };

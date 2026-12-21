@@ -1,3 +1,5 @@
+> Архив исходных моделей FEM. Библиотека использует веса и эталоны из [rconcrete-rc-shell](https://github.com/NikitaTsybin/rconcrete-rc-shell/tree/969e4f202c73c2d31a4804098f29e511fd6caa18/assets/ndm). Обновляйте рабочие файлы в библиотеке.
+
 # Пилот ML → НДМ для плит
 
 Поставленные пользователем модели встроены в приложение; Python для работы не требуется. Исходные блокноты сохранены без изменения в source/. Контрольные суммы весов — manifest.json. Эталоны reference.json, ndm_reference.json и crack_reference.json получены из NumPy/функций исходных блокнотов и проверяются Rust-тестами.

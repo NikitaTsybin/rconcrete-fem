@@ -3389,7 +3389,10 @@ mod tests {
                 name: "Индивидуальный".into(),
                 bar: false,
                 settings: crate::plan_trace::reinforcement::Settings {
-                    minimum_percent: 0.4,
+                    shell: crate::plan_trace::reinforcement::ShellSettings {
+                        minimum_percent: 0.4,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             },

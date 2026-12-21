@@ -462,6 +462,7 @@ impl Drop for State {
 }
 
 pub(super) fn property_controls(ui: &mut egui::Ui, id: u64, settings: &mut rc::Settings, h: f64) {
+    let settings = &mut settings.shell;
     ui.push_id(("plate_reinforcement_settings", id), |ui| {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -739,7 +740,7 @@ impl App {
                 id: quad.id,
                 displays,
                 h,
-                settings,
+                settings: settings.shell,
                 wall: None,
             });
         }
@@ -754,7 +755,7 @@ impl App {
                 id: element.id,
                 displays: vec![index],
                 h,
-                settings,
+                settings: settings.shell,
                 wall: None,
             });
         }
@@ -858,7 +859,7 @@ impl App {
                     id: max_plate_id + surface as u64 + 1,
                     displays: vec![design_count + position],
                     h: force.material.thickness_mm,
-                    settings,
+                    settings: settings.shell,
                     wall: Some(rc::Wall {
                         surface,
                         height_m,
@@ -906,8 +907,7 @@ impl App {
             method: self.reinforcement_method,
             groups,
             cases,
-            loads: self.load_cases.clone(),
-            combinations: self.combinations.clone(),
+            combinations: rc::combinations(&self.combinations, &self.load_cases)?,
             display_count,
             nonlinear_offset,
         })

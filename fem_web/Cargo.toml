@@ -8,6 +8,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
+rconcrete-rc-shell = { git = "https://github.com/NikitaTsybin/rconcrete-rc-shell.git", rev = "969e4f202c73c2d31a4804098f29e511fd6caa18" }
 rconcrete-egui-data-editor = { package = "rconcrete-egui-data-editor-038", git = "https://github.com/NikitaTsybin/rconcrete-egui-data-editor.git", rev = "2ec92526539113102efd3b9cc23b24646a57e601", default-features = false }
 mini_fem_dwg_reader = { package = "rconcrete-dwg", git = "https://github.com/NikitaTsybin/rconcrete-dwg.git", rev = "6c99b39577d30e78fb9d2057107d823602ba716d" }
 lir_asp_parser = { path = "../extra/lir_asp_rust" }
@@ -52,4 +53,7 @@ wasm-bindgen-rayon = {version="1.3",features=["no-bundler"],optional=true}
 
 [features]
 parallel-solver = ["dep:rayon","dep:wasm-bindgen-rayon"]
-inference-bench = []
+inference-bench = ["rconcrete-rc-shell/inference-bench"]
+
+[dev-dependencies]
+rconcrete-rc-shell = { git = "https://github.com/NikitaTsybin/rconcrete-rc-shell.git", rev = "969e4f202c73c2d31a4804098f29e511fd6caa18", features = ["inference-bench"] }
