@@ -232,6 +232,37 @@ fn apply(app: &mut App, batch: &Batch) -> Result<Batch, String> {
 }
 
 impl Editor {
+    pub(super) fn append_floor(
+        &mut self,
+        app: &mut App,
+        name: Option<String>,
+        height_mm: Option<f64>,
+    ) -> Result<u64, String> {
+        if app.input_locked || !app.building.enabled || app.building.floors.len() >= 500 {
+            return Err("Добавление этажа недоступно".into());
+        }
+        let id = app.building.floors.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let last = app
+            .building
+            .floors
+            .iter()
+            .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm))
+            .unwrap();
+        app.building.floors.push(Floor {
+            id,
+            name: name.unwrap_or_else(|| format!("Этаж {}", app.building.floors.len() + 1)),
+            elevation_mm: last.elevation_mm + last.height_mm,
+            height_mm: height_mm.unwrap_or(last.height_mm),
+        });
+        if let Err(message) = app.building.validate() {
+            app.building.floors.pop();
+            return Err(message);
+        }
+        self.reset_history();
+        app.building_changed();
+        Ok(id)
+    }
+
     fn reset_history(&mut self) {
         self.undo.clear();
         self.redo.clear();
@@ -268,26 +299,13 @@ impl Editor {
                 )
                 .clicked()
             {
-                let id = app.building.floors.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-                let last = app
-                    .building
-                    .floors
-                    .iter()
-                    .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm))
-                    .unwrap();
-                app.building.floors.push(Floor {
-                    id,
-                    name: format!("Этаж {}", app.building.floors.len() + 1),
-                    elevation_mm: last.elevation_mm + last.height_mm,
-                    height_mm: last.height_mm,
-                });
-                if let Err(message) = app.building.validate() {
-                    app.building.floors.pop();
-                    self.grid.reject(message);
-                    return;
-                }
-                self.reset_history();
-                app.building_changed();
+                let id = match self.append_floor(app, None, None) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.grid.reject(e);
+                        return;
+                    }
+                };
                 app.change_floor(id);
                 self.grid.select(CellKey {
                     row: RowId(id),

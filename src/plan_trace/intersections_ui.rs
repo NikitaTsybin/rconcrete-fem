@@ -152,7 +152,7 @@ impl State {
     }
 }
 impl App {
-    fn refresh_intersection_state(&mut self) {
+    pub(super) fn refresh_intersection_state(&mut self) {
         self.intersections.current = self.intersections.ready
             && self.intersections.legacy == self.support_height.extent()
             && self.intersections.layout == self.building_layout()
@@ -211,6 +211,9 @@ impl App {
         }
     }
 
+    pub(super) fn intersections_running(&self) -> bool {
+        self.intersections.job.is_some()
+    }
     pub(super) fn start_intersections(&mut self, ctx: &egui::Context) {
         self.sync_stiffness_sources();
         let source = self.operation_sources();

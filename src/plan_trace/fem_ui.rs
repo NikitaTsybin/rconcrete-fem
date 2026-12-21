@@ -2012,11 +2012,17 @@ impl App {
             self.status = "Параметры собственных частот изменены. Выполните расчёт МКЭ.".into();
         }
     }
+    fn analysis_compatible(&self) -> bool {
+        self.element_type!=crate::plan_trace::fem::ElementType::MindlinCr || (!self.nonlinear_options.enabled && !self.buckling_options.enabled && !self.building.enabled && !self.support_height.enabled && self.support_height.beams.is_empty() && self.support_height.columns.is_empty() && self.fe_mesh.as_ref().is_none_or(|m|m.quads.is_empty()))
+    }
+    pub(super) fn analysis_ready(&self) -> bool {
+        !self.mesh_partial&&self.analysis_compatible()&&self.fe_mesh.is_some()&&self.mesh_job.is_none()&&self.analysis_job.is_none()&&model::same_mesh_input(&self.mesh_input,&self.contours)&&self.mesh_built_size==self.mesh_size
+    }
     pub(super) fn analysis_controls(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Расчёт МКЭ").default_open(false).show(ui,|ui|{
-            let compatible=self.element_type!=crate::plan_trace::fem::ElementType::MindlinCr || (!self.nonlinear_options.enabled && !self.buckling_options.enabled && !self.building.enabled && !self.support_height.enabled && self.support_height.beams.is_empty() && self.support_height.columns.is_empty() && self.fe_mesh.as_ref().is_none_or(|m|m.quads.is_empty()));
+            let compatible=self.analysis_compatible();
             if !compatible {ui.colored_label(Color32::from_rgb(200,130,240),"P2/CR требует плоскую треугольную сетку. Для пространственной схемы, четырёхугольников или общей устойчивости выберите DK или MIT.");}
-            let ready=!self.mesh_partial&&compatible&&self.fe_mesh.is_some()&&self.mesh_job.is_none()&&self.analysis_job.is_none()&&model::same_mesh_input(&self.mesh_input,&self.contours)&&self.mesh_built_size==self.mesh_size;
+            let ready=self.analysis_ready();
             if self.mesh_partial {ui.colored_label(Color32::LIGHT_BLUE,"Построена сетка выделенного фрагмента. Для расчёта всей схемы снимите выделение и повторите триангуляцию.");}
             if self.fe_mesh.is_none() {
                 ui.colored_label(Color32::LIGHT_BLUE, "Сначала выполните триангуляцию");

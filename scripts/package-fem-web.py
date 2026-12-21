@@ -25,6 +25,15 @@ with zipfile.ZipFile(web_zip,'w',zipfile.ZIP_DEFLATED) as z:
                 z.write(p, p.relative_to(root))
 print(web_zip)
 
+if '--with-mcp' in sys.argv:
+    mcp_zip = dist / 'rconcrete_fem_mcp.zip'
+    with zipfile.ZipFile(mcp_zip, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for filename in ('relay.py', 'tools.json'):
+            archive.write(root / 'integrations/fem_mcp' / filename, filename)
+        for filename in ('MCP.md', 'LICENSE'):
+            archive.write(root / filename, filename)
+    print(mcp_zip)
+
 if '--with-revit' not in sys.argv:
     sys.exit(0)
 

@@ -20,6 +20,8 @@ mod floor_transfer;
 mod foundation_ui;
 #[path = "inspector_dock.rs"]
 mod inspector_dock;
+#[path = "mcp/mod.rs"]
+mod mcp;
 #[path = "intersections_ui.rs"]
 mod intersections_ui;
 #[path = "lir_import.rs"]
@@ -461,6 +463,7 @@ enum CadImport {
 }
 
 struct App {
+    mcp: mcp::Exchange,
     view_visibility: object_visibility::State,
     building_sync: building::ObjectSync,
     stiffness_sources: stiffness_ui::SourceSync,
@@ -891,6 +894,7 @@ impl Default for App {
             active_load: 1,
             next_load: 2,
             arc_placement: None,
+            mcp: Default::default(),
             intersections: Default::default(),
             foundation_point_target: None,
             foundation_interaction: Default::default(),
@@ -2449,6 +2453,7 @@ impl App {
                             self.appearance_controls(ui);
                             ui.separator();
                         }
+                        self.mcp.controls(ui);
                         if self.analysis.is_some()
                             || self.fe_mesh.is_some()
                             || self.schema_analysis.mode.is_some()
@@ -6553,6 +6558,7 @@ impl eframe::App for App {
         self.sync_result_units();
         self.sync_combination_result();
         self.poll_reinforcement(ctx);
+        self.poll_mcp(ctx);
         if let Some(field) = self.smoke_load_view {
             if self.prepare_load_mosaic_smoke(field) {
                 self.smoke_load_view = None;

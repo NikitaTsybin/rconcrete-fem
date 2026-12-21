@@ -1,4 +1,4 @@
-"""Serve FEM Web and its Revit exchange on the same loopback address."""
+"""Serve FEM Web with Revit and MCP exchange on the same loopback address."""
 import argparse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler
@@ -8,6 +8,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'integrations' / 'revit_bridge'))
 from server import Handler as RevitHandler, PREFIX, make_server
+sys.path.insert(0, str(ROOT / 'integrations' / 'fem_mcp'))
+import relay as fem_mcp
 
 
 class Handler(RevitHandler, SimpleHTTPRequestHandler):
@@ -16,7 +18,9 @@ class Handler(RevitHandler, SimpleHTTPRequestHandler):
         return path == PREFIX or path.startswith(PREFIX + '/')
 
     def do_GET(self):
-        if self.is_revit_request():
+        if self.path.startswith(fem_mcp.PREFIX + '/'):
+            self._handle()
+        elif self.is_revit_request():
             super().do_GET()
         else:
             SimpleHTTPRequestHandler.do_GET(self)
@@ -35,6 +39,8 @@ class Handler(RevitHandler, SimpleHTTPRequestHandler):
         if self.headers.get('Host', '').lower() not in allowed_hosts:
             self.send_error(403)
             return
+        if self.path.startswith(fem_mcp.PREFIX + '/'):
+            return fem_mcp.handle(self)
         super()._handle()
 
     def log_message(self, format, *args):

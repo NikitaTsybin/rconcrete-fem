@@ -99,13 +99,8 @@ mod tests {
         assert!(wall_groups
             .iter()
             .all(|wall| (wall.effective_m - 0.9).abs() < 1e-9 && wall.height_m == 1.5));
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&app.reinforcement_snapshot().unwrap()).unwrap();
-        assert_eq!(snapshot["format"], "rconcrete.fem.shell.v1");
-        assert_eq!(
-            snapshot["object_ids"].as_array().unwrap().len(),
-            input.groups.len()
-        );
+        let live = app.mcp_sections().unwrap();
+        assert_eq!(live.object_ids.len(), input.groups.len());
         let first = &input.cases[&app.load_cases[0].id];
         let plate_count = app.fe_mesh.as_ref().unwrap().elements.len();
         assert!(first[plate_count..].iter().any(|f| f.n[1] < 0.));
@@ -114,7 +109,23 @@ mod tests {
             .iter()
             .position(|g| g.wall.is_some() && first[g.displays[0]].n[1] < -1e-8)
             .unwrap();
-        assert!(snapshot["object_ids"][wi].is_u64());
+        assert_eq!(live.object_ids[wi], Some(wall));
+        let ctx = egui::Context::default();
+        let loads = app
+            .mcp_call("fem_forces", serde_json::json!({"section_index":wi}), &ctx)
+            .unwrap();
+        assert_eq!(loads["section"]["object_id"], wall);
+        assert!(!loads["demands"].as_array().unwrap().is_empty());
+        let cid = app.combinations[0].id;
+        let page=app.mcp_call("fem_results",serde_json::json!({"kind":"spatial_nodes","combination_id":cid,"variant":"NormativeLong","limit":1}),&ctx).unwrap();
+        assert_eq!(page["source"]["combination_id"], cid);
+        assert_eq!(
+            page["items"][0]["translations_mm"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         let (section, demands) = input.section(wi).unwrap();
         let display = input.groups[wi].displays[0];
         let output = rc::run(
@@ -957,13 +968,7 @@ impl App {
             });
         });
     }
-    fn reinforcement_snapshot(&self) -> Result<Vec<u8>, String> {
-        #[derive(serde::Serialize)]
-        struct Snapshot {
-            format: &'static str,
-            object_ids: Vec<Option<u64>>,
-            input: rc::Input,
-        }
+    pub(super) fn mcp_sections(&self) -> Result<super::mcp::Sections, String> {
         let input = self.reinforcement_input()?;
         let shell = self
             .analysis
@@ -982,12 +987,20 @@ impl App {
                 }
             })
             .collect();
-        serde_json::to_vec(&Snapshot {
-            format: "rconcrete.fem.shell.v1",
+        let calculated = self
+            .reinforcement
+            .result
+            .as_ref()
+            .filter(|_| {
+                self.reinforcement.key.is_some()
+                    && self.reinforcement.key == self.reinforcement_key()
+            })
+            .cloned();
+        Ok(super::mcp::Sections {
             object_ids,
             input,
+            calculated,
         })
-        .map_err(|e| e.to_string())
     }
     pub(super) fn reinforcement_controls(&mut self, ui: &mut egui::Ui) {
         let enabled = self.analysis.is_some()
@@ -1015,21 +1028,6 @@ impl App {
 
                 }
                 Err(error)=>self.reinforcement.error=error,
-            }
-        }
-        if ui.add_enabled(enabled, egui::Button::new("Снимок для MCP"))
-            .on_hover_text("Сохранить усилия, сочетания и параметры плит и стен для автономного анализа. В файл входят все расчётные загружения.")
-            .clicked() {
-            if let Some(path) = crate::plan_trace::platform::dialog::FileDialog::new()
-                .add_filter("FEM MCP", &["json"])
-                .set_file_name("model.fem-mcp.json")
-                .save_file()
-            {
-                self.status = match self.reinforcement_snapshot().and_then(|data|
-                    crate::plan_trace::platform::write(&path,data).map_err(|e|e.to_string())) {
-                    Ok(()) => "Снимок усилий для MCP сохранён".into(),
-                    Err(e) => format!("Ошибка сохранения снимка MCP: {e}"),
-                };
             }
         }
     }
