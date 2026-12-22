@@ -7,10 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn post(route: &str, owner: &str, body: Value) -> Result<Value, String> {
-    let mut stream =
-        TcpStream::connect_timeout(&"127.0.0.1:8766".parse().unwrap(), Duration::from_secs(3))
-            .map_err(|_| "Запустите локальный сервер FEM на порту 8766")?;
+fn post(port: u16, route: &str, owner: &str, body: Value) -> Result<Value, String> {
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(3),
+    )
+    .map_err(|_| "Запустите локальный сервер FEM на порту 8766")?;
     let timeout = Some(Duration::from_secs(15));
     stream
         .set_read_timeout(timeout)
@@ -19,7 +21,7 @@ fn post(route: &str, owner: &str, body: Value) -> Result<Value, String> {
         .set_write_timeout(timeout)
         .map_err(|e| e.to_string())?;
     let body = body.to_string();
-    write!(stream,"POST /api/fem-mcp/{route} HTTP/1.0\r\nHost: 127.0.0.1:8766\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {owner}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())?;
+    write!(stream,"POST /api/fem-mcp/{route} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {owner}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())?;
     let mut response = String::new();
     stream
         .take(1024 * 1024)
@@ -34,6 +36,7 @@ fn post(route: &str, owner: &str, body: Value) -> Result<Value, String> {
     serde_json::from_str(data).map_err(|e| e.to_string())
 }
 pub(super) struct Link {
+    port: u16,
     rx: Receiver<Result<(Instant, Value), String>>,
     tx: Sender<Value>,
     code: Option<String>,
@@ -41,22 +44,26 @@ pub(super) struct Link {
 }
 impl Drop for Link {
     fn drop(&mut self) {
+        let port = self.port;
         if let Some(key) = self.owner.lock().unwrap().take() {
             std::thread::spawn(move || {
-                let _ = post("close", &key, json!({}));
+                let _ = post(port, "close", &key, json!({}));
             });
         }
     }
 }
 impl Link {
     pub(super) fn start(ctx: egui::Context) -> Self {
+        Self::start_on(ctx, 8766)
+    }
+    pub(super) fn start_on(ctx: egui::Context, port: u16) -> Self {
         let (send, rx) = channel();
         let (tx, recv) = channel();
         let owner = std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot = owner.clone();
         std::thread::spawn(move || {
             let run = || -> Result<(), String> {
-                let init = post("open", "", json!({}))?;
+                let init = post(port, "open", "", json!({}))?;
                 let key = init["owner"]
                     .as_str()
                     .filter(|s| {
@@ -77,13 +84,13 @@ impl Link {
                     ctx.request_repaint();
                     if call {
                         let Ok(reply) = recv.recv() else { break };
-                        post("reply", &key, reply)?;
+                        post(port, "reply", &key, reply)?;
                     }
                     if slot.lock().unwrap().is_none() {
                         break;
                     }
                     since = Instant::now();
-                    packet = post("poll", &key, json!({}))?;
+                    packet = post(port, "poll", &key, json!({}))?;
                 }
                 Ok(())
             };
@@ -93,10 +100,11 @@ impl Link {
             }
             let old = slot.lock().unwrap().take();
             if let Some(key) = old {
-                let _ = post("close", &key, json!({}));
+                let _ = post(port, "close", &key, json!({}));
             }
         });
         Self {
+            port,
             rx,
             tx,
             code: None,
@@ -107,7 +115,7 @@ impl Link {
         self.code.clone()
     }
     pub(super) fn url(&self) -> String {
-        "http://127.0.0.1:8766/api/fem-mcp/mcp".into()
+        format!("http://127.0.0.1:{}/api/fem-mcp/mcp", self.port)
     }
     pub(super) fn next(&mut self) -> Result<Option<Value>, String> {
         while let Ok(v) = self.rx.try_recv() {

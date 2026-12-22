@@ -20,12 +20,12 @@ mod floor_transfer;
 mod foundation_ui;
 #[path = "inspector_dock.rs"]
 mod inspector_dock;
-#[path = "mcp/mod.rs"]
-mod mcp;
 #[path = "intersections_ui.rs"]
 mod intersections_ui;
 #[path = "lir_import.rs"]
 mod lir_import;
+#[path = "mcp/mod.rs"]
+mod mcp;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use lir_import::{lir_worker_read, lir_worker_recover};
 #[path = "load_table.rs"]

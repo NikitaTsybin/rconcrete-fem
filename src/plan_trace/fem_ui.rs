@@ -2013,10 +2013,23 @@ impl App {
         }
     }
     fn analysis_compatible(&self) -> bool {
-        self.element_type!=crate::plan_trace::fem::ElementType::MindlinCr || (!self.nonlinear_options.enabled && !self.buckling_options.enabled && !self.building.enabled && !self.support_height.enabled && self.support_height.beams.is_empty() && self.support_height.columns.is_empty() && self.fe_mesh.as_ref().is_none_or(|m|m.quads.is_empty()))
+        self.element_type != crate::plan_trace::fem::ElementType::MindlinCr
+            || (!self.nonlinear_options.enabled
+                && !self.buckling_options.enabled
+                && !self.building.enabled
+                && !self.support_height.enabled
+                && self.support_height.beams.is_empty()
+                && self.support_height.columns.is_empty()
+                && self.fe_mesh.as_ref().is_none_or(|m| m.quads.is_empty()))
     }
     pub(super) fn analysis_ready(&self) -> bool {
-        !self.mesh_partial&&self.analysis_compatible()&&self.fe_mesh.is_some()&&self.mesh_job.is_none()&&self.analysis_job.is_none()&&model::same_mesh_input(&self.mesh_input,&self.contours)&&self.mesh_built_size==self.mesh_size
+        !self.mesh_partial
+            && self.analysis_compatible()
+            && self.fe_mesh.is_some()
+            && self.mesh_job.is_none()
+            && self.analysis_job.is_none()
+            && model::same_mesh_input(&self.mesh_input, &self.contours)
+            && self.mesh_built_size == self.mesh_size
     }
     pub(super) fn analysis_controls(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Расчёт МКЭ").default_open(false).show(ui,|ui|{

@@ -523,3 +523,53 @@ mod tests {
             .is_err());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "Started by integrations/fem_mcp/live_editor.py on an isolated port"]
+fn live_editor_over_http() {
+    use std::time::{Duration, Instant};
+    let port = std::env::var("FEM_TEST_RELAY_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert_ne!(port, 8766);
+    let mut app = App::new_project();
+    let ctx = egui::Context::default();
+    let original = (
+        app.active_load,
+        app.active_combination,
+        app.result_by_combinations,
+    );
+    app.mcp.link = Some(Link::start_on(ctx.clone(), port));
+    let start = Instant::now();
+    while app.mcp.link.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(120), "{}", app.status);
+        app.poll_intersections(&ctx);
+        app.poll_mesh();
+        app.poll_analysis();
+        app.poll_alternative_analysis();
+        app.sync_combination_result();
+        app.poll_mcp(&ctx);
+        // Simulate the user granting both permissions only after the first denied edit.
+        if !app.mcp.edits && app.mcp.last.starts_with("fem_create ·") {
+            assert!(app.contours.is_empty());
+            app.mcp.edits = true;
+            app.mcp.calculate = true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.project_path.is_none());
+    assert_eq!(app.building.floors.len(), 2);
+    assert_eq!(app.contours.len(), 3);
+    assert!(app.analysis.is_some(), "{}", app.status);
+    assert_eq!(
+        original,
+        (
+            app.active_load,
+            app.active_combination,
+            app.result_by_combinations
+        )
+    );
+    assert!(!app.mcp.edits && !app.mcp.calculate);
+}

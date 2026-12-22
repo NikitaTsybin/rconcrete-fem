@@ -232,7 +232,7 @@ fn apply(app: &mut App, batch: &Batch) -> Result<Batch, String> {
 }
 
 impl Editor {
-    pub(super) fn append_floor(
+    pub(in crate::plan_trace::app) fn append_floor(
         &mut self,
         app: &mut App,
         name: Option<String>,

@@ -19,7 +19,8 @@ class Exchange(unittest.TestCase):
         self.addCleanup(self.pool.shutdown)
 
     def request(self, route, body=None, method="POST", **headers):
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        # Allow the relay to report its own 25 s deadline on a cold WASM start.
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
         try:
             conn.request(method, relay.PREFIX + "/" + route, json.dumps(body or {}),
                          {"Content-Type": "application/json", **headers})
@@ -58,7 +59,7 @@ class Exchange(unittest.TestCase):
             self.assertEqual(self.request("reply", body, Authorization=key)[0], 200)
             self.assertEqual(pending.result()["structuredContent"]["revision"], revision)
         self.assertEqual(self.request("close", Authorization=key)[0], 200)
-        self.assertEqual(self.request("mcp", **{"Mcp-Session-Id": sid})[0], 404)
+        self.assertEqual(self.request("mcp", dict(jsonrpc="2.0", id=2, method="ping"), **{"Mcp-Session-Id": sid})[0], 404)
 
     def test_origin_and_disconnect(self):
         self.assertEqual(self.request("open", Origin="https://untrusted.invalid")[0], 403)
