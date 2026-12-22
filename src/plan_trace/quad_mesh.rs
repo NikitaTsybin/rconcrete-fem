@@ -37,7 +37,7 @@ impl Options {
     }
 }
 
-fn axis_aligned_rectangle(points: [Point; 4]) -> bool {
+pub(super) fn axis_aligned_rectangle(points: [Point; 4]) -> bool {
     const TOL: f64 = 1e-6;
     let axis = |a: Point, b: Point| match ((b[0] - a[0]).abs() <= TOL, (b[1] - a[1]).abs() <= TOL) {
         (false, true) => Some(0),

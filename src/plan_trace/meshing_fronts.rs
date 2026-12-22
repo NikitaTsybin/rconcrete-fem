@@ -542,6 +542,7 @@ fn join_parallel_edge(
 enum Row {
     Support,
     Bay,
+    Exterior,
     Advance,
 }
 
@@ -632,7 +633,10 @@ pub(super) fn build<'a>(
                      step: f64,
                      row: Row|
      -> Result<Option<[Point; 4]>, String> {
-        if row != Row::Bay {
+        // A perpendicular perimeter segment describes its own subdivision,
+        // not the depth to propagate down the entire first strip. Keep the
+        // nominal depth here and let the corner itself become a transition.
+        if matches!(row, Row::Support | Row::Advance) {
             corners = join_parallel_edge(corners, &edges, step, row == Row::Support);
         }
         corners = corners.map(|p| {
@@ -672,7 +676,7 @@ pub(super) fn build<'a>(
                 })
         };
         if blocked(margin) {
-            if row != Row::Advance {
+            if !matches!(row, Row::Advance | Row::Exterior) {
                 return Ok(None);
             }
             let adjusted = cells.adjacent_clearance(&cell, margin).max(0.37 * step);
@@ -761,6 +765,7 @@ pub(super) fn build<'a>(
         }
     }
     let mut restarts = Vec::new();
+    let mut exterior_queue = VecDeque::new();
     for boundary in std::iter::once(false).chain(seed_exterior.then_some(true)) {
         for &[a, b] in &initial {
             let e = [a, b];
@@ -801,7 +806,11 @@ pub(super) fn build<'a>(
                 }
                 let depth = side * (0.75 * h).min(1.6 * length);
                 let [c, d] = [b, a].map(|p| offset(p, normal, depth));
-                let row = if boundary { Row::Advance } else { Row::Support };
+                let row = if boundary {
+                    Row::Exterior
+                } else {
+                    Row::Support
+                };
                 if let Some(cell) = place(cdt, [a, b, c, d], h, row)? {
                     if !boundary {
                         if let Some(front) = Front::restart(cell, h) {
@@ -810,7 +819,11 @@ pub(super) fn build<'a>(
                         }
                     }
                     Front::extend(
-                        &mut queue,
+                        if boundary {
+                            &mut exterior_queue
+                        } else {
+                            &mut queue
+                        },
                         cell,
                         h,
                         if boundary { &[2] } else { &[2, 1, 3] },
@@ -829,7 +842,15 @@ pub(super) fn build<'a>(
         }
     }
     resumed.append(&mut queue);
-    let mut queue = resumed;
+    // Give both the normal and tangential extensions at a wall end time
+    // to meet at the next corner before the second perimeter strip starts.
+    let mut queue = VecDeque::new();
+    for front in resumed {
+        if let Some(cell) = place(cdt, front.corners(), front.step, Row::Advance)? {
+            Front::extend(&mut queue, cell, front.step, &[2, 1, 3]);
+        }
+    }
+    queue.append(&mut exterior_queue);
     // All support cells are in place before growing a single front. Processing
     // successive rows in one queue lets neighbouring supports meet in the span.
     while let Some(front) = queue.pop_front() {

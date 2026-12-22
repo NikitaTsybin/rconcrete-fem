@@ -959,6 +959,42 @@ pub(super) fn generate_with_contacts_and_pins(
         } else {
             25.
         };
+        // A sliver outside a coarse patch can have its circumcentre several
+        // cells INSIDE the patch. Spade protects the interface edges but can
+        // still insert that remote point. Remember only complete rectangular
+        // pairs already present in the CDT, never a cell crossed by a constraint.
+        let mut intact = Vec::new();
+        if local_lattices.iter().any(|(_, step)| *step > min_size) {
+            for edge in cdt.undirected_edges().filter(|e| !e.is_constraint_edge()) {
+                let e = edge.as_directed();
+                let (Some(c), Some(d)) = (e.opposite_vertex(), e.rev().opposite_vertex()) else {
+                    continue;
+                };
+                let xy = [e.to(), c, e.from(), d].map(|v| {
+                    let p = v.position();
+                    [p.x, p.y]
+                });
+                if !super::quad_mesh::axis_aligned_rectangle(xy) {
+                    continue;
+                }
+                let [a, _, b, _] = xy;
+                let area = ((a[0] - b[0]) * (a[1] - b[1])).abs() * 0.5;
+                if area <= 0.5 * min_size * min_size * (1. + 1e-8) {
+                    continue;
+                }
+                let center = mini_fem::geo::Point::new(
+                    origin[0] + (a[0] + b[0]) * 0.5,
+                    origin[1] + (a[1] + b[1]) * 0.5,
+                );
+                if local_at(&center)
+                    .and_then(|i| local_areas[i])
+                    .is_some_and(|limit| area <= limit)
+                {
+                    intact.push(rstar::primitives::Rectangle::from_corners(a, b));
+                }
+            }
+        }
+        let intact = rstar::RTree::bulk_load(intact);
         let mut raw = if backend == Backend::Gmsh {
             super::mesh_backend::gmsh_refined(
                 &mut cdt,
@@ -989,6 +1025,7 @@ pub(super) fn generate_with_contacts_and_pins(
             )?
         } else {
             for pass in 0..16 {
+                let original = cdt.num_vertices();
                 let result = cdt.refine(
                     RefinementParameters::new()
                         .keep_constraint_edges()
@@ -1006,6 +1043,17 @@ pub(super) fn generate_with_contacts_and_pins(
                 );
                 if !result.refinement_complete {
                     return Err("Генератор достиг лимита уточнения. Увеличьте размер КЭ или проверьте близкие границы".into());
+                }
+                if intact.size() > 0 {
+                    // Removal swaps in the last vertex. Descending order keeps
+                    // all pre-existing handles (including load points) stable.
+                    for i in (original..cdt.num_vertices()).rev() {
+                        let v = spade::handles::FixedVertexHandle::from_index(i);
+                        let p = cdt.vertex(v).position();
+                        if intact.locate_at_point(&[p.x, p.y]).is_some() {
+                            cdt.remove(v);
+                        }
+                    }
                 }
                 // Do not rely solely on the library completion flag: verify the actual
                 // accepted-domain element areas, including disconnected simple rectangles.
